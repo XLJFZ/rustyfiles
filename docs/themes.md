@@ -1,7 +1,7 @@
 # Theme folders
 
 A theme folder can change the interface font, text size, colours and icons of folders and files. Pick one in
-Settings › Appearance › Theme folder; "Open the themes folder" there shows where they live
+Settings › Appearance › Theme and colours › Installed theme; "Open the themes folder" there shows where they live
 (`%APPDATA%\rustyfiles\themes\`, or the portable copy's own folder).
 
 ```
@@ -33,7 +33,7 @@ the built-in Inal Sans take precedence. For a family that is not installed, put 
 `.ttf` or `.otf` files directly in `fonts/` next to `theme.toml`. Include the weights
 you need, such as Regular and Bold. Only share fonts you have permission to redistribute.
 
-Rustyfiles reads the files in the background and loads matching faces into this process
+rustyfiles reads the files in the background and loads matching faces into this process
 only. It does not install them in Windows or add them to the personal font picker.
 The first loaded version of a family stays in memory until exit. Restart rustyfiles
 after replacing its files or to use another version of the same family.
@@ -78,7 +78,7 @@ the row has `hover`, or the glass look's own highlight. `menu_hover_text` is the
 the text stays as it is. A command that cannot be chosen keeps its dimmed text.
 
 With Mica or HyperGlass as the background material, the backgrounds stay partly see-through;
-choose Settings › Appearance › Background material › Solid to see a theme's backgrounds as they are.
+choose Settings › Appearance › Glass and transparency › Window background › Solid to see a theme's backgrounds as they are.
 
 ### File names by type: `[[file_colors]]`
 
@@ -103,14 +103,14 @@ dark = "#30B0C7"
 light = "#1B7A8C"
 ```
 
-The names are coloured only while Settings › Appearance › "Colour file names by type" is on.
+The names are coloured only while Settings › Appearance › Theme and colours › "Colour file names by type" is on.
 
 A ready example: [`docs/themes/Solarized`](themes/Solarized/theme.toml) holds Solarized Dark and Light. Copy the
 `Solarized` folder into the themes folder and pick it.
 
 ## Taking your themes to another PC
 
-Settings › General › Back up settings › Export settings offers "Settings and themes" when there are theme folders: one `.zip` with the
+Settings › System › Backup and reset › Export settings offers "Settings and themes" when there are theme folders: one `.zip` with the
 settings and every theme folder. Import settings on the other PC takes that file as it takes a plain settings file. A
 theme that is already there is left as it is. Files a theme cannot use (a readme, a folder of drafts) are left out,
 and the export names them; the limits are the store's, below.
@@ -151,16 +151,16 @@ the palette or each notice, 32 MiB for the background, 4 MiB for the preview,
 For a thumbnail before installation, the catalogue entry can carry an optional
 `preview` string containing `thumbnail:` followed by the hexadecimal bytes of a
 small JPEG (up to 64 KiB before encoding). Otherwise the store shows the colour
-strip. Keep the entire catalogue below 8 MiB. Test with a local
-`RUSTYFILES_THEMES_MANIFEST`, separate `RUSTYFILES_CONFIG_DIR` and unique
-`RUSTYFILES_INSTANCE`, then open `rustyfiles --settings=addons`.
+strip. Keep the entire catalogue below 8 MiB. Use a [test copy](contributing/testing.md#start-a-test-copy) with its own empty
+`RUSTYFILES_CONFIG_DIR` and `RUSTYFILES_MULTI_INSTANCE=1`. Set `RUSTYFILES_THEMES_MANIFEST`
+to the local list path before launching with `--settings=addons`.
 
 ## Icons: `icons\`
 
 Pictures in `.svg`, `.png` or `.ico`, named for what they stand for:
 
 - `folder`: every folder;
-- `folder-empty`: empty local folders (used when Settings › Appearance › "Use a separate theme icon for empty folders" is on);
+- `folder-empty`: empty local folders (used when Settings › Appearance › Theme and colours › "Use a separate theme icon for empty folders" is on);
 - an extension (`pdf`, `zip`, `mp4` ...): files of that type;
 - `file`: every other file.
 
@@ -168,13 +168,13 @@ A program's own icon (an `.exe`'s, a shortcut's) stays, unless the theme has a p
 its extension (`exe.svg`, `lnk.svg`). Pictures and videos keep their previews. Icon packs such as
 Papirus come as SVG files that can be copied in and renamed this way.
 
-Freedesktop packs are a separate setting, `Settings › Appearance › Icon theme`. When both are set,
+Freedesktop packs are a separate setting, `Settings › Appearance › Theme and colours › File and folder icons`. When both are set,
 this theme folder's pictures win and the pack fills what this folder does not define.
 
 ## Themes from the community
 
 People share their themes in the theme-sharing channel of the [rustyfiles Discord](https://discord.gg/rustyfiles).
-Each theme goes in its own folder under `themes\` and pick it in Settings › Appearance › Theme folder.
+Put each theme in its own folder under `themes\`. Pick it in Settings › Appearance › Theme and colours › Installed theme.
 
 - [Catppuccin](https://discord.com/channels/1568794266015244319/1579612608552636537/1579626855357612043)
   (unofficial) by chip: every flavour and accent, 56 themes in one zip (the dark flavours come with their light variant: pick the light theme in Settings › Appearance).

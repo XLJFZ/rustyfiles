@@ -1769,6 +1769,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     @objc func newFolder(_ sender: Any?) { list.newFolder() }
     @objc func cut(_ sender: Any?) { list.cutItems() }
     @objc func copy(_ sender: Any?) { list.copyItems() }
+    /// The path of every selected item on the clipboard, one path per line (issue 7162).
+    @objc func copyItemPath(_ sender: Any?) {
+        let urls = list.selectedURLs
+        if !urls.isEmpty { MenuActions.copyPaths(urls) }
+    }
     @objc func paste(_ sender: Any?) { list.pasteItems() }
     @objc func moveItemsHere(_ sender: Any?) { list.pasteItems(forceMove: true) }
     @objc func duplicate(_ sender: Any?) { list.duplicateSelected() }
@@ -1836,7 +1841,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         case #selector(goForward(_:)): return !tab.forward.isEmpty
         case #selector(goUp(_:)): return tab.url.path != "/"
         case #selector(showPackageContents(_:)): return list.selectedPackageURL != nil
-        case #selector(openSelection(_:)), #selector(cut(_:)), #selector(BrowserWindowController.copy(_:) as (BrowserWindowController) -> (Any?) -> Void), #selector(moveToTrash(_:)),
+        case #selector(openSelection(_:)), #selector(cut(_:)), #selector(BrowserWindowController.copy(_:) as (BrowserWindowController) -> (Any?) -> Void), #selector(copyItemPath(_:)), #selector(moveToTrash(_:)),
             #selector(toggleQuickLook(_:)):
             return selected
         case #selector(rename(_:)): return !list.selectedNames.isEmpty && (list.archiveIsNil || list.archiveEditable)

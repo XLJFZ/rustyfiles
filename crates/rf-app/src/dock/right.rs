@@ -319,6 +319,12 @@ impl RightIsland {
         }
     }
 
+    /// Whether the last IME symbol stands for this reading: the same IME layout is still in front and this reading
+    /// brought no symbol, as when a busy program did not answer in time (issue 7520). Pure.
+    fn ime_mode_kept(prev: &rf_win::inputlang::Current, now: &rf_win::inputlang::Current) -> bool {
+        now.ime_layout && now.ime.is_empty() && !now.no_window && prev.ime_layout && prev.code == now.code && !prev.ime.is_empty()
+    }
+
     /// The input language was read: the button follows it. A reading without a window in front keeps the name that was shown.
     /// Returns what the island now holds.
     fn set_language(&mut self, mut now: rf_win::inputlang::Current, cx: &mut Context<Self>) -> rf_win::inputlang::Current {
@@ -335,6 +341,13 @@ impl RightIsland {
             if now.no_window && now.ime_layout {
                 (now.ime, now.mode) = (String::new(), None);
             }
+        }
+        // (issue 7520: a busy program can leave the short IME question unanswered for one reading. That empty symbol
+        // took the mode button away and the tray shifted beside it. While the same IME layout stays in front the last
+        // symbol stands. The next answered reading still wins.)
+        if Self::ime_mode_kept(&self.lang, &now) {
+            now.ime = self.lang.ime.clone();
+            now.mode = self.lang.mode;
         }
         // The input language's picture with an IME: the IME in use by its own icon, as Windows' taskbar shows it (read from the IME's
         // file once, on a worker).
@@ -1912,5 +1925,21 @@ mod tests {
         assert_eq!(super::badge_text(99), "99");
         assert_eq!(super::badge_text(100), "99+");
         assert_eq!(super::badge_text(4000), "99+");
+    }
+
+    #[test]
+    fn an_unanswered_ime_keeps_its_last_symbol() {
+        use super::RightIsland;
+        let prev = rf_win::inputlang::Current { code: "CHS".into(), ime: "\u{4e2d}".into(), ime_layout: true, ..Default::default() };
+        let busy = rf_win::inputlang::Current { code: "CHS".into(), ime_layout: true, ..Default::default() };
+        assert!(RightIsland::ime_mode_kept(&prev, &busy), "the same IME layout with no answer keeps the symbol");
+        let answered = rf_win::inputlang::Current { ime: "\u{82f1}".into(), ..busy.clone() };
+        assert!(!RightIsland::ime_mode_kept(&prev, &answered), "an answered reading wins");
+        let other = rf_win::inputlang::Current { code: "JPN".into(), ..busy.clone() };
+        assert!(!RightIsland::ime_mode_kept(&prev, &other), "another language does not borrow the symbol");
+        let desktop = rf_win::inputlang::Current { no_window: true, ..busy.clone() };
+        assert!(!RightIsland::ime_mode_kept(&prev, &desktop), "the desktop keeps its cross");
+        let plain = rf_win::inputlang::Current { code: "ENG".into(), ..Default::default() };
+        assert!(!RightIsland::ime_mode_kept(&prev, &plain), "a layout without an IME has no mode button");
     }
 }

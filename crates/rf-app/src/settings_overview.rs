@@ -128,7 +128,7 @@ fn value_and_control(id: &'static str, p: &Palette, s: &Settings, cx: &mut App) 
         "menu_show_all" => (on_off(s.menu_show_all).to_string(), Some(sw("menu-all", p, s.menu_show_all, |s, v| s.menu_show_all = v))),
         "launch_in_new_window" => (launch_window_choices().into_iter().find(|(c, _)| *c == s.launch_in_new_window).map(|(_, l)| l).unwrap_or_default(), Some(launch_window_control(p, s))),
         "desktop_live_wallpaper" => match crate::desktop_page::switch_of(s, id) {
-            Some((on, set)) => (on_off(on).to_string(), Some(crate::settings_view::switch("desktop-live-wallpaper", p, on, move |_, cx| settings::update(cx, |s| set(s, !on))))),
+            Some((on, set)) => (on_off(on).to_string(), Some(sw("desktop-live-wallpaper", p, on, set))),
             None => (String::new(), None),
         },
         _ => match crate::dock_page::mirror(p, s, id) {

@@ -56,6 +56,8 @@ pub enum AppKind {
     /// Sigma File Manager (github.com/aleksey-hoffman/sigma-file-manager), open source, Electron. It takes no folder from the
     /// command line: only its start (to its own home page) is measured.
     Sigma,
+    /// WinRust's file manager, rust-explorer (github.com/HuhDept/WinRust), open source, Win32.
+    WinRust,
 }
 
 impl AppKind {
@@ -69,6 +71,7 @@ impl AppKind {
             AppKind::ExplorerPlusPlus => "Explorer++",
             AppKind::DoubleCommander => "Double Commander",
             AppKind::Sigma => "Sigma File Manager",
+            AppKind::WinRust => "WinRust",
         }
     }
 
@@ -126,7 +129,18 @@ pub fn detect() -> Vec<App> {
             out.push(App { kind, exe, env: Vec::new() });
         }
     }
+    if let Some(exe) = winrust() {
+        out.push(App { kind: AppKind::WinRust, exe, env: Vec::new() });
+    }
     out
+}
+
+/// WinRust's file manager: named by an environment variable (a measuring run), else where WinRust's installer puts it. Its
+/// uninstall entry is the whole suite's and names another program.
+fn winrust() -> Option<PathBuf> {
+    let named = std::env::var_os("RF_BENCH_WINRUST").map(PathBuf::from);
+    let installed = std::env::var_os("ProgramFiles").map(|d| PathBuf::from(d).join(r"rust-explorer\rust-explorer.exe"));
+    [named, installed].into_iter().flatten().find(|p| p.is_file())
 }
 
 /// Arke's executable: its installer's uninstall entry, Scoop's copy, else the program of an Arke that is running (its portable exe

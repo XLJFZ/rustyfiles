@@ -818,6 +818,10 @@ pub fn watch(cx: &mut App, role: Role) {
             let flags = cx.update(|cx| cx.try_global::<Settings>().map(ProbeFlags::from_settings).unwrap_or_default());
             let now = cx.background_executor().spawn(async move {
                 let default_fm = rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES);
+                // (Win+E's twin on the taskbar, which an Explorer that was started again takes back: issue 7365. Not from a test copy)
+                if default_fm && std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none() && rf_win::default_fm::take_taskbar_icon() {
+                    log::info!("default file manager: the File Explorer icon on Windows' taskbar opens rustyfiles");
+                }
                 let hypertask = should_probe_hypertask(flags.hypertask_key) && crate::addons::program("hypertask").is_some();
                 let dock_answers = !should_probe_dock(
                     role,

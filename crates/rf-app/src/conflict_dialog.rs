@@ -600,6 +600,8 @@ impl Render for ConflictView {
             .when(!windowed, |d| d.bg(hsla(0., 0., 0., 0.35)))
             .when(windowed, |d| d.items_start())
             .occlude()
+            // (in the window of its own; the main window has the layer already)
+            .children(if windowed { rf_ui::wheel_pan::in_window(window, cx) } else { None })
             .track_focus(&self.focus)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(|v, ev: &KeyDownEvent, window, cx| v.on_key(ev, window, cx)))

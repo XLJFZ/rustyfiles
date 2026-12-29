@@ -92,6 +92,8 @@ impl StartView {
     /// When the panel is hidden: the pictures that stay in the cache (see [`keep_icon_on_hide`]); evicted pictures are retired from
     /// GPUI's sprite atlas.
     pub(super) fn trim_icons_on_hide(&mut self, cx: &mut Context<Self>) {
+        // Let icons that exhausted retries during a transient shell stall try again on next open.
+        self.icons.forget_missing();
         let now: std::collections::HashSet<String> = self.recs.iter().filter_map(|e| if let Source::File(p) = &e.pick.source { Some(rec_key(p)) } else { None }).collect();
         let evicted = self.icons.retain_returning(|k| keep_icon_on_hide(k, &now));
         super::super::tray_strip::retire(evicted, cx);
@@ -312,7 +314,7 @@ impl StartView {
         if let Some(f) = self.folder_at(i).cloned() {
             return Some(self.folder_tile(i, &f, pal, theme, cx));
         }
-        let app = self.pin_cells.get(i).and_then(|&a| self.apps.get(a)).cloned()?;
+        let app = self.pin_cells.get(i).and_then(|&a| self.pin_apps.get(a)).cloned()?;
         Some(self.pin_tile(i, &app, pal, theme, cx))
     }
 

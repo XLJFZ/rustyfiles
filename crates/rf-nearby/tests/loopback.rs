@@ -143,6 +143,36 @@ fn an_offer_is_asked_and_the_files_arrive_whole() {
 }
 
 #[test]
+fn a_file_that_shrank_after_the_offer_does_not_arrive_as_complete() {
+    let a = device("A", true);
+    let b = device("B", true);
+    b.nearby.set_visibility(Visibility::Everyone);
+    let src = tempfile::tempdir().unwrap();
+    let file = src.path().join("report.txt");
+    std::fs::write(&file, b"complete").unwrap();
+    let send = || a.nearby.send_to_address(addr(&b), vec![file.to_string_lossy().into()]).unwrap();
+
+    send();
+    let Ev::Offer(offer) = next(&b.events) else { panic!() };
+    assert_eq!(offer.total_bytes, 8);
+    std::fs::write(&file, b"cut").unwrap();
+    b.nearby.accept(offer.id, b.inbox.path().to_string_lossy().into());
+    let Ev::Finished(_, received) = next(&b.events) else { panic!() };
+    let Ev::Finished(_, sent) = next(&a.events) else { panic!() };
+    assert!(!received.ok && !sent.ok, "{received:?} {sent:?}");
+    assert!(std::fs::read_dir(b.inbox.path()).unwrap().next().is_none());
+
+    // The same file at its new size can be offered again.
+    send();
+    let Ev::Offer(offer) = next(&b.events) else { panic!() };
+    assert_eq!(offer.total_bytes, 3);
+    b.nearby.accept(offer.id, b.inbox.path().to_string_lossy().into());
+    assert!(matches!(next(&b.events), Ev::Finished(_, r) if r.ok));
+    assert!(matches!(next(&a.events), Ev::Finished(_, r) if r.ok));
+    assert_eq!(std::fs::read(b.inbox.path().join("report.txt")).unwrap(), b"cut");
+}
+
+#[test]
 fn a_declined_offer_sends_nothing() {
     let a = device("A", true);
     let b = device("B", true);

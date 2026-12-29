@@ -2,6 +2,9 @@
 
 use std::path::PathBuf;
 
+pub(crate) mod recent_filter;
+use recent_filter::RecentFilter;
+
 use rf_ui::IconName as L;
 use gpui::*;
 use rf_core::Location;
@@ -340,15 +343,19 @@ pub fn toggle_drive_place(path: PathBuf, cx: &mut gpui::App) {
 /// How many recent items Home lists (14 until 1.0.2; the user: longer).
 const RECENT_SHOWN: usize = 30;
 
+fn recent_filter(s: &crate::settings::Settings) -> RecentFilter {
+    RecentFilter::new(s.recent_filter_enabled, &s.recent_excluded_exts, &s.recent_paused_exts)
+}
+
 /// The recent list of Home: Windows' own recent items, the files that came into Downloads lately, and what rustyfiles copied onto this
 /// PC (issue 421: "show also files you've recently downloaded or copied to the PC, like many Android file managers do"), newest first.
-fn load_recent(limit: usize) -> Vec<Recent> {
-    let mut all = windows_recent(limit);
+fn load_recent(limit: usize, filter: &RecentFilter) -> Vec<Recent> {
+    let mut all = windows_recent(limit, filter);
     #[cfg(target_os = "linux")]
-    all.extend(desktop_recent(limit));
+    all.extend(desktop_recent(limit, filter));
     if RECENT_ARRIVALS.load(std::sync::atomic::Ordering::Relaxed) {
-        all.extend(recent_downloads(limit));
-        all.extend(arrivals());
+        all.extend(recent_downloads(limit, filter));
+        all.extend(arrivals().into_iter().filter(|r| !filter.excludes(&r.target, r.is_dir)));
     }
     merge_recent(all, limit)
 }
@@ -408,13 +415,18 @@ fn recent_probe_allowed(p: &std::path::Path) -> bool {
 
 /// The files that came into Downloads in the last [`ARRIVAL_DAYS`] days (by when they were made there), newest first. A download
 /// still being written (.crdownload, .part, .tmp) is left out.
-fn recent_downloads(limit: usize) -> Vec<Recent> {
+fn recent_downloads(limit: usize, filter: &RecentFilter) -> Vec<Recent> {
     let Some(dir) = rf_win::known::KnownFolder::Downloads.path() else { return Vec::new() };
     if !recent_probe_allowed(&dir) {
         return Vec::new();
     }
     let since = ms_of(std::time::SystemTime::now()) - ARRIVAL_DAYS * 86_400_000;
-    let mut out = arrived_in(&dir, since);
+    newest_downloads(arrived_in(&dir, since), limit, filter)
+}
+
+// Filter before truncating so a burst of lock files cannot push ordinary downloads off Home (issue 5488).
+fn newest_downloads(mut out: Vec<Recent>, limit: usize, filter: &RecentFilter) -> Vec<Recent> {
+    out.retain(|r| !filter.excludes(&r.target, r.is_dir));
     out.sort_by(|a, b| b.used_ms.cmp(&a.used_ms));
     out.truncate(limit);
     out
@@ -709,7 +721,7 @@ mod link_cache_tests {
 }
 
 /// Windows' own "recent items" (%APPDATA%\Microsoft\Windows\Recent\*.lnk), newest first.
-fn windows_recent(limit: usize) -> Vec<Recent> {
+fn windows_recent(limit: usize, filter: &RecentFilter) -> Vec<Recent> {
     let Some(dir) = dirs::data_dir().map(|d| d.join("Microsoft").join("Windows").join("Recent")) else {
         return Vec::new();
     };
@@ -731,6 +743,9 @@ fn windows_recent(limit: usize) -> Vec<Recent> {
             continue;
         }
         let Ok(meta) = std::fs::metadata(&target) else { continue };
+        if filter.excludes(&target, meta.is_dir()) {
+            continue;
+        }
         out.push(Recent {
             // a drive's root has no file name (a terminal or a program opened on "D:\" puts it here): it is shown by its path, not
             // as an empty row (issue 623)
@@ -751,13 +766,16 @@ fn windows_recent(limit: usize) -> Vec<Recent> {
 /// Linux: the desktop's recent items (`recently-used.xbel`, written by the programs that open files), as Windows' Recent
 /// folder is read above; only the places that still exist.
 #[cfg(target_os = "linux")]
-fn desktop_recent(limit: usize) -> Vec<Recent> {
+fn desktop_recent(limit: usize, filter: &RecentFilter) -> Vec<Recent> {
     let mut out = Vec::new();
     for (target, used_ms) in rf_win::recent::items(limit * 3) {
         if !recent_probe_allowed(&target) {
             continue;
         }
         let Ok(meta) = std::fs::metadata(&target) else { continue };
+        if filter.excludes(&target, meta.is_dir()) {
+            continue;
+        }
         out.push(Recent {
             name: target.file_name().map_or_else(|| target.display().to_string(), |n| n.to_string_lossy().into_owned()),
             target,
@@ -1017,6 +1035,7 @@ impl Places {
         // (a pinned hidden folder leaves and comes back with "Show hidden items": issue 5075)
         let mut show_hidden = cx.global::<crate::settings::Settings>().show_hidden;
         let mut show_system = cx.global::<crate::settings::Settings>().show_system_files;
+        let mut filter = recent_filter(cx.global::<crate::settings::Settings>());
         cx.observe_global::<crate::settings::Settings>(move |p, cx| {
             let now = rf_win::drives::hidden();
             let settings = cx.global::<crate::settings::Settings>();
@@ -1025,6 +1044,11 @@ impl Places {
             let now_recycle_theme = settings.windows_file_explorer_theme;
             let now_hidden = settings.show_hidden;
             let now_system = settings.show_system_files;
+            let next_filter = recent_filter(settings);
+            if next_filter != filter {
+                filter = next_filter;
+                p.first_recent(None, cx);
+            }
             if recycle_theme && !now_recycle_theme {
                 p.set_recycle_icon_hovered(false, cx);
             }
@@ -1216,14 +1240,18 @@ impl Places {
                 while rx.try_recv().is_ok() {}
                 let began = std::time::Instant::now();
                 // "Remove from recent items" (issue 2360): read the removals here, on the UI thread, before the background read
-                let removed: Vec<(std::path::PathBuf, i64)> = cx.try_read_global::<crate::settings::Settings, _>(|s, _| s.recent_removed.clone()).unwrap_or_default();
+                let (removed, filter) = cx.try_read_global::<crate::settings::Settings, _>(|s, _| (s.recent_removed.clone(), recent_filter(s))).unwrap_or_default();
                 let read = cx.background_spawn(async move {
-                    let recent = recent_without(load_recent(RECENT_SHOWN), &removed);
+                    let recent = recent_without(load_recent(RECENT_SHOWN, &filter), &removed);
                     rf_win::localized::warm(recent.iter().filter(|r| r.is_dir).flat_map(|r| crate::nav_touch::label_paths(&r.target)));
                     (recent, rf_win::dock::startrecent::recent_tracking_on())
                 });
                 let (recent, tracking) = read.await;
                 let alive = this.update(cx, |p, cx| {
+                    // A more recent read with a changed extension filter may already have finished.
+                    if p.recent_read.is_some_and(|at| at > began) {
+                        return;
+                    }
                     p.recent_read = Some(began);
                     if !same_recent(&p.recent, &recent) || p.recent_off == tracking {
                         p.recent = recent;
@@ -1262,10 +1290,10 @@ impl Places {
                 cx.background_executor().timer(d).await;
             }
             let began = std::time::Instant::now();
-            let removed: Vec<(std::path::PathBuf, i64)> = cx.try_read_global::<crate::settings::Settings, _>(|s, _| s.recent_removed.clone()).unwrap_or_default();
+            let (removed, filter) = cx.try_read_global::<crate::settings::Settings, _>(|s, _| (s.recent_removed.clone(), recent_filter(s))).unwrap_or_default();
             let (recent, tracking) = cx
                 .background_spawn(async move {
-                    let recent = recent_without(load_recent(RECENT_SHOWN), &removed);
+                    let recent = recent_without(load_recent(RECENT_SHOWN, &filter), &removed);
                     rf_win::localized::warm(recent.iter().filter(|r| r.is_dir).flat_map(|r| crate::nav_touch::label_paths(&r.target)));
                     (recent, rf_win::dock::startrecent::recent_tracking_on())
                 })
@@ -1356,12 +1384,12 @@ impl Places {
             self.first_recent(Some(std::time::Duration::from_secs(3)), cx);
         }
         // "Remove from recent items" (issue 2360): read the removals here, on the UI thread, before the background read
-        let removed: Vec<(std::path::PathBuf, i64)> = cx.try_global::<crate::settings::Settings>().map(|s| s.recent_removed.clone()).unwrap_or_default();
+        let (removed, filter) = cx.try_global::<crate::settings::Settings>().map(|s| (s.recent_removed.clone(), recent_filter(s))).unwrap_or_default();
         let extras = cx.background_spawn(async move {
             let recent = if first {
                 None
             } else {
-                let recent = recent_without(load_recent(RECENT_SHOWN), &removed);
+                let recent = recent_without(load_recent(RECENT_SHOWN, &filter), &removed);
                 // the localized names the jump list and the Home view show for these folders are read here, on this thread: the
                 // drawing only looks in the cache (see rf_win::localized::label_if_known)
                 rf_win::localized::warm(recent.iter().filter(|r| r.is_dir).flat_map(|r| crate::nav_touch::label_paths(&r.target)));
@@ -1986,6 +2014,15 @@ mod recent_merge_tests {
 
     fn r(p: &str, at: i64) -> Recent {
         Recent { name: p.into(), target: PathBuf::from(p), used_ms: at, is_dir: false, size: None, created_ms: None }
+    }
+
+    #[test]
+    fn filtered_downloads_do_not_take_places_in_recent() {
+        let files = vec![r("a.zip", 10), r("new.SC.LOCK", 40), r("b.pdf", 20), r("drawing.lock", 30)];
+        let visible = super::newest_downloads(files.clone(), 2, &super::RecentFilter::new(true, ".lock", &[]));
+        assert_eq!([visible[0].name.as_str(), visible[1].name.as_str()], ["b.pdf", "a.zip"]);
+        let all = super::newest_downloads(files, 2, &super::RecentFilter::default());
+        assert_eq!([all[0].name.as_str(), all[1].name.as_str()], ["new.SC.LOCK", "drawing.lock"]);
     }
 
     /// Issue 421: downloads and copies join Windows' recent items: newest first, each place once, at most the limit.

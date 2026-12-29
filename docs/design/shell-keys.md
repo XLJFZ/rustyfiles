@@ -1,3 +1,5 @@
+> **Historical note.** The Windows key and Alt+Tab switches now default to on under the Dock, which defaults to off. Opening our Start also requires `dock_own_start`.
+
 # The shell host's keyboard layer (experimental, off by default)
 
 Shell plan increment B7 and the switcher's wiring (rows C5 and D9 of the plan's section 1.2). Two settings, each ONE switch on the

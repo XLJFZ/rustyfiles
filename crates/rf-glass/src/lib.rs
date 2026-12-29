@@ -372,6 +372,8 @@ pub(crate) enum Cmd {
     /// The process-wide look changed (`set_look`): every window draws again.
     LookChanged,
     Shown { hwnd: isize },
+    /// A window with glass is about to open: the graphics device is made ready ([`warm`]).
+    Warm,
     /// A window's glass may (or may not) freeze while the window is not in front, see [`set_freezable`].
     Freezable { hwnd: isize, on: bool },
     /// Something that decides what a window is owed changed (the setting [`set_freeze_when_behind`], the foreground window, the pointer
@@ -399,6 +401,7 @@ impl Cmd {
             Cmd::SetLens { .. } => "set_lens",
             Cmd::LookChanged => "look",
             Cmd::Shown { .. } => "shown",
+            Cmd::Warm => "warm",
             Cmd::Freezable { .. } => "freezable",
             Cmd::CareChanged => "care",
             Cmd::ScanNow => "scan",
@@ -425,6 +428,23 @@ pub fn set_opening(hwnd: isize, on: bool) {
     } else {
         s.remove(&hwnd);
     }
+}
+
+/// Says that a window with glass is about to open: the engine makes its graphics device now, on its own thread, beside the making of the
+/// window, and not only when the window is attached. The device is most of what a first glass waits for (40 to 130 ms, measured
+/// 2026-12-29), and it goes away with the last glass window, so every window that opens alone needs a new one. When no window comes it
+/// is let go again a few seconds later. Costs nothing while some glass is on.
+pub fn warm() {
+    if !any_active() {
+        send(Cmd::Warm);
+    }
+}
+
+/// Whether a window whose `DWMWA_CLOAKED` is `value` is off the screen for another reason than waiting for its first glass
+/// ([`set_opening`]). For code that waits for a window to be seen: one that is opening with the glass uncloaks by itself, and only once
+/// the interface thread is free to do it.
+pub fn is_hidden_by_cloak(hwnd: isize, value: u32) -> bool {
+    engine::counts_as_cloaked(value, is_opening(hwnd))
 }
 
 pub(crate) fn is_opening(hwnd: isize) -> bool {

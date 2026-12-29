@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use super::startpins::own_link;
 use crate::apps::App;
 
 /// How long the shell thread may take to start something before the caller stops waiting (the start itself goes on).
@@ -16,7 +17,13 @@ const LOOK_LIMIT: Duration = Duration::from_secs(4);
 /// Starts the app, as a double click on it in Explorer's "All apps" would.
 pub fn launch(app: &App) -> anyhow::Result<()> {
     let app = app.clone();
-    crate::sta::call_first(START_LIMIT, move || crate::apps::launch(&app)).unwrap_or_else(|| anyhow::bail!("the shell did not answer in {START_LIMIT:?}"))
+    // (a pinned shortcut, issue 4730, starts the Dock's way: `apps::launch` starts the program itself when the shell's open fails, and a
+    // "No" to Windows' consent prompt is such a failure)
+    let start = move || match own_link(&app.id) {
+        Some(link) => super::launch::start(&super::model::Launch::Link(link)),
+        None => crate::apps::launch(&app),
+    };
+    crate::sta::call_launch(START_LIMIT, start).unwrap_or_else(|| anyhow::bail!("the shell did not answer in {START_LIMIT:?}"))
 }
 
 /// The program or shortcut the app starts (`System.Link.TargetParsingPath` of its AppsFolder item). `None` for packaged apps, which
@@ -45,17 +52,17 @@ pub(crate) fn target_of(parsing: &str) -> Option<PathBuf> {
 
 /// Starts the app with administrator rights. Windows shows its own consent prompt (UAC) because the USER asked for the elevation
 /// by choosing this item: that is the point, and nothing else in the dock ever elevates. A classic app is started from its program
-/// when the shell names one, anything else by its place in "All apps".
+/// when the shell names one, anything else by its place in "All apps"; a pinned shortcut itself, or its arguments would be lost.
 pub fn launch_as_admin(app: &App) -> anyhow::Result<()> {
     let app = app.clone();
-    crate::sta::call_first(START_LIMIT, move || run_as_admin(&app)).unwrap_or_else(|| anyhow::bail!("the shell did not answer in {START_LIMIT:?}"))
+    crate::sta::call_launch(START_LIMIT, move || own_link(&app.id).map_or_else(|| run_as_admin(&app), |link| run_file_as_admin(&link))).unwrap_or_else(|| anyhow::bail!("the shell did not answer in {START_LIMIT:?}"))
 }
 
 /// Starts a program file with administrator rights (a result of the search that is a program: `cmd.exe`, a tool on the path). As
 /// with an app, Windows shows its consent prompt because the user chose this.
 pub fn launch_file_as_admin(path: &std::path::Path) -> anyhow::Result<()> {
     let path = path.to_path_buf();
-    crate::sta::call_first(START_LIMIT, move || run_file_as_admin(&path)).unwrap_or_else(|| anyhow::bail!("the shell did not answer in {START_LIMIT:?}"))
+    crate::sta::call_launch(START_LIMIT, move || run_file_as_admin(&path)).unwrap_or_else(|| anyhow::bail!("the shell did not answer in {START_LIMIT:?}"))
 }
 
 fn run_file_as_admin(path: &std::path::Path) -> anyhow::Result<()> {

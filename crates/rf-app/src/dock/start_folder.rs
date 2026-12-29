@@ -75,7 +75,7 @@ impl StartView {
         let mini = (logical - 2.0 * pad - gap) / 2.0;
         let mut cells: Vec<AnyElement> = Vec::new();
         for &a in apps.iter().take(4) {
-            if let Some(app) = self.apps.get(a).cloned() {
+            if let Some(app) = self.pin_apps.get(a).cloned() {
                 cells.push(div().size(px(mini)).flex().items_center().justify_center().child(self.app_picture(&app, mini, pal, cx)).into_any_element());
             }
         }
@@ -302,7 +302,7 @@ impl StartView {
                 if slot == held_slot {
                     continue;
                 }
-                let Some(app) = self.apps.get(a).cloned() else { continue };
+                let Some(app) = self.pin_apps.get(a).cloned() else { continue };
                 let (col, row) = self.slide_cell(slot, now);
                 let tile = self.folder_app_tile(folder_tile, slot, a, &app, pal, cx);
                 stage = stage.child(tile.absolute().left(px(col * CELL_W)).top(px(row * page::TILE_H)));
@@ -312,7 +312,7 @@ impl StartView {
             for (r, line) in folder.apps.chunks(FOLDER_COLS).enumerate() {
                 let mut row = h_flex().h(px(page::TILE_H)).flex_shrink_0();
                 for (c, &a) in line.iter().enumerate() {
-                    let Some(app) = self.apps.get(a).cloned() else { continue };
+                    let Some(app) = self.pin_apps.get(a).cloned() else { continue };
                     let slot = r * FOLDER_COLS + c;
                     row = row.child(self.folder_app_tile(folder_tile, slot, a, &app, pal, cx));
                 }

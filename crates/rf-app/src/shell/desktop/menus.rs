@@ -32,6 +32,8 @@ const HIDDEN_VERBS: &[&str] = &[
     "open",
     // (ours: "Dosya konumunu aç", so the shell's copy would be a second row of the same name)
     "opencontaining",
+    // (our own entry for Explorer's menu, `rf_win::default_fm::MENU_VERB`)
+    "rustyfiles.open",
     "opennewwindow",
     "opennewtab",
     "opennewprocess",
@@ -81,6 +83,7 @@ fn item_of(me: &Me, cmd: ItemCmd, paths: &[PathBuf], cx: &App) -> Item {
         ItemCmd::Open => Item::action(t!("Aç"), icon(L::SquareArrowOutUpRight), act(me, |v, w, cx| v.open_selection(w, cx))).hint(crate::keymap_editor::menu_keys("Enter", cx)),
         ItemCmd::OpenLocation => Item::action(t!("Dosya konumunu aç"), icon(L::FolderOpen), act(me, |v, _, _| v.open_file_location())),
         ItemCmd::OpenWith => Item::action(t!("Birlikte aç…"), icon(L::AppWindow), act(me, |v, _, cx| v.open_with_selection(cx))),
+        ItemCmd::PinToStart => Item::action(t!("Başlat'a sabitle"), icon(L::Pin), act(me, |v, _, cx| v.pin_selection_to_start(cx))),
         ItemCmd::PinToDock => Item::action(t!("Dock'a sabitle"), icon(L::Pin), act(me, |v, _, cx| v.pin_selection_to_dock(cx))),
         ItemCmd::CreateShortcut => Item::action(t!("Kısayol oluştur"), icon(L::Link), act(me, |v, _, cx| v.create_shortcuts(cx))),
         ItemCmd::EmptyBin => Item::action(t!("Geri Dönüşüm Kutusu'nu boşalt"), icon(L::Trash), act(me, |v, w, cx| v.empty_bin(w, cx))),
@@ -281,9 +284,14 @@ impl DesktopView {
                         .extension()
                         .is_some_and(|e| e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("url"))
             });
+        let set = cx.global::<crate::settings::Settings>();
+        let start_pin = super::open::hands_over()
+            && crate::dock::parts::dock_runs(set)
+            && set.dock_own_start
+            && self.item(&ids[0]).is_some_and(|it| !it.is_virtual() && rf_win::dock::startpins::takes(std::path::Path::new(&it.name), it.is_dir));
         let archives = ids.iter().all(|i| self.item(i).is_some_and(|it| rf_archive::is_supported(std::path::Path::new(&it.name))));
         let image = single && self.item(&ids[0]).is_some_and(|it| rf_win::fileactions::is_image(std::path::Path::new(&it.name)));
-        let ctx = ItemCtx { read_only: self.read_only(), bin_full, bin_locked: self.is_scratch(), compress: cx.global::<crate::settings::Settings>().menu.compress, archives, image, dock_pin };
+        let ctx = ItemCtx { read_only: self.read_only(), bin_full, bin_locked: self.is_scratch(), compress: cx.global::<crate::settings::Settings>().menu.compress, archives, image, dock_pin, start_pin };
         let items: Vec<Item> = item_menu(&kinds, ctx)
             .into_iter()
             .map(|row| match row {

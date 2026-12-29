@@ -143,7 +143,10 @@ impl ActivateOps for Win32Ops {
     fn is_cloaked(&mut self, hwnd: isize) -> bool {
         use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
         let mut v: u32 = 0;
-        unsafe { DwmGetWindowAttribute(h(hwnd), DWMWA_CLOAKED, &mut v as *mut u32 as *mut _, 4) }.is_ok() && v != 0
+        unsafe { DwmGetWindowAttribute(h(hwnd), DWMWA_CLOAKED, &mut v as *mut u32 as *mut _, 4) }.is_ok()
+            // A main window of ours that opens with HyperGlass is cloaked by itself until its glass has drawn, and it is this very
+            // thread that uncloaks it: waiting for that here held the window back for the whole UNCLOAK_WAIT_MS (measured: 170 ms).
+            && crate::glass::is_hidden_by_cloak(hwnd, v)
     }
 
     fn sleep_ms(&mut self, ms: u64) {

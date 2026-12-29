@@ -11,6 +11,7 @@
 //!   it again (exit code 77, which the guard does not count as a crash); beside Explorer it starts a new dock itself
 //! * `size <stamp> <permille> <0|1>` - the Dock page's slider moved (1: it was let go): follow it now, without waiting for the file
 //!   (`rf_win::dock::size_live`)
+//! * `pin-path <path>` - pin this shortcut file in the dock's Start ([`pin_path`], issue 4730)
 //!
 //! The dock KEEPS RUNNING when rustyfiles' window closes or rustyfiles quits: it is the user's taskbar. It stops only when the
 //! switch in Settings goes off (a `stop` message), when it is asked to from outside the same way, or when Windows ends the session.
@@ -56,6 +57,18 @@ pub fn parse_command(line: &str) -> Command {
         "start" if rf_win::toasts::fake_from_env().is_some() => Command::ToggleStart,
         other => rf_win::dock::size_live::parse_message(other).map_or(Command::Nothing, Command::Size),
     }
+}
+
+const PIN_PATH: &str = "pin-path ";
+
+/// Asks the dock to pin a file in its Start. False: no dock answers. A pipe write: not on the UI thread.
+pub fn send_pin_path(path: &std::path::Path) -> bool {
+    rf_win::single_instance::send_to(APP, &format!("{PIN_PATH}{}", path.display()))
+}
+
+/// The file such a message names (not a [`Command`], which is `Copy` and holds no path).
+pub fn pin_path(line: &str) -> Option<std::path::PathBuf> {
+    line.trim().strip_prefix(PIN_PATH).map(Into::into)
 }
 
 /// What the main rustyfiles does about the dock for a given setting and a given state of the world.
@@ -275,10 +288,12 @@ pub struct Keys {
     pub desktop_live_wallpaper: bool,
     /// Whether the band stays reserved while the dock hides itself: the running dock reserves it or gives it back at once.
     pub keep_room: bool,
+    /// Screens whose dock stays while the others hide (`Settings::dock_autohide_shown_on`).
+    pub shown_on: Vec<String>,
     /// Pointer motion blur: its switch and three sliders. While the Dock is on, its process owns the helper (`cursor_blur::owner`), so
     /// a change made in the file manager's Settings reaches the helper only through this reload, not 5 s later at the dock's look at
     /// the file's date.
-    pub cursor_blur: (bool, u8, u8, u8, bool, bool),
+    pub cursor_blur: (bool, u8, u8, u8, bool, bool, u8),
     /// The shadow under the icons: read when the islands are drawn.
     pub icon_shadow: bool,
     /// The task buttons' title size: read when the middle island is drawn.
@@ -383,7 +398,8 @@ impl Keys {
             preview_close_ms: s.dock_preview_close_ms,
             desktop_live_wallpaper: s.desktop_live_wallpaper,
             keep_room: s.dock_autohide_keep_room,
-            cursor_blur: (s.cursor_blur, s.cursor_blur_opacity, s.cursor_blur_length, s.cursor_blur_speed, s.cursor_blur_hide, s.cursor_shake),
+            shown_on: s.dock_autohide_shown_on.clone(),
+            cursor_blur: (s.cursor_blur, s.cursor_blur_opacity, s.cursor_blur_length, s.cursor_blur_speed, s.cursor_blur_hide, s.cursor_shake, s.cursor_shake_size),
             icon_shadow: s.dock_icon_shadow,
             window_title_size: s.dock_window_title_size,
             app_icon: s.app_icon.clone(),
@@ -732,6 +748,8 @@ mod tests {
         assert_eq!(parse_command("hello"), Command::Nothing);
         assert_eq!(parse_command(""), Command::Nothing);
         assert_eq!(parse_command("STOP now"), Command::Nothing);
+        assert_eq!(pin_path("pin-path C:\\Işık\\My phone.lnk\r"), Some("C:\\Işık\\My phone.lnk".into()));
+        assert!(pin_path("reload").is_none() && pin_path("pin-path").is_none());
     }
 
     #[test]
@@ -761,7 +779,7 @@ mod tests {
     }
 
     fn keys(reserve: bool, city: &str) -> Keys {
-        Keys { reserve, keep_room: false, position: crate::settings::DockPosition::Bottom, city: city.into(), weather_location: false, weather_fahrenheit: false, look: [52, 50, 67, 62], magnify: crate::settings::DockMagnify::Full, animations: crate::settings::AnimPref::System, own_start: true, emoji_panel: false, emoji_panel_stay_open: false, emoji_look: None, shell_clip_panel: false, clip_keep_pins: false, own_control_centre: true, volume_mixer: false, own_calendar: true, calendar_weeks: false, own_notifications: true, status: Default::default(), side_tall: false, side_same: true, side_size: 100, other_same: true, other_size: 100, tray_compact: false, tray_two_rows: false, tray_chevron_left: false, tray_all_icons: false, show_desktop: false, clock_seconds: false, start_logo_round: false, battery_level: false, battery_block: false, network_speed: false, labels: false, pins_left: false, apps_left: false, left_centre: None, merge_left: false, seasonal: false, hover_previews: true, hyperisland: false, app_menu: true, app_menu_hidden: Vec::new(), middle_click_close: false, gap_menu: false, gap_click_at_once: false, thin_when_maximized: true, compact_when_thin: false, window_titles: false, maximized_backdrop: crate::settings::DockMaximizedBackdrop::Off, backdrop_always: false, unified: false, app_theme: None, start_recommended: true, power_skip_confirmation: false, start_app_overview: false, start_grow: true, start_size: 100, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, middle_shape: (false, false, false, String::new(), false, false, false), task_manager: (false, String::new()), shell: [false; 6], desktop_only: false, corner_radius: 24, edge_gap: 4, icon_gap: 10, preview_size: 100, preview_open_ms: 80, preview_switch_ms: 200, preview_close_ms: 300, desktop_live_wallpaper: false, cursor_blur: (false, rf_win::cursor_blur::Params::default().opacity, rf_win::cursor_blur::Params::default().length, rf_win::cursor_blur::Params::default().min_speed, rf_win::cursor_blur::Params::default().hide, false), icon_shadow: false, keep_thin_on_hover: false, thin_when_idle: false, middle_low: false, window_title_size: crate::settings::DOCK_WINDOW_TITLE_SIZE, clock_hide_date: false, text_color: String::new(), active_accent: false, hide_volume_popup: false, font: None, pins_main_only: false, app_icon: None, all_desktops: false, preview_controls: false }
+        Keys { reserve, keep_room: false, shown_on: Vec::new(), position: crate::settings::DockPosition::Bottom, city: city.into(), weather_location: false, weather_fahrenheit: false, look: [52, 50, 67, 62], magnify: crate::settings::DockMagnify::Full, animations: crate::settings::AnimPref::System, own_start: true, emoji_panel: false, emoji_panel_stay_open: false, emoji_look: None, shell_clip_panel: false, clip_keep_pins: false, own_control_centre: true, volume_mixer: false, own_calendar: true, calendar_weeks: false, own_notifications: true, status: Default::default(), side_tall: false, side_same: true, side_size: 100, other_same: true, other_size: 100, tray_compact: false, tray_two_rows: false, tray_chevron_left: false, tray_all_icons: false, show_desktop: false, clock_seconds: false, start_logo_round: false, battery_level: false, battery_block: false, network_speed: false, labels: false, pins_left: false, apps_left: false, left_centre: None, merge_left: false, seasonal: false, hover_previews: true, hyperisland: false, app_menu: true, app_menu_hidden: Vec::new(), middle_click_close: false, gap_menu: false, gap_click_at_once: false, thin_when_maximized: true, compact_when_thin: false, window_titles: false, maximized_backdrop: crate::settings::DockMaximizedBackdrop::Off, backdrop_always: false, unified: false, app_theme: None, start_recommended: true, power_skip_confirmation: false, start_app_overview: false, start_grow: true, start_size: 100, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, middle_shape: (false, false, false, String::new(), false, false, false), task_manager: (false, String::new()), shell: [false; 6], desktop_only: false, corner_radius: 24, edge_gap: 4, icon_gap: 10, preview_size: 100, preview_open_ms: 80, preview_switch_ms: 200, preview_close_ms: 300, desktop_live_wallpaper: false, cursor_blur: (false, rf_win::cursor_blur::Params::default().opacity, rf_win::cursor_blur::Params::default().length, rf_win::cursor_blur::Params::default().min_speed, rf_win::cursor_blur::Params::default().hide, false, rf_win::cursor_blur::SHAKE_SIZE), icon_shadow: false, keep_thin_on_hover: false, thin_when_idle: false, middle_low: false, window_title_size: crate::settings::DOCK_WINDOW_TITLE_SIZE, clock_hide_date: false, text_color: String::new(), active_accent: false, hide_volume_popup: false, font: None, pins_main_only: false, app_icon: None, all_desktops: false, preview_controls: false }
     }
 
     #[test]
@@ -854,6 +872,7 @@ mod tests {
             |s| s.dock_places_main_only = true,
             |s| s.desktop_live_wallpaper = true,
             |s| s.dock_autohide_keep_room = true,
+            |s| s.dock_autohide_shown_on.push("screen".into()),
             // the pointer motion blur's helper runs in the dock's process while the Dock is on
             |s| s.cursor_blur = true,
             |s| s.cursor_blur_opacity = 80,
@@ -861,6 +880,7 @@ mod tests {
             |s| s.cursor_blur_speed = 60,
             |s| s.cursor_blur_hide = false,
             |s| s.cursor_shake = true,
+            |s| s.cursor_shake_size = 80,
             |s| s.app_icon = Some(r"C:\icons\rf.ico".into()),
             |s| s.dock_hypertask = !s.dock_hypertask,
             |s| s.dock_task_manager_program = r"C:\Argus\argus.exe".into(),

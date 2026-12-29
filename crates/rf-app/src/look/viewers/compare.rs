@@ -491,6 +491,10 @@ impl CompareView {
             .child(
                 div().id(("cmp-photo", side)).relative().flex_1().min_h_0().w_full().overflow_hidden()
                     .on_scroll(cx.listener(move |v, ev: &ScrollEvent, window, cx| {
+                        // (the wheel held and moved is no zoom)
+                        if rf_ui::wheel_pan::sending() {
+                            return;
+                        }
                         let notches = match ev.delta {
                             ScrollDelta::Pixels(p) => f32::from(p.y) / 100.,
                             ScrollDelta::Lines(l) => l.y / 3.,
@@ -998,7 +1002,8 @@ impl CompareView {
                     .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _, cx| {
                         let d = ev.delta.pixel_delta(row_h);
                         let sideways = if ev.modifiers.shift { f32::from(d.y) } else { f32::from(d.x) };
-                        if sideways != 0.0 {
+                        // (the wheel held and moved down says a trace of sideways, see `rf_ui::wheel_pan`)
+                        if sideways.abs() > 0.01 {
                             this.hoff = (this.hoff - sideways).clamp(0.0, max_off);
                             cx.notify();
                             cx.stop_propagation();

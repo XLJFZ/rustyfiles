@@ -189,9 +189,10 @@ pub struct Zone {
 
 impl Zone {
     /// Restrict entry to the actual compact row while retaining the full-width region for a grown dock.
-    pub fn set_entry_width(&mut self, full: Rect, width: i32) {
+    /// `from_left`: the row keeps its left end, and is not in the middle of the full width.
+    pub fn set_entry_width(&mut self, full: Rect, width: i32, from_left: bool) {
         let width = width.clamp(0, full.width().max(0));
-        let left = full.left + (full.width() - width) / 2;
+        let left = full.left + if from_left { 0 } else { (full.width() - width) / 2 };
         self.enter.left = left;
         self.enter.right = left + width;
     }

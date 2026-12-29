@@ -289,6 +289,9 @@ fn with_image_crate_frames(
         let (width, height) = (frames[0].0.width, frames[0].0.height);
         return Ok(Decoded { source: DecodedSource::Image, frames, orientation: 1, exif: Vec::new(), width, height });
     }
+    if format == image::ImageFormat::OpenExr {
+        super::exr_strips::check(bytes)?;
+    }
     let mut dec = reader.into_decoder()?;
     let (orientation, exif) = dec.exif_metadata().ok().flatten().map(|r| exif_fields(&r, default_orientation)).unwrap_or((default_orientation, Vec::new()));
     // DirectLook decodes JPEGs here, bypassing the pane's colour transform (#2171).
@@ -762,7 +765,13 @@ pub(crate) fn web_picture_size(path: &Path) -> Option<(u32, u32)> {
 /// A JPEG XL picture's size as shown (width, height): from the codestream's SizeHeader and the orientation in its ImageMetadata
 /// (ISO/IEC 18181-1), in a bare codestream or inside the box container (`jxlc`, or the first `jxlp`). None for anything else.
 fn jxl_size<R: Read + Seek>(r: &mut R) -> Option<(u32, u32)> {
+    jxl_header(r).map(|(size, _)| size)
+}
+
+pub(crate) fn jxl_header<R: Read + Seek>(r: &mut R) -> Option<((u32, u32), Option<(u8, bool)>)> {
     let mut sig = [0u8; 12];
+    let mut b = [0u8; 48];
+    let mut limit = b.len();
     r.read_exact(&mut sig[..2]).ok()?;
     let start = if sig[..2] == [0xff, 0x0a] {
         0
@@ -785,21 +794,24 @@ fn jxl_size<R: Read + Seek>(r: &mut R) -> Option<(u32, u32)> {
                 size = u64::from_be_bytes(l);
                 head = 16;
             }
-            match &h[4..8] {
-                b"jxlc" => found = Some(at + head),
-                b"jxlp" => found = Some(at + head + 4),
-                _ => {}
-            }
-            if found.is_some() || size < head {
+            if matches!(&h[4..8], b"jxlc" | b"jxlp") {
+                if &h[4..8] == b"jxlp" {
+                    let mut index = [0; 4];
+                    r.read_exact(&mut index).ok()?;
+                    if u32::from_be_bytes(index) & 0x7fff_ffff != 0 { return None; }
+                    head += 4;
+                }
+                if size != 0 { limit = size.checked_sub(head)?.min(limit as u64) as usize; }
+                found = Some(at.checked_add(head)?);
                 break;
             }
-            at += size;
+            if size < head { return None; }
+            at = at.checked_add(size)?;
         }
         found?
     };
-    let mut b = [0u8; 24];
     r.seek(SeekFrom::Start(start)).ok()?;
-    let n = r.read(&mut b).ok()?;
+    let n = r.read(&mut b[..limit]).ok()?;
     if n < 4 || b[..2] != [0xff, 0x0a] {
         return None;
     }
@@ -832,11 +844,51 @@ fn jxl_size<R: Read + Seek>(r: &mut R) -> Option<(u32, u32)> {
         }
     };
     // ImageMetadata: all_default, then extra_fields, then the orientation (1-8) if there are extra fields
-    let orientation = match bits(1) {
-        Some(0) if bits(1) == Some(1) => bits(3).map_or(1, |o| o + 1),
-        _ => 1,
+    let default = bits(1);
+    let extra = default == Some(0) && bits(1) == Some(1);
+    let orientation = if extra { bits(3).unwrap_or(0) + 1 } else { 1 };
+    let size = if orientation > 4 { (h, w) } else { (w, h) };
+    let depth = match default {
+        Some(1) => Some((8, false)),
+        Some(0) => jxl_sample_bits(&mut bits, extra),
+        _ => None,
     };
-    Some(if orientation > 4 { (h, w) } else { (w, h) })
+    Some((size, depth))
+}
+
+fn jxl_sample_bits(mut bits: impl FnMut(usize) -> Option<u32>, extra: bool) -> Option<(u8, bool)> {
+    // Skip optional intrinsic size, preview and animation before BitDepth.
+    if extra {
+        for preview in [false, true] {
+            if bits(1)? == 0 { continue; }
+            let small = bits(1)? != 0;
+            for axis in 0..2 {
+                if axis == 1 && bits(3)? != 0 { break; }
+                let width = match (preview, small) {
+                    (false, true) => 5,
+                    (false, false) => [9, 13, 18, 30][bits(2)? as usize],
+                    (true, true) => [0, 0, 5, 9][bits(2)? as usize],
+                    (true, false) => [6, 8, 10, 12][bits(2)? as usize],
+                };
+                bits(width)?;
+            }
+        }
+        if bits(1)? != 0 {
+            for widths in [[0, 0, 10, 30], [0, 0, 8, 10], [0, 3, 16, 32]] {
+                let width = widths[bits(2)? as usize];
+                bits(width)?;
+            }
+            bits(1)?;
+        }
+    }
+    let float = bits(1)? != 0;
+    let code = bits(2)? as usize;
+    let depth = if code == 3 { 1 + bits(6)? } else if float { [32, 16, 24][code] } else { [8, 10, 12][code] };
+    if float {
+        let exp = bits(4)? + 1;
+        if !(2..=8).contains(&exp) || !(2..=23).contains(&depth.checked_sub(exp + 1)?) { return None; }
+    } else if depth > 31 { return None; }
+    Some((depth as u8, float))
 }
 
 /// Resmi tam çözünürlükte (en uzun kenar en çok `max_side`) çözer; sırayla dener.
@@ -1129,6 +1181,10 @@ mod tests {
     /// JPEG XL codec (the picture then came from a thumbnail handler and the window stayed at 800 × 600).
     #[test]
     fn a_jpeg_xl_header_gives_the_picture_size() {
+        let rgb16 = [0xff, 0x0a, 0xc2, 0xa9, 0xa8, 0xfa, 0xe3, 0x27, 0x21, 0x93, 0x0b, 0x01];
+        assert_eq!(super::jxl_header(&mut std::io::Cursor::new(rgb16)), Some(((8150, 5433), Some((16, false)))));
+        assert_eq!(super::jxl_header(&mut std::io::Cursor::new(&rgb16[..7])), Some(((8150, 5433), None)));
+        assert_eq!(super::jxl_header(&mut std::io::Cursor::new([0xff, 0x0a, 0xff, 0x03])), Some(((512, 256), Some((8, false)))));
         use super::jxl_size;
         use std::io::Cursor;
         // bare codestreams made by our own encoder (rf-jxl): 1234 × 567, 64 × 64

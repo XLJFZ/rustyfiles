@@ -1,3 +1,5 @@
+> **Historical note.** Use Settings › Appearance › Window › Look like Windows File Explorer. It remains off by default.
+
 # Windows File Explorer appearance
 
 The optional **Windows File Explorer look** switch is in Settings > Appearance. It is

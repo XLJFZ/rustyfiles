@@ -1,3 +1,5 @@
+> **Historical note.** Under Settings › Appearance › Theme and colours, use File and folder icons for a Freedesktop pack and Installed theme for a [theme folder](../themes.md).
+
 # Freedesktop Icon Themes — Design Document
 
 ## Overview

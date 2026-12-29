@@ -381,8 +381,10 @@ fn show_windowed(parts: Parts, restore: Option<FocusHandle>, owner_hwnd: isize, 
     let height = 220.;
     let origin = origin_in_sight(width, height, window, cx);
     let dark = Palette::for_window(window).dark;
-    // Automatic keeps the dialog's glass. A chosen menu material takes precedence (issue 3660).
-    let surface = theme::popup(cx, true, false);
+    // Automatic keeps the dialog's glass. A chosen menu material takes precedence (issue 3660). A window without glass that asks this
+    // way only because it is partly off the screen keeps the plain card its dialogs are at any other place (issue 7494).
+    let glass = topmost || (crate::settings::glass_available() && crate::glass::shown(owner_hwnd));
+    let surface = theme::popup(cx, glass, !glass);
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, size(px(width), px(height))))),
         display_id: window.display(cx).map(|d| d.id()),
@@ -861,6 +863,8 @@ impl Render for DialogView {
             .items_center()
             .justify_center()
             .occlude()
+            // (in the window of its own; the main window has the layer already)
+            .children(if windowed { rf_ui::wheel_pan::in_window(window, cx) } else { None })
             .when(!windowed, |d| d.bg(hsla(0., 0., 0., 0.35)))
             .when(windowed, |d| d.items_start())
             .when_some(top, |d, t| d.items_start().pt(px(t)))

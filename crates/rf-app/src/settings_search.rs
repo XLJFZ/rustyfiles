@@ -22,6 +22,8 @@ pub(crate) struct Doc {
     pub page: String,
     /// The keys its row shows now, where its texts name another (`settings_keys`, issue 6326).
     pub keys: String,
+    /// The names of what can be chosen in it, as shown: a list's entries, a card's chips or boxes (issue 7195).
+    pub choices: Vec<String>,
 }
 
 /// How a setting was found (design 3.2), the best last so that a greater one sorts first.
@@ -29,6 +31,8 @@ pub(crate) struct Doc {
 pub(crate) enum Tier {
     /// All but one word of a query of three or more (tier 5): shown apart, under "Partly matching".
     Partly,
+    /// A word only one of its choices holds ("End task"), the other words in the same choice or in its texts or its page's (issue 7195).
+    Choice,
     /// Every word somewhere in its texts or its page's (tier 4).
     Anywhere,
     /// Every word in its title, the words people use for it, its old names or its field (tier 3).
@@ -52,6 +56,8 @@ pub(crate) enum Why {
     Word(String),
     /// By a name it had before (as it was written).
     OldName(&'static str),
+    /// By one of its choices (as it is shown).
+    Choice(String),
 }
 
 /// One setting found: which [`Doc`], how, and why.
@@ -67,13 +73,15 @@ pub(crate) struct Hit {
     popular: i32,
     /// Found only through its page's name or blurb: these keep the page's order (issue 4694).
     by_page: bool,
+    /// Found by a choice that is the query, not one that only holds its words.
+    whole: bool,
 }
 
 impl Hit {
     /// A setting listed by a filter chip with no query (M29): nothing matched, so nothing to say and no rank; the list keeps the
     /// pages' order.
     pub(crate) fn listed(index: usize) -> Hit {
-        Hit { index, tier: Tier::Exact, why: Why::Own, inner: 0, popular: 0, by_page: true }
+        Hit { index, tier: Tier::Exact, why: Why::Own, inner: 0, popular: 0, by_page: true, whole: false }
     }
 }
 
@@ -705,9 +713,29 @@ struct Indexed {
     fields: Vec<&'static str>,
     desc: Words,
     page: Words,
+    choices: Vec<Choice>,
     phrases: Vec<(Vec<String>, &'static str)>,
     switch: bool,
     popular: i32,
+}
+
+/// One thing that can be chosen in a setting: its name as shown, its words there and in English, and those names' own content words
+/// (to know a query that is the whole name).
+struct Choice {
+    shown: String,
+    words: Words,
+    names: Vec<Vec<String>>,
+}
+
+fn choice(shown: &str) -> Choice {
+    // (a name can be made of several texts: "Hızlı (varsayılan)" has no English as a whole, its parts have)
+    let en: Vec<&str> = match crate::i18n::english_of(shown) {
+        Some(en) => vec![en],
+        None => shown.split(['(', ')', '/']).filter_map(|part| crate::i18n::english_of(part.trim())).collect(),
+    };
+    let mut texts = vec![shown];
+    texts.extend(en);
+    Choice { shown: shown.to_string(), words: words_of(&texts), names: texts.iter().map(|t| parse(t).content).filter(|c| !c.is_empty()).collect() }
 }
 
 fn index(d: &Doc, known: &Known) -> Indexed {
@@ -741,6 +769,7 @@ fn index(d: &Doc, known: &Known) -> Indexed {
         fields,
         desc: words_of(&[&d.desc, desc_en, &d.keys]),
         page: words_of(&[&d.page]),
+        choices: d.choices.iter().map(|c| choice(c)).collect(),
         phrases,
         switch: known.switches.contains(&d.title),
         popular: key.and_then(|k| POPULAR.iter().position(|p| *p == k)).map_or(0, |i| 30 - i as i32),
@@ -751,6 +780,35 @@ fn index(d: &Doc, known: &Known) -> Indexed {
 /// "working"). A typo never makes this tier (design 3.3).
 fn in_query(p: &str, q: &Query) -> bool {
     q.words.iter().any(|w| w == p || (p.chars().count() >= 4 && w.starts_with(p)))
+}
+
+/// The best way a word is in any of a setting's texts or its page's, its choices aside.
+fn in_texts(ix: &Indexed, w: &str) -> Option<Kind> {
+    [&ix.title_ui, &ix.title_en, &ix.syn, &ix.desc, &ix.page].into_iter().chain(ix.old.iter().map(|o| &o.1)).filter_map(|t| best_in(w, t)).max()
+}
+
+/// Whether a setting's texts hold the query only when a typo in it is forgiven ("night" for "right").
+fn needs_typo(ix: &Indexed, q: &Query) -> bool {
+    q.content.iter().any(|w| in_texts(ix, w) == Some(Kind::Typo))
+}
+
+/// The choice of a setting that answers the query, if one does: one choice holds at least one of the words, and those it does not
+/// hold are in the setting's texts or its page's ("dock end task"). A typo never counts: there are many choices, and most are short.
+fn by_choice<'a>(ix: &'a Indexed, q: &Query) -> Option<(&'a Choice, i32, bool)> {
+    let elsewhere: Vec<bool> = q.content.iter().map(|w| in_texts(ix, w).is_some_and(|k| k > Kind::Typo)).collect();
+    let mut best: Option<(&Choice, i32, bool)> = None;
+    for c in &ix.choices {
+        let found: Vec<Option<Kind>> = q.content.iter().map(|w| best_in(w, &c.words).filter(|k| *k > Kind::Typo)).collect();
+        if found.iter().all(Option::is_none) || found.iter().zip(&elsewhere).any(|(k, other)| k.is_none() && !other) {
+            continue;
+        }
+        let whole = c.names.contains(&q.content);
+        let inner = found.into_iter().flatten().map(bonus).sum::<i32>();
+        if best.as_ref().is_none_or(|b| (whole, inner) > (b.2, b.1)) {
+            best = Some((c, inner, whole));
+        }
+    }
+    best
 }
 
 /// The best way a setting matches the query, if it does: (tier, the order inside it, why, found by its page only).
@@ -800,7 +858,11 @@ fn score(ix: &Indexed, q: &Query) -> Option<(Tier, i32, Why, bool)> {
     // (the start of words or whole words is worth at most the room below the next tier; a typo always costs)
     let cap = |s: i32| s.min(90);
     let in_title = q.intent_words.iter().filter(|v| ix.title_ui.list.contains(v) || ix.title_en.list.contains(v)).count() as i32 * 20;
-    if let Some(s) = title {
+    let choice = by_choice(ix, q);
+    if let Some((c, s, true)) = choice.as_ref().filter(|_| needs_typo(ix, q)) {
+        // (the choice is the query as it is written, the other texts only look like it)
+        take((Tier::Choice, cap(*s), Why::Choice(c.shown.clone()), false));
+    } else if let Some(s) = title {
         take((Tier::Title, cap(s + in_title) + if all_ui { 10 } else { 0 }, Why::Own, false));
     } else if let Some(s) = words {
         take((Tier::Words, cap(s), why, false));
@@ -809,6 +871,8 @@ fn score(ix: &Indexed, q: &Query) -> Option<(Tier, i32, Why, bool)> {
     } else if paged {
         // (only through the page's name or blurb: below the settings that name the words themselves, issue 4694)
         take((Tier::Anywhere, -30, Why::Own, true));
+    } else if let Some((c, s, _)) = choice {
+        take((Tier::Choice, cap(s), Why::Choice(c.shown.clone()), false));
     } else if q.content.len() >= 3 && matched + 1 >= q.content.len() {
         take((Tier::Partly, 0, Why::Own, false));
     }
@@ -816,7 +880,33 @@ fn score(ix: &Indexed, q: &Query) -> Option<(Tier, i32, Why, bool)> {
 }
 
 fn scored(ix: &[Indexed], q: &Query) -> Vec<Hit> {
-    ix.iter().enumerate().filter_map(|(index, x)| score(x, q).map(|(tier, inner, why, by_page)| Hit { index, tier, why, inner, popular: x.popular, by_page })).collect()
+    ix.iter().enumerate().filter_map(|(index, x)| score(x, q).map(|(tier, inner, why, by_page)| Hit { index, tier, whole: tier == Tier::Choice && by_choice(x, q).is_some_and(|c| c.2), why, inner, popular: x.popular, by_page })).collect()
+}
+
+/// The most settings a query finds by their choices alone.
+const CHOICE_ROWS: usize = 5;
+
+/// Keeps the choices many settings have ("Left", "Small", "Default") from filling the results. When more than [`CHOICE_ROWS`]
+/// settings are found by a choice, only those whose choice is the whole query stay; when these are too many as well, the word says
+/// nothing about which setting is meant, and none stays beside results of a better tier. With no such results the first ones stay.
+fn thin_choices(hits: &mut Vec<Hit>) {
+    let count = |hits: &[Hit], whole: bool| hits.iter().filter(|h| h.tier == Tier::Choice && (h.whole || !whole)).count();
+    if count(hits, false) <= CHOICE_ROWS {
+        return;
+    }
+    if count(hits, true) > 0 {
+        hits.retain(|h| h.tier != Tier::Choice || h.whole);
+    }
+    let room = match count(hits, false) {
+        n if n <= CHOICE_ROWS => return,
+        _ if hits.iter().any(|h| h.tier > Tier::Choice) => 0,
+        _ => CHOICE_ROWS,
+    };
+    let mut kept = 0;
+    hits.retain(|h| {
+        kept += usize::from(h.tier == Tier::Choice);
+        h.tier != Tier::Choice || kept <= room
+    });
 }
 
 /// The settings to search, with their words folded once (a search per keystroke then only compares).
@@ -840,10 +930,14 @@ impl Index {
         }
         let q = parse(query);
         let mut hits = scored(&self.ix, &q);
+        // a query that is the name of a choice has no typo in it: "night light" is not "right" and "light", which many settings hold
+        let named = hits.iter().any(|h| h.whole);
+        let meant = |h: &Hit, q: &Query| !named || h.tier == Tier::Choice || h.tier > Tier::Title || !needs_typo(&self.ix[h.index], q);
+        hits.retain(|h| meant(h, &q));
         // "auto hide" for "autohide", "hyper mouse" for "HyperMouse": the words written together, when nothing better was found
         if q.content.len() >= 2 && hits.iter().all(|h| h.tier <= Tier::Anywhere) {
             let joined = Query { content: vec![q.content.concat()], shown: vec![q.shown.join(" ")], ..q.clone() };
-            for mut h in scored(&self.ix, &joined) {
+            for mut h in scored(&self.ix, &joined).into_iter().filter(|h| meant(h, &joined)) {
                 h.inner -= 40;
                 match hits.iter_mut().find(|x| x.index == h.index) {
                     Some(x) if (h.tier, h.inner) > (x.tier, x.inner) => *x = h,
@@ -856,6 +950,7 @@ impl Index {
             let len = |h: &Hit| if h.by_page { 0 } else { self.lens[h.index] };
             (b.tier, b.inner, b.popular).cmp(&(a.tier, a.inner, a.popular)).then(len(a).cmp(&len(b))).then(a.index.cmp(&b.index))
         });
+        thin_choices(&mut hits);
         hits
     }
 }
@@ -1041,22 +1136,22 @@ mod tests {
     fn corpus() -> Vec<Doc> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        let mut add = |title: &str, desc: &str, sub: Sub| {
+        let mut add = |title: &str, desc: &str, sub: Sub, choices: Vec<String>| {
             if seen.insert(title.to_string()) {
-                out.push(Doc { title: title.into(), desc: desc.into(), page: crate::settings_view::page_words(sub), ..Default::default() });
+                out.push(Doc { title: title.into(), desc: desc.into(), page: crate::settings_view::page_words(sub), choices, ..Default::default() });
             }
         };
         for e in crate::dock_page::entries() {
-            add(e.title, e.desc.unwrap_or(""), e.section.sub());
+            add(e.title, e.desc.unwrap_or(""), e.section.sub(), crate::dock_page::choice_names(&e));
         }
         for e in crate::desktop_page::entries() {
-            add(e.title, e.desc, Sub::Desktop);
+            add(e.title, e.desc, Sub::Desktop, Vec::new());
         }
         for &(field, title, _) in LABELS {
-            add(t(title), "", sub_of(field));
+            add(t(title), "", sub_of(field), Vec::new());
         }
         for &(title, sub) in DRAWN_WITH_CX {
-            add(t(title), "", sub);
+            add(t(title), "", sub, Vec::new());
         }
         out
     }
@@ -1187,6 +1282,65 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// Issue 7195: a setting is found by the name of a choice in it, in the shown language and in English, below the settings whose
+    /// own texts hold the words, and the result says which choice it was.
+    #[test]
+    fn a_setting_is_found_by_the_name_of_a_choice() {
+        for lang in [Lang::En, Lang::Tr] {
+            crate::i18n::set(lang);
+            let menu = Doc { title: t("Sağ tık menüsünde gösterilenler").into(), page: "Dock".into(), choices: vec![t("Görevi sonlandır").into(), t("Özellikler").into()], ..Default::default() };
+            let told = Doc { title: "Middle click".into(), desc: "Runs End task".into(), ..Default::default() };
+            let docs = [menu, told];
+            let hits = search(&docs, "end task");
+            assert_eq!(hits.iter().map(|h| (h.index, h.tier)).collect::<Vec<_>>(), [(1, Tier::Anywhere), (0, Tier::Choice)], "{lang:?}");
+            assert_eq!(hits[1].why, Why::Choice(t("Görevi sonlandır").into()));
+            // the start of a word, and a word of its page beside the choice's
+            assert_eq!(search(&docs, "dock end ta").first().map(|h| h.index), Some(0), "{lang:?}");
+            // the words of two choices are not one choice; a typo is not forgiven here
+            assert!(search(&docs, "task properties").is_empty(), "{lang:?}");
+            assert!(search(&docs, "properteis").is_empty(), "{lang:?}");
+        }
+        crate::i18n::set(Lang::Tr);
+        let docs = [Doc { title: "x".into(), choices: vec![format!("{} (120 px)", t("Görevi sonlandır"))], ..Default::default() }];
+        assert_eq!(search(&docs, "end task").len(), 1, "a name made of parts has the English of its parts");
+        assert_eq!(search(&docs, "görevi").len(), 1);
+    }
+
+    /// Issue 7195: the name of a choice is not taken for a misspelt other word: "night light" found every setting with "right" and
+    /// "light" in it, above the one with that choice.
+    #[test]
+    fn the_name_of_a_choice_is_not_a_typo() {
+        let docs = [
+            Doc { title: "Light theme".into(), desc: "Beside the right pane".into(), ..Default::default() },
+            Doc { title: "Shown in the control centre".into(), desc: "Light, at the right".into(), choices: vec!["Night light".into(), "Sound".into()], ..Default::default() },
+            // ("nightlight", the words written together, looks like this one)
+            Doc { title: "Performance mode".into(), desc: "A plain highlight".into(), ..Default::default() },
+        ];
+        let found = |q: &str| search(&docs, q).iter().map(|h| (h.index, h.tier)).collect::<Vec<_>>();
+        assert_eq!(found("night light"), [(1, Tier::Choice)]);
+        // a word that is no choice is forgiven as before
+        assert_eq!(found("rihgt").len(), 2);
+    }
+
+    /// Issue 7195: a choice many settings have does not fill the results.
+    #[test]
+    fn a_choice_many_settings_have_does_not_fill_the_results() {
+        let doc = |title: &str, choice: &str| Doc { title: title.into(), choices: vec![choice.into()], ..Default::default() };
+        let mut docs: Vec<Doc> = (0..CHOICE_ROWS).map(|i| doc(&format!("Place {i}"), "Left")).collect();
+        assert_eq!(search(&docs, "left").len(), CHOICE_ROWS);
+        // the choices that only hold the word go first
+        docs.push(doc("Buttons", "Left and right"));
+        assert_eq!(search(&docs, "left").len(), CHOICE_ROWS);
+        assert!(search(&docs, "left").iter().all(|h| docs[h.index].title != "Buttons"));
+        assert_eq!(search(&docs, "left right").len(), 1);
+        // too many are the word itself: the first ones stay only while nothing better is found
+        docs.push(doc("Side", "Left"));
+        assert_eq!(search(&docs, "left").len(), CHOICE_ROWS);
+        docs.push(Doc { title: "Left island".into(), ..Default::default() });
+        let hits = search(&docs, "left");
+        assert_eq!(hits.iter().map(|h| docs[h.index].title.as_str()).collect::<Vec<_>>(), ["Left island"]);
     }
 
     /// Design 3.7, the structure of the results: by page in the order of each page's best, five a page and the rest counted, the

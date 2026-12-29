@@ -750,6 +750,13 @@ impl Render for ImageView {
             .overflow_hidden()
             .bg(bg)
             .on_scroll(cx.listener(|v, ev: &ScrollEvent, window, cx| {
+                // the wheel held and moved takes the picture along, as the left button does; it does not zoom
+                if rf_ui::wheel_pan::sending() {
+                    let by = ev.delta.pixel_delta(window.line_height());
+                    v.offset = (v.offset.0 + f32::from(by.x), v.offset.1 + f32::from(by.y));
+                    cx.notify();
+                    return;
+                }
                 // çentik: Windows'ta 3 satır (yumuşak kaydırma bunu parçalara bölerek gönderir);
                 // dokunmatik yüzeyin piksel kaydırmasında ~100 piksel
                 let dy = match ev.delta {
@@ -834,6 +841,9 @@ impl Render for ImageView {
                     .bottom(px(12.))
                     .max_h(px((area.1 - 80.0).max(100.0)))
                     .overflow_y_scroll()
+                    // Keep wheel scrolling and left clicks on the EXIF card from zooming, panning, or resetting the picture behind it.
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .p_3()
                     .gap_0p5()
                     .rounded(px(8.))

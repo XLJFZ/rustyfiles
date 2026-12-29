@@ -151,13 +151,14 @@ impl Workspace {
         let area_w = self.viewport_w - side_w - card_side();
         let h = pp::bottom_layout(area_w, self.preview_dock.area_h(viewport_h), self.preview_dock.height, stacked).pane_h?;
         // (not while a name is edited: see Workspace::render's side pane, issue 653)
-        let renaming = self.active_tab().read(cx).renaming.is_some();
+        let bars = self.bars_pane(cx);
+        let renaming = bars.read(cx).renaming.is_some();
         let target = self.pane_target(cx);
         let pair = self.preview_pair(cx);
         self.preview_dock.told_wide = true;
         self.preview.update(cx, |pv, cx| {
             if !renaming {
-                pv.set_browsing_target(target, self.active_tab(), cx);
+                pv.set_browsing_target(target, &bars, cx);
             }
             pv.set_pair(pair, cx);
             // (the top border takes one pixel of the frame)
@@ -173,6 +174,7 @@ impl Workspace {
                 .border_color(p.divider)
                 .child(self.pane_content(p, cx))
                 .on_key_down(cx.listener(Self::preview_key))
+                .capture_any_mouse_down(cx.listener(Self::bars_pressed))
                 .child(top_resize_handle("preview-resize-h", ResizePreviewBottom))
                 .into_any_element(),
         )

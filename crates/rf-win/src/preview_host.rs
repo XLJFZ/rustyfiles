@@ -283,6 +283,24 @@ pub fn lookup_handler(path: &Path) -> HandlerLookup {
     lookup_handler_with(&ext, &WinReg)
 }
 
+/// Whether Windows marked `path` as downloaded from the internet (its `Zone.Identifier` stream names the Internet or the Restricted
+/// zone): the files Office opens in Protected View. Reads a small stream beside the file: not on the interface's thread.
+///
+/// WHY: Word's, Excel's and PowerPoint's preview handlers refuse such a file (Word answers the file with E_NOTIMPL and its
+/// DoPreview with E_FAIL; Excel and PowerPoint load nothing either), after starting Word or Excel for it (Excel takes ~9 s). The
+/// pane then stayed empty without a word, and an e-mail attachment or a download never showed (Word 16.0.20625, Windows 11 26300).
+pub fn from_the_internet(path: &Path) -> bool {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    std::fs::read(&stream).ok().and_then(|b| zone_of(&String::from_utf8_lossy(&b))).is_some_and(|zone| zone >= 3)
+}
+
+/// The zone a `Zone.Identifier` stream names (`ZoneId=3` under `[ZoneTransfer]`: 3 the Internet, 4 Restricted sites; 0–2 this
+/// computer, the intranet and trusted sites).
+pub fn zone_of(text: &str) -> Option<u32> {
+    text.lines().find_map(|l| l.trim().trim_start_matches('\u{feff}').strip_prefix("ZoneId=")?.trim().parse().ok())
+}
+
 /// CLSID of the preview handler registered for `path`'s type, if any.
 pub fn handler_for(path: &Path) -> Option<GUID> {
     match lookup_handler(path) {
@@ -318,6 +336,8 @@ struct Player {
     asked: Option<(bool, std::time::Instant)>,
     /// Where the first play starts, in seconds (the file was left at this point earlier: `media_play_from`).
     start_at: Option<f64>,
+    /// Hears when MFPlay gives the file up (see [`PlayerEvents`]).
+    _events: windows::Win32::Media::MediaFoundation::IMFPMediaPlayerCallback,
 }
 
 const PLAY_TIMER: usize = 1;
@@ -326,12 +346,14 @@ const ASKED_HOLDS: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// What the video's own window tells the app: clicks on the picture land on that window, never
 /// on the app's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MediaEvent {
     /// Playback was started or paused (by the app or by a click on the picture).
     Playing(bool),
     /// The picture was double-clicked.
     DoubleClick,
+    /// Windows cannot play this file (named, for the word may come when the next one is already asked for).
+    Failed(PathBuf),
 }
 
 static MEDIA_EVENTS: std::sync::Mutex<Option<Box<dyn Fn(MediaEvent) + Send>>> = std::sync::Mutex::new(None);
@@ -344,6 +366,28 @@ pub fn set_media_events(f: impl Fn(MediaEvent) + Send + 'static) {
 fn emit(e: MediaEvent) {
     if let Some(f) = MEDIA_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         f(e);
+    }
+}
+
+/// What MFPlay says about the file `path`. Only its giving up is of use; the rest is asked for (`media_state`).
+///
+/// WHY: MFPlay opens a file it has no decoder for (H.264 in 4:2:2 or 10 bit, what cameras record), tells its length, and only says
+/// no when it is to play, a third of a second in. Nobody listened: DirectLook stayed black until its wait for the file ran out.
+#[windows::core::implement(windows::Win32::Media::MediaFoundation::IMFPMediaPlayerCallback, Agile = false)]
+struct PlayerEvents {
+    path: PathBuf,
+}
+
+impl windows::Win32::Media::MediaFoundation::IMFPMediaPlayerCallback_Impl for PlayerEvents_Impl {
+    fn OnMediaPlayerEvent(&self, header: *const windows::Win32::Media::MediaFoundation::MFP_EVENT_HEADER) {
+        use windows::Win32::Media::MediaFoundation::{MFP_EVENT_TYPE_ERROR, MFP_MEDIAPLAYER_STATE_EMPTY};
+        // SAFETY: MFPlay's own header, valid for the length of the call
+        let Some(h) = (unsafe { header.as_ref() }) else { return };
+        // (empty: the file was let go of; an error that leaves it open is not the end of it)
+        if h.eEventType == MFP_EVENT_TYPE_ERROR && h.eState == MFP_MEDIAPLAYER_STATE_EMPTY {
+            log::info!("media player: Windows does not play {} ({:?})", self.path.display(), h.hrEvent);
+            emit(MediaEvent::Failed(self.path.clone()));
+        }
     }
 }
 
@@ -571,7 +615,7 @@ pub fn media_play(owner: isize, path: &Path, rect: Option<RECT>) {
 /// [`media_play`] that starts a file that is not open yet at `start` seconds instead of at its beginning (the preview pane's "go
 /// on where it was left"). A file that is already open goes on from where it is, whatever `start` says.
 pub fn media_play_from(owner: isize, path: &Path, rect: Option<RECT>, start: Option<f64>) {
-    use windows::Win32::Media::MediaFoundation::{IMFPMediaPlayer, MFP_OPTION_NO_REMOTE_DESKTOP_OPTIMIZATION};
+    use windows::Win32::Media::MediaFoundation::{IMFPMediaPlayer, IMFPMediaPlayerCallback, MFP_OPTION_NO_REMOTE_DESKTOP_OPTIMIZATION};
     use windows::Win32::UI::WindowsAndMessaging::SetTimer;
     use windows_core::Interface;
     let Some(hwnd) = ensure_host_window(HostKind::Media) else { return };
@@ -580,26 +624,30 @@ pub fn media_play_from(owner: isize, path: &Path, rect: Option<RECT>, start: Opt
         stop_player();
         let Some(create) = mf_create() else {
             log::info!("media player: Media Foundation unavailable");
+            emit(MediaEvent::Failed(path.to_path_buf()));
             return;
         };
         let w = wide(path);
         let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
-        // SAFETY: the documented MFPCreateMediaPlayer signature; `raw` receives an owned reference
+        let events: IMFPMediaPlayerCallback = PlayerEvents { path: path.to_path_buf() }.into();
+        // SAFETY: the documented MFPCreateMediaPlayer signature; `raw` receives an owned reference, `events` lives as long as the
+        // player (`Player::_events`). Without the free-threaded option MFPlay calls it on this thread, from its message loop.
         // WHY (issue 3378): MFPlay's remote-desktop optimization redirects video straight to the RDP
         // client. In an RDP session it only initializes once per process: after the first player is
         // Shutdown, every player re-created on this host renders black and never starts (the
         // timeline stays put). Opting out keeps MFPlay rendering into our own window on every play.
         // The flag is a no-op outside Remote Desktop Services.
-        let hr = unsafe { create(PCWSTR(w.as_ptr()), windows_core::BOOL(0), MFP_OPTION_NO_REMOTE_DESKTOP_OPTIMIZATION, std::ptr::null_mut(), hwnd, &mut raw) };
+        let hr = unsafe { create(PCWSTR(w.as_ptr()), windows_core::BOOL(0), MFP_OPTION_NO_REMOTE_DESKTOP_OPTIMIZATION, events.as_raw(), hwnd, &mut raw) };
         if hr.is_err() || raw.is_null() {
             log::info!("media player: can't open {} ({hr:?})", path.display());
+            emit(MediaEvent::Failed(path.to_path_buf()));
             return;
         }
         // SAFETY: a non-null IMFPMediaPlayer pointer whose reference we now own
         let mp = unsafe { IMFPMediaPlayer::from_raw(raw) };
         HOST.with(|h| {
             if let Some(x) = h.borrow_mut().as_mut() {
-                x.player = Some(Player { path: path.to_path_buf(), mp, pending_play: 0, asked: None, start_at: start });
+                x.player = Some(Player { path: path.to_path_buf(), mp, pending_play: 0, asked: None, start_at: start, _events: events });
             }
         });
     }
@@ -1417,8 +1465,82 @@ pub fn reposition(rect: RECT) {
 mod mf_tests {
     use super::*;
 
+    /// The files Windows gives up are named at once, whether it says no while opening one or, for H.264 it has no decoder for, only
+    /// when it is to play it.
+    #[test]
+    fn a_file_windows_cannot_play_is_said_to_have_failed() {
+        use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/look");
+        std::thread::spawn(move || {
+            crate::shell::ensure_com();
+            let (tx, rx) = std::sync::mpsc::channel();
+            set_media_events(move |e| {
+                let _ = tx.send(e);
+            });
+            let no_video = std::env::temp_dir().join(format!("rf-no-video-{}.mp4", std::process::id()));
+            std::fs::write(&no_video, b"not a film").unwrap();
+            for path in [no_video.clone(), data.join("h264-422-10bit.mp4")] {
+                media_play(0, &path, None);
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                loop {
+                    let mut msg = MSG::default();
+                    while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                        unsafe { DispatchMessageW(&msg) };
+                    }
+                    if let Ok(e) = rx.try_recv() {
+                        assert_eq!(e, MediaEvent::Failed(path.clone()));
+                        break;
+                    }
+                    // (a graphics card that decodes 4:2:2 plays it: nothing to say then)
+                    if media_state().is_some_and(|s| s.position > 0.0) {
+                        break;
+                    }
+                    assert!(std::time::Instant::now() < until, "nothing was said about {}", path.display());
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                hide();
+            }
+            set_media_events(|_| {});
+            let _ = std::fs::remove_file(no_video);
+            if let Some(old) = HOST.with(|h| h.borrow_mut().take()) {
+                destroy_host(old);
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
     /// Serializes tests that touch the process-global preview host state (`GEN`, `SHOWN`, `SHOWN_OWNER`).
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn the_zone_is_read_from_the_stream_a_download_carries() {
+        // as Edge and Chrome write it, and as Outlook writes it for an attachment
+        assert_eq!(zone_of("[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://example.com/\r\nHostUrl=https://example.com/a.docx\r\n"), Some(3));
+        assert_eq!(zone_of("[ZoneTransfer]\nZoneId=4"), Some(4));
+        assert_eq!(zone_of("\u{feff}[ZoneTransfer]\r\n  ZoneId=1  \r\n"), Some(1));
+        for odd in ["", "[ZoneTransfer]", "ZoneId=", "ZoneId=three", "HostUrl=https://x/ZoneId=3"] {
+            assert_eq!(zone_of(odd), None, "{odd:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_is_from_the_internet_only_with_the_internet_or_restricted_zone() {
+        let dir = std::env::temp_dir().join(format!("rf-zone-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.docx");
+        std::fs::write(&file, b"PK\x03\x04").unwrap();
+        assert!(!from_the_internet(&file));
+        for (zone, expected) in [(0, false), (1, false), (2, false), (3, true), (4, true)] {
+            let mut stream = file.as_os_str().to_owned();
+            stream.push(":Zone.Identifier");
+            std::fs::write(&stream, format!("[ZoneTransfer]\r\nZoneId={zone}\r\n")).unwrap();
+            assert_eq!(from_the_internet(&file), expected, "zone {zone}");
+        }
+        assert!(!from_the_internet(&dir.join("missing.docx")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn h264_has_a_decoder_and_unknown_codecs_dont() {

@@ -365,6 +365,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         openWindow(at: key?.current ?? home)
     }
 
+    /// rustyfiles › Empty Trash… (⇧⌘⌫, as in Finder).
+    @objc func emptyTrash(_ sender: Any?) { TrashBin.empty(window: frontController?.window) }
+
     /// rustyfiles › Check for Updates…: a look now, its answer shown; a downloaded version
     /// offers the restart at once.
     @objc func checkForUpdates(_ sender: Any?) {

@@ -730,13 +730,20 @@ final class SidebarListView: HoverView {
 
     /// A place that is a folder (pinned, a drive, Applications, Library) gets the Windows app's
     /// sidebar menu (workspace.rs): open here / in a new tab / in a new window, pin or unpin,
-    /// copy the path, Terminal; a drive that can be ejected also offers Eject. Home, Trash and
-    /// Settings have none, as on Windows.
+    /// copy the path, Terminal; a drive that can be ejected also offers Eject. The Trash can be
+    /// opened and emptied, as in the Dock. Home and Settings have none, as on Windows.
     override func menu(for event: NSEvent) -> NSMenu? {
-        guard let i = index(at: convert(event.locationInWindow, from: nil)), let url = items[i].url, url.isFileURL,
-            items[i].kind != .trash, let owner
+        guard let i = index(at: convert(event.locationInWindow, from: nil)), let url = items[i].url, url.isFileURL, let owner
         else { return nil }
         let item = items[i]
+        if item.kind == .trash {
+            let b = MenuBuilder()
+            b.add(String(localized: "Open"), "square-arrow-out-up-right") { owner.clicked(item) }
+            b.add(String(localized: "Open in new tab"), "square-plus") { owner.onOpenInNewTab?(url) }
+            b.separator()
+            b.add(String(localized: "Empty Trash…"), "trash") { [weak self] in TrashBin.empty(window: self?.window) }
+            return b.done()
+        }
         let b = owner.folderMenu(url, pinnable: item.kind != .drive) { owner.clicked(item) }
         // a cloud folder, a drive, Applications or Library can be hidden on its own (issue 141)
         if [.cloud, .drive, .place].contains(item.kind) {

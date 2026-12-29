@@ -56,7 +56,8 @@ pub fn start(what: &'static str) {
                 return;
             }
             log::warn!("ui held: the {what} window has not answered for {} ms", asked.elapsed().as_millis());
-            // (a line of its own, after the first: the question for a DLL waits for the loader's lock, which the held thread may have)
+            // (a line of its own, after the first. The question for a DLL does not wait for the loader's lock, tried on Windows 11: when
+            // this line came only at the end of a hold, it was the log itself that waited for the disk, see rf-app's `logfile`)
             let overlays = overlays_in(|dll| unsafe { GetModuleHandleW(&HSTRING::from(dll)) }.is_ok());
             if !overlays.is_empty() {
                 log::warn!("ui held: another program's overlay is loaded in rustyfiles: {}", overlays.join(", "));

@@ -1,3 +1,5 @@
+> **Historical note.** Find Preview pane position in Settings › Previews › Preview pane.
+
 # The preview pane at the bottom
 
 Explorer's details pane can sit at the bottom of the window; rustyfiles' preview pane was always at the right. This adds the

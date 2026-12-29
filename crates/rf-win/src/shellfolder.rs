@@ -149,6 +149,15 @@ fn by_id_list(parsing: &str) -> Option<IShellItem> {
     unsafe { SHCreateItemFromIDList(id.as_ptr() as *const ITEMIDLIST) }.ok()
 }
 
+/// A portable device's item as it was listed; `None` for any other name, or one that was not listed yet.
+///
+/// WHY NOT BY NAME FIRST, as [`bind`] does: the device's folder can only look a name up among everything it holds, and the phone answers
+/// one request at a time. Opened first, a DCIM folder of an Android phone got no picture at all within the limit, and then the whole
+/// phone was left alone (issue 4916). The listing that put the item on the screen has kept its ID list already.
+pub(crate) fn listed_on_device(parsing: &str) -> Option<IShellItem> {
+    device_of(parsing).and_then(|_| by_id_list(parsing))
+}
+
 fn by_name(parsing: &str) -> windows::core::Result<IShellItem> {
     let w = crate::wide::shell_name(parsing);
     unsafe { SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None) }

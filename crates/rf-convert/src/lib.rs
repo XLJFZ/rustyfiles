@@ -20,6 +20,7 @@ pub mod audio;
 pub mod doc;
 mod doc_read;
 mod doc_write;
+mod equation;
 pub mod mp3;
 mod mp3_tables;
 pub mod pdf;
@@ -36,6 +37,7 @@ pub use doc::{
     Block, Converted, DocFormat, Document, convert_document_file, convert_document_file_with_template, document_targets, is_document_source, natural_cmp, read_document,
     write_document, write_document_with_template,
 };
+pub use equation::equation_text;
 pub use pdf::PicturePdf;
 pub use text::{TextFormat, convert_text_file, text_targets};
 pub use video::{Encoders, VideoJob, VideoOptions, VideoQuality, VideoTarget, is_video, video_targets};
@@ -636,9 +638,9 @@ mod tests {
 
     #[test]
     fn the_target_name_is_the_sources_name_with_the_new_extension() {
-        assert_eq!(target_name(Path::new(r"C:\p\IMG_0001.HEIC"), "jpg"), "IMG_0001.jpg");
+        assert_eq!(target_name(Path::new("p/IMG_0001.HEIC"), "jpg"), "IMG_0001.jpg");
         assert_eq!(target_name(Path::new("a.b.png"), "webp"), "a.b.webp");
-        assert_eq!(ext_of(Path::new(r"C:\p\IMG_0001.HEIC")), "heic");
+        assert_eq!(ext_of(Path::new("p/IMG_0001.HEIC")), "heic");
         assert_eq!(ext_of(Path::new("noext")), "");
     }
 }

@@ -1,6 +1,8 @@
 //! Media/document properties from the Windows property system (duration, resolution, frame
 //! rate, bitrate, camera…), formatted by Windows itself (localized). Blocking: off the UI thread.
 
+mod source;
+
 use std::path::Path;
 
 use windows::Win32::Foundation::PROPERTYKEY;
@@ -56,20 +58,35 @@ pub fn media_props(path: &Path) -> Vec<(&'static str, String)> {
     ensure_com();
     let w = wide(path);
     // BESTEFFORT: don't force slow handlers to fully parse; never hydrates cloud files by itself
-    let store: IPropertyStore =
-        match unsafe { SHGetPropertyStoreFromParsingName(PCWSTR(w.as_ptr()), None, GPS_BESTEFFORT | GPS_OPENSLOWITEM) } {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
+    let store: Option<IPropertyStore> =
+        unsafe { SHGetPropertyStoreFromParsingName(PCWSTR(w.as_ptr()), None, GPS_BESTEFFORT | GPS_OPENSLOWITEM) }.ok();
+    let ext = rf_convert::ext_of(path);
+    let source = source::read(path, &ext).unwrap_or_default();
+    let property = |key: &PROPERTYKEY| display(store.as_ref()?, key);
     let mut out = Vec::new();
     for (label, key) in wanted() {
+        if key == PKEY_Image_Dimensions {
+            if let Some((w, h)) = source.dimensions {
+                out.push((label, format!("{w} × {h}")));
+                continue;
+            }
+            if ext == "dng" { continue; }
+        }
+        // Shell bit counts can describe a decoded buffer or a RAW thumbnail.
+        if key == PKEY_Image_BitDepth && (rf_convert::is_picture(&ext) || matches!(ext.as_str(), "psb" | "apng" | "hif")) {
+            if let Some(bits) = source.depth {
+                let label = if source.float { "Kanal başına bit (kayan nokta)" } else { "Kanal başına bit" };
+                out.push((label, bits.to_string()));
+            }
+            continue;
+        }
         if key == PKEY_Video_FrameWidth {
-            if let (Some(wd), Some(h)) = (display(&store, &PKEY_Video_FrameWidth), display(&store, &PKEY_Video_FrameHeight)) {
+            if let (Some(wd), Some(h)) = (property(&PKEY_Video_FrameWidth), property(&PKEY_Video_FrameHeight)) {
                 out.push((label, format!("{wd} × {h}")));
             }
             continue;
         }
-        if let Some(v) = display(&store, &key) {
+        if let Some(v) = property(&key) {
             out.push((label, v));
         }
     }

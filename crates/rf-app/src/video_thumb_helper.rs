@@ -16,7 +16,7 @@
 //!
 //! LIFETIME. It keeps its GPU device and compiled shaders between requests (the point of a helper over a process per file). It ends
 //! when stdin closes or holds a request it cannot read (the reading thread ends the process even while a decode hangs), and after
-//! `IDLE_EXIT` with no request.
+//! `IDLE_EXIT` with no request (`NETWORK_EXIT` once it drew a folder on the network).
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -79,8 +79,10 @@ pub fn run() -> i32 {
     let mut out = std::io::stdout().lock();
     let mut converters: HashMap<usize, Converter> = HashMap::new();
     let mut held: Option<Held> = None;
+    // (from the first folder on the network on: Windows holds a file open in it until this process ends, issue 7439)
+    let mut idle = IDLE_EXIT;
     loop {
-        let Request { path, size, place, shell } = match rx.recv_timeout(if held.is_some() { HELD } else { IDLE_EXIT }) {
+        let Request { path, size, place, shell } = match rx.recv_timeout(if held.is_some() { HELD } else { idle }) {
             Ok(r) => r,
             Err(RecvTimeoutError::Timeout) if held.is_some() => {
                 held = None;
@@ -89,6 +91,9 @@ pub fn run() -> i32 {
             Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => return 0,
         };
         let size = size.clamp(16, 1024);
+        if shell && rf_win::thumbs::network_folder(&path) {
+            idle = crate::video_thumb::NETWORK_EXIT;
+        }
         let work = || match place {
             Some(place) => frame(&mut converters, &mut held, &path, size, place),
             None if shell => rf_win::thumbs::shell_picture_here(&path, size),

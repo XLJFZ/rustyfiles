@@ -272,8 +272,8 @@ impl Monitor {
         DupMonitor::open(hmon, luid).map(Monitor::Dup)
     }
 
-    /// A capture session on the monitor. `Err` is the reason it cannot be had.
-    pub(super) unsafe fn open_session(g: &Gpu, hmon: isize, power: Power) -> Result<Monitor, String> {
+    /// A capture session on the monitor that leaves out the windows of `ex` from its first frame on. `Err` is the reason it cannot be had.
+    pub(super) unsafe fn open_session(g: &Gpu, hmon: isize, power: Power, ex: &super::wgc::Exclusion) -> Result<Monitor, String> {
         // #2385: on a laptop with two GPUs a session of a monitor on the other adapter makes the system copy every full frame across
         // GPUs (DWM at 25-50%, a stuttering cursor). Refuse it like the duplication does, so the engine takes its fallback.
         let l = locate(hmon).map_err(|e| format!("the monitor is not among the DXGI outputs: {e}"))?;
@@ -284,7 +284,7 @@ impl Monitor {
                 return Err(ANOTHER_ADAPTER.into());
             }
         }
-        SessionMonitor::open(g, hmon, power).map(|s| Monitor::Session(Box::new(s)))
+        SessionMonitor::open(g, hmon, power, ex).map(|s| Monitor::Session(Box::new(s)))
     }
 
     /// The monitor in desktop coordinates.
@@ -343,6 +343,15 @@ impl Monitor {
                 m.has_image = false;
                 m.retry_at = Instant::now();
             }
+        }
+    }
+
+    /// Our glass windows and whether each is maximized, as they were last measured: a session takes no picture once one of them has
+    /// changed (see `engine::ZOOM_HOLD`).
+    pub(super) fn watch_zoom(&mut self, windows: &[(isize, bool)]) {
+        if let Monitor::Session(m) = self {
+            m.zoomed.clear();
+            m.zoomed.extend_from_slice(windows);
         }
     }
 

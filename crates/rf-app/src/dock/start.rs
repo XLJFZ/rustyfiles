@@ -73,7 +73,7 @@ const INDEX_COLS: usize = 4;
 const ROW_H: f32 = 40.0;
 const RESULT_H: f32 = 46.0;
 const MENU_W: f32 = 236.0;
-const MENU_ROW: f32 = 34.0;
+const MENU_ROW: f32 = super::start_menu::ROW;
 #[cfg(test)]
 const PANEL_W: f32 = super::panel::START_SIZE.0;
 const PANEL_H: f32 = super::panel::START_SIZE.1;
@@ -214,8 +214,10 @@ pub struct StartView {
     turkish: bool,
     pins: PinFile,
     pins_loaded: bool,
-    /// The tiles of the pinned grid: the app each shows (a folder's first app), whether it is a folder (issue 88) and the positions of
-    /// its pins in the pin file.
+    /// What the pinned grid shows: the pins' apps, and the pinned shortcuts, which are not in `apps` (issue 4730).
+    pin_apps: Vec<AppEntry>,
+    /// The tiles of the pinned grid: the app each shows (a folder's first app; a place in `pin_apps`), whether it is a folder (issue 88)
+    /// and the positions of its pins in the pin file.
     pin_cells: Vec<usize>,
     pin_folders: Vec<Option<folder::PinFolder>>,
     pin_places: Vec<Vec<usize>>,
@@ -343,7 +345,13 @@ fn load_or_seed_pins(apps: &[AppEntry]) -> Option<PinFile> {
     let path = pins_path();
     let loaded = path.as_ref().map_or(Loaded::Absent, |p| startpins::load_checked(p));
     match startpins::plan(loaded, !apps.is_empty()) {
-        Plan::Use(f) => Some(f),
+        Plan::Use(f) => {
+            // (copies of shortcuts that are pinned no more, issue 4730; an hour, because a new one's pin may still be on its way)
+            if let Some(p) = &path {
+                startpins::sweep_links(p, Duration::from_secs(3600));
+            }
+            Some(f)
+        }
         Plan::Wait => None,
         Plan::Seed { base, set_aside } => {
             if set_aside && let Some(p) = &path {
@@ -365,10 +373,15 @@ fn load_or_seed_pins(apps: &[AppEntry]) -> Option<PinFile> {
 
 /// Writes the pin file on a thread of its own, in the order the snapshots were taken (a stale one is dropped).
 fn save_pins(file: PinFile) {
+    save_unpinned(file, String::new());
+}
+
+/// [`save_pins`] after the app `gone` was unpinned: the copy of a pinned shortcut goes with its pin (issue 4730).
+fn save_unpinned(file: PinFile, gone: String) {
     let Some(path) = pins_path() else { return };
     let ticket = WRITER.ticket();
     std::thread::spawn(move || {
-        if let Err(e) = WRITER.write(ticket, &path, &file) {
+        if let Err(e) = WRITER.write_unpinned(ticket, &path, &file, &gone) {
             log::warn!("start pins: cannot save {}: {e}", path.display());
         }
     });
@@ -436,6 +449,49 @@ pub fn pin_dock_app(app: rf_win::dock::DockApp, pin: bool, cx: &mut App) {
     });
 }
 
+/// Pins a shortcut file in this Start ("Pin to Start" in a file window, which sends the path, and on the desktop: issue 4730). The file
+/// is written on a worker, and an open view, which reads it only once, gets the new pin too.
+pub(crate) fn pin_path(path: PathBuf, cx: &mut App) {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Some(file) = pins_path() else { return };
+    let open = super::panel::view(cx).filter(|v| v.read(cx).pins_loaded).map(|v| v.read(cx).pins.clone());
+    cx.spawn(async move |cx| {
+        let work = cx.background_executor().spawn(async move {
+            // (one after the other: two at once could take the same free file name, or write the list without each other's pin)
+            let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(mut pins) = open.or_else(|| load_or_seed_pins(&quick_search::apps())) else {
+                log::warn!("start pins: the list could not be read, nothing was pinned");
+                return None;
+            };
+            let added = pins.add_path(&path, &file.with_file_name(startpins::LINKS)).and_then(|pin| {
+                if pin.is_some() {
+                    WRITER.write(WRITER.ticket(), &file, &pins)?;
+                }
+                Ok(pin)
+            });
+            added.inspect_err(|e| log::warn!("start pins: a shortcut could not be pinned: {e}")).ok().flatten()
+        });
+        let Some(pin) = work.await else { return };
+        // (a view in its first reading may have read the list without this pin: it is waited for, five seconds at most)
+        let reading = |cx: &mut App| super::panel::view(cx).is_some_and(|v| v.read(cx).loading && !v.read(cx).pins_loaded);
+        for _ in (0..100).take_while(|_| cx.update(reading)) {
+            cx.background_executor().timer(Duration::from_millis(50)).await;
+        }
+        cx.update(|cx| {
+            let Some(view) = super::panel::view(cx) else { return };
+            view.update(cx, |s, cx| {
+                if s.pins_loaded && !s.pins.is_pinned(&pin.id) {
+                    s.pins.pins.push(pin);
+                    s.rebuild_pin_cells();
+                    save_pins(s.pins.clone());
+                    cx.notify();
+                }
+            });
+        });
+    })
+    .detach();
+}
+
 /// True when the list changed.
 fn set_pin(pins: &mut PinFile, app: &AppEntry, pin: bool) -> bool {
     if pin {
@@ -476,6 +532,7 @@ impl StartView {
             turkish: rf_win::encoding::user_locale_is_turkish(),
             pins: PinFile::default(),
             pins_loaded: false,
+            pin_apps: Vec::new(),
             pin_cells: Vec::new(),
             pin_folders: Vec::new(),
             pin_places: Vec::new(),
@@ -694,6 +751,7 @@ impl StartView {
     /// are let go (they would pile up over weeks of searches); the apps' own pictures stay.
     pub fn on_hidden(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_drag(cx);
+        super::start_menu::put_away(cx);
         self.shown = false;
         self.closing = false;
         self.anim = None;
@@ -829,8 +887,9 @@ impl StartView {
 
     fn rebuild_pin_cells(&mut self) {
         // (`resolve` and `shown_in` choose the same pins in the same order: a shown pin's file position and its app go together)
-        let shown = rf_win::dock::startdrag::shown_in(&self.pins, &self.apps);
-        let app_of: std::collections::HashMap<usize, usize> = shown.iter().copied().zip(self.pins.resolve(&self.apps).into_iter().map(|(i, _)| i)).collect();
+        self.pin_apps = self.pins.shown_apps(&self.apps);
+        let shown = rf_win::dock::startdrag::shown_in(&self.pins, &self.pin_apps);
+        let app_of: std::collections::HashMap<usize, usize> = shown.iter().copied().zip(self.pins.resolve(&self.pin_apps).into_iter().map(|(i, _)| i)).collect();
         self.pin_places = rf_win::dock::startdrag::tiles(&self.pins.pins, &shown);
         self.pin_cells.clear();
         self.pin_folders.clear();
@@ -1125,11 +1184,16 @@ impl StartView {
         if self.pins.unpin(&app.id) {
             // (a folder left with one app is no folder)
             rf_win::dock::startdrag::tidy_folders(&mut self.pins.pins);
+            // (the next shortcut may get the file name that is free now: not with this one's picture)
+            if startpins::own_link(&app.id).is_some() {
+                let key = format!("app:{}@", app.id);
+                super::tray_strip::retire(self.icons.retain_returning(|k| !k.starts_with(&key)), cx);
+            }
         } else {
             self.pins.pin(app);
         }
         self.rebuild_pin_cells();
-        save_pins(self.pins.clone());
+        save_unpinned(self.pins.clone(), app.id.clone());
         cx.notify();
     }
 
@@ -1178,6 +1242,15 @@ impl StartView {
     }
 
     /// A row of the app menu was chosen (clicked, or Enter on it).
+    /// A row of the menu in its own window was clicked (`start_menu`): the menu open now says what it does.
+    pub(super) fn menu_row(&mut self, row: usize, cx: &mut Context<Self>) {
+        if let Some(item) = self.app_menu.as_ref().and_then(|m| m.items().get(row).copied()) {
+            self.app_menu_do(item, cx);
+        } else if self.power == PowerMenu::Open && let Some(&action) = self.power_items.get(row) {
+            self.choose_power(action, cx);
+        }
+    }
+
     fn app_menu_do(&mut self, item: AppMenuItem, cx: &mut Context<Self>) {
         if !self.live() {
             return;
@@ -1251,7 +1324,7 @@ impl StartView {
                 if self.folder_at(i).is_some() {
                     return None;
                 }
-                let app = self.pin_cells.get(i).and_then(|&a| self.apps.get(a)).cloned()?;
+                let app = self.pin_cells.get(i).and_then(|&a| self.pin_apps.get(a)).cloned()?;
                 let (col, row) = (i % self.dims.cols, (i % self.layout.per_page.max(1)) / self.dims.cols);
                 let top = RESULTS_TOP + page::HEAD_H;
                 Some((app, point(px(PAD + col as f32 * self.dims.cell + self.dims.cell / 2.0), px(top + row as f32 * page::TILE_H + page::TILE_H / 2.0))))
@@ -1275,7 +1348,7 @@ impl StartView {
                     self.open_folder(i, cx);
                     None
                 }
-                (Page::Home, Some(Spot::Pin(i)), _) => self.pin_cells.get(i).and_then(|&a| self.apps.get(a)).cloned(),
+                (Page::Home, Some(Spot::Pin(i)), _) => self.pin_cells.get(i).and_then(|&a| self.pin_apps.get(a)).cloned(),
                 (Page::Home, Some(Spot::Rec(j)), _) => {
                     self.activate_rec(j, how, cx);
                     None
@@ -1483,6 +1556,14 @@ impl StartView {
             TabStop::Power => window.focus(&self.power_focus, cx),
         }
         cx.notify();
+    }
+
+    /// Left and Right belong to the panel and not to the search field: the power question, the letters, a cursor among the pinned apps or
+    /// the recommended entries.
+    fn takes_sideways(&self) -> bool {
+        matches!(self.power, PowerMenu::Confirming(_))
+            || self.alphabet.is_some()
+            || (self.query.trim().is_empty() && self.page == Page::Home && self.spot.is_some())
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1939,6 +2020,15 @@ impl Render for StartView {
             .text_color(pal.text().hsla())
             .text_size(px(13.))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)))
+            // The field binds Left and Right to its own caret, and a key that a binding took never reaches `capture_key_down`: with a pinned
+            // app picked by Down, the two moved the caret of the empty field and the cursor stayed where it was.
+            .capture_action(cx.listener(|this, edit: &rf_ui::input::Edit, window, cx| {
+                let rf_ui::input::Edit::Move { key: key @ ("left" | "right"), extend: false } = *edit else { return };
+                if this.takes_sideways() {
+                    let keystroke = gpui::Keystroke { key: key.into(), ..Default::default() };
+                    this.on_key(&KeyDownEvent { keystroke, is_held: false, prefer_character_input: false }, window, cx);
+                }
+            }))
             // a click anywhere in the panel leaves the keyboard in the field: typing goes there wherever the click was
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus_field(window, cx)))
             .children(wash)
@@ -2148,6 +2238,8 @@ impl StartView {
     /// size (its window is shorter than the design size on a small screen), the power menu from the bottom edge.
     fn render_overlays(&mut self, pal: Palette, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut out = Vec::new();
+        // (the menu that gets the window with a glass of its own; the panel then draws only what closes it)
+        let (own_window, mut menu) = (super::start_menu::wanted(), None);
         let dark = pal.mix < 0.5;
         let menu_fill = glass_watch::dock_panel_fill(dark, true);
         let (hover, pressed) = (pal.hover_fill().hsla(), pal.pressed_fill().hsla());
@@ -2234,11 +2326,15 @@ impl StartView {
                 .border_color(border)
                 .shadow_lg()
                 .occlude();
-            for (i, it) in items.into_iter().enumerate() {
-                let (icon, label) = label_of(it);
-                col = col.child(item(("m", i), icon, label, i == hi).on_click(cx.listener(move |this, _, _, cx| this.app_menu_do(it, cx))));
+            if own_window {
+                menu = Some(super::start_menu::Menu { rows: items.iter().map(|&it| label_of(it)).collect(), hot: hi, at: (x, y, menu_w) });
+            } else {
+                for (i, it) in items.into_iter().enumerate() {
+                    let (icon, label) = label_of(it);
+                    col = col.child(item(("m", i), icon, label, i == hi).on_click(cx.listener(move |this, _, _, cx| this.app_menu_do(it, cx))));
+                }
+                out.push(col.into_any_element());
             }
-            out.push(col.into_any_element());
         }
 
         // ---- the power menu, above the power button at the bottom right
@@ -2301,6 +2397,7 @@ impl StartView {
             }
             PowerMenu::Open => {
                 out.push(backdrop(cx).into_any_element());
+                let w = fit_w(&self.power_items.iter().map(|&a| power_label(a)).collect::<Vec<_>>(), MENU_W);
                 let mut col = v_flex()
                     .id("start-power-menu")
                     .absolute()
@@ -2309,7 +2406,7 @@ impl StartView {
                         Some(h) => d.top(px(h.power_menu_top())),
                         None => d.bottom(px(BOTTOM_H + 6.0)),
                     })
-                    .w(px(fit_w(&self.power_items.iter().map(|&a| power_label(a)).collect::<Vec<_>>(), MENU_W)))
+                    .w(px(w))
                     .p(px(6.))
                     .rounded(theme::RADIUS)
                     .bg(menu_fill)
@@ -2317,12 +2414,23 @@ impl StartView {
                     .border_color(border)
                     .shadow_lg()
                     .occlude();
-                for (i, action) in self.power_items.clone().into_iter().enumerate() {
-                    col = col.child(item(("p", i), power_icon(action), power_label(action), i == self.power_hi).on_click(cx.listener(move |this, _, _, cx| this.choose_power(action, cx))));
+                if own_window {
+                    let y = match head {
+                        Some(h) => h.power_menu_top(),
+                        None => f32::from(size.height) - BOTTOM_H - 6.0 - super::start_menu::Menu::height(self.power_items.len()),
+                    };
+                    let rows = self.power_items.iter().map(|&a| (power_icon(a), power_label(a))).collect();
+                    menu = Some(super::start_menu::Menu { rows, hot: self.power_hi, at: (f32::from(size.width) - power_right - w, y, w) });
+                } else {
+                    for (i, action) in self.power_items.clone().into_iter().enumerate() {
+                        col = col.child(item(("p", i), power_icon(action), power_label(action), i == self.power_hi).on_click(cx.listener(move |this, _, _, cx| this.choose_power(action, cx))));
+                    }
+                    out.push(col.into_any_element());
                 }
-                out.push(col.into_any_element());
             }
         }
+        // (not once the panel is on its way out: the menu goes first)
+        super::start_menu::sync(menu.filter(|_| !self.closing), cx.weak_entity(), self.hwnd, window.scale_factor(), dark, cx);
         out
     }
 }

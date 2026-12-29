@@ -1,3 +1,5 @@
+> **Historical note.** The Windows key has its own switch under Start and search. [Dock parts](../../crates/rf-app/src/dock/parts.rs) lists the current overrides.
+
 # The shell host's gaps without Explorer (from the user's two trials)
 
 Facts from the trials of 2026-11-12 (the host ran as the only shell for minutes): the dock, the Start panel and the desktop worked;

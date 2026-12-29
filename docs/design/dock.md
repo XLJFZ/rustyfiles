@@ -1,3 +1,5 @@
+> **Historical note.** The Dock now has [six separate switches](../../crates/rf-app/src/dock/parts.rs) under the main switch.
+
 # The dock (experimental)
 
 `rustyfiles.exe --dock` puts three floating "islands" above the bottom of the primary monitor (and, with "Dock'u her ekranda göster", of every other monitor: see "A dock on every monitor"), in the spirit of a taskbar of our
@@ -1502,7 +1504,7 @@ dock floats over Explorer's).
   before.
 * **Sağ tık menüsünde gösterilenler** / Shown in the right-click menu. One chip for each row of that menu; everything is shown by default
   (`dock_app_menu_hidden`, the names of the hidden rows: `admin`, `location`, `dock_pin`, `start_pin`, `properties`, `monitor`, `fit`,
-  `close`, `end_task`). The app's name always stays, and so do the lines of its jump list. An app whose rows are all hidden keeps them.
+  `end_task`, `close`). The app's name always stays, and so do the lines of its jump list. An app whose rows are all hidden keeps them.
 * **Adalar arasındaki boşlukta Dock menüsü** / Dock menu in the gap between islands. Off by default (`dock_gap_menu`). On: a right
   click between two islands, or between the dock and the edge it stands at, opens the Dock's menu instead of the desktop's (see "A
   right click between the islands").

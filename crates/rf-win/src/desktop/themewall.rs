@@ -72,8 +72,9 @@ fn desktop_settings(text: &str) -> ThemeWallpaper {
 }
 
 /// Reads the image list and timing from a theme's `[Slideshow]` section (issue 5384).
-/// Explicit `ItemNPath` entries take precedence over `ImagesRootPath`.
-pub fn slideshow_of(text: &str, var: &dyn Fn(&str) -> Option<String>) -> Option<ThemeSlideshow> {
+/// Explicit `ItemNPath` entries take precedence over `ImagesRootPath`. A theme pack names its pictures from its own folder
+/// (`DesktopBackground\img1.jpg`): such a path is looked for beside the theme, in `folder`.
+pub fn slideshow_of(text: &str, folder: &Path, var: &dyn Fn(&str) -> Option<String>) -> Option<ThemeSlideshow> {
     let mut inside = false;
     let mut root = None;
     let mut interval_ms = 1_800_000;
@@ -91,7 +92,7 @@ pub fn slideshow_of(text: &str, var: &dyn Fn(&str) -> Option<String>) -> Option<
         let Some((key, value)) = line.split_once('=') else { continue };
         let (key, value) = (key.trim(), value.trim().trim_matches('"'));
         if key.eq_ignore_ascii_case("ImagesRootPath") {
-            root = Some(PathBuf::from(expand(value, var)));
+            root = Some(folder.join(expand(value, var)));
         } else if key.eq_ignore_ascii_case("Interval") {
             interval_ms = value.parse::<u64>().ok().filter(|n| *n > 0).unwrap_or(interval_ms);
         } else if key.eq_ignore_ascii_case("Shuffle") {
@@ -101,7 +102,7 @@ pub fn slideshow_of(text: &str, var: &dyn Fn(&str) -> Option<String>) -> Option<
             && key.get(key.len() - 4..).is_some_and(|s| s.eq_ignore_ascii_case("Path"))
             && let Ok(index) = key[4..key.len() - 4].parse::<usize>()
         {
-            let path = PathBuf::from(expand(value, var));
+            let path = folder.join(expand(value, var));
             if path.is_file() && is_wallpaper_file(&path) {
                 items.push((index, path));
             }
@@ -203,7 +204,7 @@ pub fn apply(theme: &Path) -> Result<PathBuf, String> {
     let bytes = std::fs::read(theme).map_err(|e| format!("the theme could not be read: {e}"))?;
     let text = decode(&bytes);
     let Some(w) = wallpaper_of(&text) else { return Err("the theme names no single picture".into()) };
-    let picture = PathBuf::from(expand(&w.path, &|n| std::env::var(n).ok()));
+    let picture = theme.parent().unwrap_or(Path::new("")).join(expand(&w.path, &|n| std::env::var(n).ok()));
     if !picture.is_file() {
         return Err("the theme's picture is not there".into());
     }
@@ -214,7 +215,7 @@ pub fn apply(theme: &Path) -> Result<PathBuf, String> {
 /// Loads a theme's slideshow definition with its paths expanded (issue 5384).
 pub fn slideshow(theme: &Path) -> Result<Option<ThemeSlideshow>, String> {
     let bytes = std::fs::read(theme).map_err(|e| format!("the theme could not be read: {e}"))?;
-    Ok(slideshow_of(&decode(&bytes), &|n| std::env::var(n).ok()))
+    Ok(slideshow_of(&decode(&bytes), theme.parent().unwrap_or(Path::new("")), &|n| std::env::var(n).ok()))
 }
 
 /// The current system wallpaper path used to resume or advance a theme slideshow (issue 5384).
@@ -328,7 +329,7 @@ mod tests {
             first.display(),
             second.display()
         );
-        let slideshow = slideshow_of(&text, &|_| None).unwrap();
+        let slideshow = slideshow_of(&text, Path::new(""), &|_| None).unwrap();
         assert_eq!(slideshow.pictures, vec![second.clone(), first.clone()]);
         assert_eq!(slideshow.interval_ms, 60_000);
         assert!(slideshow.shuffle);
@@ -344,10 +345,10 @@ mod tests {
         std::fs::write(&second, b"").unwrap();
         std::fs::write(&first, b"").unwrap();
         let text = format!("[Slideshow]\r\nImagesRootPath={}\r\nInterval=0\r\n", dir.display());
-        let slideshow = slideshow_of(&text, &|_| None).unwrap();
+        let slideshow = slideshow_of(&text, Path::new(""), &|_| None).unwrap();
         assert_eq!(slideshow.pictures, vec![first, second]);
         assert_eq!(slideshow.interval_ms, 1_800_000, "no usable interval: Windows' half an hour");
-        let quick = slideshow_of(&text.replace("Interval=0", "Interval=5"), &|_| None).unwrap();
+        let quick = slideshow_of(&text.replace("Interval=0", "Interval=5"), Path::new(""), &|_| None).unwrap();
         assert_eq!(quick.interval_ms, 1_000);
         assert!(!slideshow.shuffle);
         let _ = std::fs::remove_dir_all(&dir);
@@ -375,5 +376,22 @@ mod tests {
         let shuffled = ThemeSlideshow { shuffle: true, ..slideshow };
         assert_ne!(next_picture(&shuffled, Some(Path::new("b.jpg")), 0), Some(PathBuf::from("b.jpg")));
         assert_eq!(next_picture(&ThemeSlideshow { pictures: vec![], interval_ms: 1_000, shuffle: false }, None, 0), None);
+    }
+
+    /// Issue 5384: a theme pack's pictures are named from the theme's own folder.
+    #[test]
+    fn a_theme_packs_pictures_are_found_beside_the_theme() {
+        let dir = std::env::temp_dir().join(format!("rf-themepack-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("DesktopBackground")).unwrap();
+        for name in ["a.jpg", "b.jpg"] {
+            std::fs::write(dir.join("DesktopBackground").join(name), b"x").unwrap();
+        }
+        let theme = dir.join("pack.theme");
+        let both = [dir.join(r"DesktopBackground\a.jpg"), dir.join(r"DesktopBackground\b.jpg")];
+        std::fs::write(&theme, "[Slideshow]\r\nImagesRootPath=DesktopBackground\r\n").unwrap();
+        assert_eq!(slideshow(&theme).unwrap().unwrap().pictures, both);
+        std::fs::write(&theme, "[Slideshow]\r\nItem0Path=DesktopBackground\\b.jpg\r\n").unwrap();
+        assert_eq!(slideshow(&theme).unwrap().unwrap().pictures, both[1..]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

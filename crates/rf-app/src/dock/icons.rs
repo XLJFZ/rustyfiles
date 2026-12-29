@@ -191,6 +191,11 @@ impl IconCache {
         evicted
     }
 
+    /// Removes entries that gave up after exhausting retries so they are asked for again next time the panel opens.
+    pub fn forget_missing(&mut self) {
+        self.map.retain(|_, state| !matches!(state, State::Missing { .. }));
+    }
+
     /// Number of entries currently tracked in the cache (ready, stale, loading, or missing).
     pub fn len(&self) -> usize {
         self.map.len()
@@ -533,5 +538,25 @@ mod tests {
         for i in 0..20 {
             assert!(c.get(&format!("old:{i}@22")).is_none());
         }
+    }
+
+    #[test]
+    fn forgetting_missing_entries_retries_failed_icons_without_touching_loaded_ones() {
+        let mut c = IconCache::default();
+        let mut t = Instant::now();
+        let ready = picture();
+        c.start_loading("ready", t);
+        c.finish("ready", Some(ready.clone()), t);
+        for _ in 0..MAX_TRIES {
+            assert!(c.start_loading("gone", t));
+            c.finish("gone", None, t);
+            t += RETRY_AFTER;
+        }
+        assert!(!c.start_loading("gone", t), "exhausted retries stay missing until forgotten");
+        c.start_loading("inflight", t);
+        c.forget_missing();
+        assert!(Arc::ptr_eq(&c.get("ready").unwrap(), &ready), "loaded icons stay");
+        assert!(!c.start_loading("inflight", t), "in-flight loads stay");
+        assert!(c.start_loading("gone", t), "missing icons are retried");
     }
 }

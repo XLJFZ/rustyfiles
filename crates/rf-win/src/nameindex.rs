@@ -719,6 +719,23 @@ impl Index {
         std::str::from_utf8(self.names.get(self.name_id[i as usize])).unwrap_or("")
     }
 
+    /// Room for `entries` more, with `name_bytes` of names, and little more than that.
+    ///
+    /// WHY NOT LET THE ARRAYS GROW BY THEMSELVES: a full `Vec` doubles. A loaded index is exactly full, so the first new file on the
+    /// drive doubled every array: with 2 million entries about 30 MB were taken and never used.
+    fn make_room(&mut self, entries: usize, name_bytes: usize) {
+        fn room<T>(v: &mut Vec<T>, more: usize) {
+            if v.capacity() - v.len() < more {
+                v.reserve_exact(more + v.len() / 32 + 256);
+            }
+        }
+        room(&mut self.parent, entries);
+        room(&mut self.name_id, entries);
+        room(&mut self.flags, entries);
+        room(&mut self.names.off, entries);
+        room(&mut self.names.pool, name_bytes);
+    }
+
     /// Gives back what the arrays reserved for growing (after a build or a compaction).
     fn shrink(&mut self) {
         self.parent.shrink_to_fit();
@@ -1214,6 +1231,10 @@ impl Index {
         if r.generation != self.generation {
             return false;
         }
+        let added = || r.dirs.iter().flat_map(|d| &d.added);
+        let entries = added().map(|a| 1 + a.sub.as_ref().map_or(0, |s| s.len())).sum();
+        let name_bytes = added().map(|a| a.name.len() + a.sub.as_ref().map_or(0, |s| s.names.pool.len())).sum();
+        self.make_room(entries, name_bytes);
         for d in r.dirs {
             for k in d.removed {
                 self.mark_removed(d.node, k);

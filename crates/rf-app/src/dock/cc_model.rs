@@ -388,7 +388,8 @@ pub fn detail_rows(d: Detail, audio: Option<&AudioSnapshot>, mic: Option<&AudioS
         // (the programs' rows are the panel's own to count: `mixer_rows`)
         Detail::Mixer => 0,
         Detail::Wifi => match wifi {
-            Some(w) if w.power == Power::On && w.listing == Listing::Denied => 3,
+            // (the sentence about the location permission is two rows tall)
+            Some(w) if w.power == Power::On && w.listing == Listing::Denied => 4,
             Some(w) if w.power == Power::On && !w.networks.is_empty() => w.networks.len() + 1,
             _ => 2,
         },
@@ -992,12 +993,16 @@ pub fn signal_icon(bars: u8) -> L {
     network_icon(NetworkGlyph::WiFi(wifi_steps(bars)))
 }
 
-/// The Wi-Fi tile's symbol: off, on, or the strength of the network it is on.
-pub fn wifi_icon(s: &WifiSnapshot) -> L {
+/// The tile and connected row use the Dock's reading for the same network. A scan can be older or see a stronger access point.
+pub fn wifi_icon(s: &WifiSnapshot, net: Option<&NetworkSnapshot>) -> L {
     if s.power != Power::On {
         return L::WifiOff;
     }
-    s.connected().map_or(L::Wifi, |n| signal_icon(n.bars))
+    let connected = s.connected();
+    match net.map(|n| &n.link) {
+        Some(Link::WiFi { name, bars }) if connected.is_none_or(|n| &n.ssid == name) => signal_icon(*bars),
+        _ => connected.map_or(L::Wifi, |n| signal_icon(n.bars)),
+    }
 }
 
 pub fn volume_icon(g: VolumeGlyph) -> L {
@@ -1497,12 +1502,12 @@ mod tests {
         let dev = |id: &str| rf_win::sysstatus::audio::Device { id: id.into(), name: id.into(), default: false };
         let audio = AudioSnapshot { available: true, devices: vec![dev("a"), dev("b"), dev("c")], ..Default::default() };
         assert_eq!(detail_rows(Detail::Outputs, Some(&audio), None, None, None, None), 4, "the devices and the link");
-        // Wi-Fi: a line and the link while there is no list; the networks and the link; the location text, its link and the link
+        // Wi-Fi: a line and the link while there is no list; the networks and the link; the location text (two rows), its link and the link
         assert_eq!(detail_rows(Detail::Wifi, None, None, Some(&wifi(Power::Off, &[])), None, None), 2);
         assert_eq!(detail_rows(Detail::Wifi, None, None, Some(&wifi(Power::On, &[])), None, None), 2);
         assert_eq!(detail_rows(Detail::Wifi, None, None, Some(&wifi(Power::On, &[("a", 1, false), ("b", 2, false), ("c", 3, true)])), None, None), 4);
         let denied = WifiSnapshot { listing: Listing::Denied, ..wifi(Power::On, &[]) };
-        assert_eq!(detail_rows(Detail::Wifi, None, None, Some(&denied), None, None), 3);
+        assert_eq!(detail_rows(Detail::Wifi, None, None, Some(&denied), None, None), 4);
         assert_eq!(detail_rows(Detail::Wifi, None, None, None, None, None), 2);
         // Bluetooth: the same shape
         assert_eq!(detail_rows(Detail::Bluetooth, None, None, None, Some(&bt(Power::Off, &[])), None), 2);
@@ -1758,10 +1763,13 @@ mod tests {
         assert_eq!(wifi_text(&wifi(Power::On, &[]), Some(&on_wifi), TR).subtitle, "Ev");
         assert_eq!(wifi_text(&wifi(Power::On, &[]), Some(&net(Link::Ethernet, Reach::Internet)), TR).subtitle, "Bağlı değil");
         // the symbol: off, on, the strength of the network it is on
-        assert_eq!(wifi_icon(&wifi(Power::Off, &[])), L::WifiOff);
-        assert_eq!(wifi_icon(&wifi(Power::On, &[("Komşu", 5, false)])), L::Wifi);
-        assert_eq!(wifi_icon(&wifi(Power::On, &[("Ev", 2, true)])), L::WifiLow);
-        assert_eq!(wifi_icon(&wifi(Power::On, &[("Ev", 5, true)])), L::Wifi);
+        assert_eq!(wifi_icon(&wifi(Power::Off, &[]), Some(&on_wifi)), L::WifiOff);
+        assert_eq!(wifi_icon(&wifi(Power::On, &[("Komşu", 5, false)]), None), L::Wifi);
+        assert_eq!(wifi_icon(&wifi(Power::On, &[("Ev", 2, true)]), None), L::WifiLow);
+        assert_eq!(wifi_icon(&wifi(Power::On, &[("Ev", 5, true)]), None), L::Wifi);
+        assert_eq!(wifi_icon(&wifi(Power::On, &[]), Some(&on_wifi)), L::WifiHigh);
+        assert_eq!(wifi_icon(&wifi(Power::On, &[("Ev", 5, true)]), Some(&on_wifi)), L::WifiHigh);
+        assert_eq!(wifi_icon(&wifi(Power::On, &[("Yeni", 2, true)]), Some(&on_wifi)), L::WifiLow);
         assert_eq!([0u8, 1, 3, 5].map(signal_icon), [L::WifiZero, L::WifiLow, L::WifiHigh, L::Wifi]);
     }
 

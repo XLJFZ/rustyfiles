@@ -32,6 +32,8 @@ pub enum TipInput<K> {
     /// before the old item's leave, and that leave must not cancel the new item's wait.
     Leave(K),
     Press,
+    /// The pointer slides over the item it is on, which shows something as it goes (a video's pictures, `flip_tiles`).
+    Slide,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,6 +83,14 @@ impl<K: Clone + PartialEq> HoverTipMachine<K> {
             TipInput::Press => {
                 self.suppressed = self.on_item.clone();
                 self.hide()
+            }
+            // The card covered the pictures (issue 7379): it goes, and waits for the pointer to rest again.
+            TipInput::Slide => {
+                let out = self.hide();
+                if let Some(k) = self.on_item.clone().filter(|k| self.suppressed.as_ref() != Some(k)) {
+                    self.dwell = Some((k, now_ms.saturating_add(DWELL_MS)));
+                }
+                out
             }
             TipInput::Leave(k) => {
                 if self.on_item.as_ref() == Some(&k) { self.input(now_ms, TipInput::Item(None)) } else { TipOutput::Nothing }
@@ -470,6 +480,13 @@ pub fn update_folder_size(path: &PathBuf, size: Option<String>, cx: &mut App) {
 pub fn press(cx: &mut App) {
     if cx.has_global::<HoverTipHost>() {
         feed(TipInput::Press, cx);
+    }
+}
+
+/// The pointer slides over the item it is on (see `TipInput::Slide`).
+pub fn slide(cx: &mut App) {
+    if cx.has_global::<HoverTipHost>() {
+        feed(TipInput::Slide, cx);
     }
 }
 
@@ -1061,6 +1078,24 @@ mod tests {
         assert_eq!(m.tick(2 * D), TipOutput::Show(1));
         assert_eq!(m.dismiss(), TipOutput::Hide);
         assert_eq!(m.tick(3 * D), TipOutput::Nothing);
+    }
+
+    /// Issue 7379: the card is away while the pointer slides over a video, and back once it rests there.
+    #[test]
+    fn sliding_over_an_item_hides_its_card_until_the_pointer_rests() {
+        let mut m = HoverTipMachine::new();
+        m.input(0, TipInput::Item(Some(1)));
+        assert_eq!(m.tick(D), TipOutput::Show(1));
+        assert_eq!(m.input(D + 10, TipInput::Slide), TipOutput::Hide);
+        assert_eq!(m.input(D + 50, TipInput::Slide), TipOutput::Nothing);
+        assert_eq!(m.tick(D + 10 + D), TipOutput::Nothing, "it slid on meanwhile");
+        assert_eq!(m.tick(D + 50 + D), TipOutput::Show(1));
+        // a click took the card away: sliding does not bring it back; nor is there one with the pointer on nothing
+        m.input(3 * D, TipInput::Press);
+        assert_eq!(m.input(3 * D + 10, TipInput::Slide), TipOutput::Nothing);
+        assert_eq!(m.deadline(), None);
+        let mut away = HoverTipMachine::<i32>::new();
+        assert_eq!((away.input(0, TipInput::Slide), away.deadline()), (TipOutput::Nothing, None));
     }
 
     #[test]

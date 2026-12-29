@@ -2,8 +2,8 @@
 //!
 //! The rules are the file list's (`ops::commit_rename`): Explorer's own (no `\ / : * ? " < > |`, no name ending in a dot), plus the
 //! name rules the bulk rename uses (`rf_core::rename::validate`: reserved names such as `CON`, a name that ends in a space, over 255
-//! characters). Two more are the file list's too: an unchanged name does nothing, and a name that is another item's is refused
-//! instead of being left to the shell's "the parameter is incorrect"; a change of case alone is fine.
+//! characters). An unchanged name does nothing. Whether another item has the name is asked of the disk afterwards, and a free one is
+//! offered then (`ops::settle_taken_name`).
 //!
 //! EXTENSIONS. When the settings hide extensions the box holds the name without its extension and the extension is put back on what
 //! was typed; the part of the text that starts selected is the name without its extension (a whole folder name).
@@ -17,8 +17,6 @@ pub enum Problem {
     Characters,
     Reserved,
     TooLong,
-    /// Another item of the desktop already has this name.
-    Taken,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,8 +44,8 @@ pub fn hidden_extension(name: &str, is_dir: bool, extensions_shown: bool) -> Opt
     (!extensions_shown && !ext.is_empty()).then(|| ext.to_string())
 }
 
-/// `typed` is what is in the box; `siblings` are the names of the other items in the same folder.
-pub fn check(old: &str, typed: &str, hidden_ext: Option<&str>, siblings: &[&str]) -> Check {
+/// `typed` is what is in the box.
+pub fn check(old: &str, typed: &str, hidden_ext: Option<&str>) -> Check {
     let typed = typed.trim();
     if typed.is_empty() {
         return Check::Unchanged;
@@ -66,11 +64,6 @@ pub fn check(old: &str, typed: &str, hidden_ext: Option<&str>, siblings: &[&str]
             RenameError::TooLong => Problem::TooLong,
             _ => Problem::Characters,
         });
-    }
-    // a name ending in a dot is refused by `validate` too, but a name that only differs in case from the old one is the user's right
-    let case_only = new_name.to_lowercase() == old.to_lowercase();
-    if !case_only && siblings.iter().any(|s| s.to_lowercase() == new_name.to_lowercase()) {
-        return Check::Refuse(Problem::Taken);
     }
     Check::Rename(new_name)
 }
@@ -102,34 +95,32 @@ mod tests {
 
     #[test]
     fn an_unchanged_or_emptied_name_does_nothing() {
-        assert_eq!(check("a.txt", "a.txt", None, &[]), Check::Unchanged);
-        assert_eq!(check("a.txt", "  ", None, &[]), Check::Unchanged);
-        assert_eq!(check("a.txt", "a", Some(".txt"), &[]), Check::Unchanged, "the hidden extension is put back before comparing");
+        assert_eq!(check("a.txt", "a.txt", None), Check::Unchanged);
+        assert_eq!(check("a.txt", "  ", None), Check::Unchanged);
+        assert_eq!(check("a.txt", "a", Some(".txt")), Check::Unchanged, "the hidden extension is put back before comparing");
     }
 
     #[test]
     fn a_good_new_name_is_renamed_with_its_hidden_extension() {
-        assert_eq!(check("a.txt", "b", Some(".txt"), &["c.txt"]), Check::Rename("b.txt".into()));
-        assert_eq!(check("a.txt", "  b.md  ", None, &[]), Check::Rename("b.md".into()));
-        assert_eq!(check("Dir", "Dir 2", None, &["other"]), Check::Rename("Dir 2".into()));
+        assert_eq!(check("a.txt", "b", Some(".txt")), Check::Rename("b.txt".into()));
+        assert_eq!(check("a.txt", "  b.md  ", None), Check::Rename("b.md".into()));
+        assert_eq!(check("Dir", "Dir 2", None), Check::Rename("Dir 2".into()));
     }
 
     #[test]
     fn explorers_rules_are_kept() {
         for bad in ["a/b", "a\\b", "a:b", "a*b", "a?b", "a\"b", "a<b", "a>b", "a|b", "ends.", "tab\tin"] {
-            assert_eq!(check("x", bad, None, &[]), Check::Refuse(Problem::Characters), "{bad:?}");
+            assert_eq!(check("x", bad, None), Check::Refuse(Problem::Characters), "{bad:?}");
         }
-        assert_eq!(check("x", "trailing ", Some(""), &[]), Check::Rename("trailing".into()), "typed text is trimmed first");
-        assert_eq!(check("x", "CON", None, &[]), Check::Refuse(Problem::Reserved));
-        assert_eq!(check("x", "nul.txt", None, &[]), Check::Refuse(Problem::Reserved));
-        assert_eq!(check("x", &"a".repeat(256), None, &[]), Check::Refuse(Problem::TooLong));
+        assert_eq!(check("x", "trailing ", Some("")), Check::Rename("trailing".into()), "typed text is trimmed first");
+        assert_eq!(check("x", "CON", None), Check::Refuse(Problem::Reserved));
+        assert_eq!(check("x", "nul.txt", None), Check::Refuse(Problem::Reserved));
+        assert_eq!(check("x", &"a".repeat(256), None), Check::Refuse(Problem::TooLong));
     }
 
     #[test]
-    fn another_items_name_is_refused_but_a_change_of_case_is_fine() {
-        assert_eq!(check("a.txt", "B.TXT", None, &["b.txt"]), Check::Refuse(Problem::Taken), "names compare without case");
-        assert_eq!(check("a.txt", "A.txt", None, &["b.txt"]), Check::Rename("A.txt".into()));
-        assert_eq!(check("a.txt", "A.txt", None, &["a.txt"]), Check::Rename("A.txt".into()), "its own entry in the list is no clash");
+    fn a_change_of_case_is_a_rename() {
+        assert_eq!(check("a.txt", "A.txt", None), Check::Rename("A.txt".into()));
     }
 
     #[test]

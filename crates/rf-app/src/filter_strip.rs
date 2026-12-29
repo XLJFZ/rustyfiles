@@ -243,7 +243,7 @@ impl Workspace {
 
     /// Hands the tab's choices to its list. Called with each drawing of the strip: the folder, the tab and the tags change without it.
     pub(super) fn apply_choices(&mut self, cx: &mut Context<Self>) {
-        let tab = self.active_tab().clone();
+        let tab = self.bars_pane(cx);
         let made_for = {
             let v = tab.read(cx);
             (v.choices.clone(), v.location().clone())
@@ -272,7 +272,7 @@ impl Workspace {
     }
 
     pub(super) fn render_choices(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let now = self.active_tab().read(cx).choices.clone();
+        let now = self.bars_pane(cx).read(cx).choices.clone();
         let mut row = h_flex().flex_wrap().gap_1().items_center();
         for (i, kind) in FileType::ALL.into_iter().enumerate().take(FileType::IN_STRIP) {
             let (sign, name) = kind.look();

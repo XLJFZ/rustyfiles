@@ -279,6 +279,8 @@ fn pending_expired(since: Option<Instant>, now: Instant) -> bool {
 fn menu_w() -> f32 {
     sized(if crate::settings::compact_menus() { 280. } else { 300. })
 }
+/// How large a row's [`Side`] button is, at every text size.
+const SIDE_BUTTON: f32 = 22.;
 /// Width needed for a compact menu level so short menus hug their longest label instead of spanning the full `max_w` (#6489).
 /// `measure` returns the rendered pixel width of a label/hint in the menu's actual font and compact text size.
 fn compact_width_from_measure(items: &[Item], quick_count: usize, max_w: f32, scale: f32, mut measure: impl FnMut(&str) -> f32) -> f32 {
@@ -292,7 +294,9 @@ fn compact_width_from_measure(items: &[Item], quick_count: usize, max_w: f32, sc
     for it in items {
         let w = match it {
             Item::Action { label, hint, side, .. } => {
-                let side_w = if side.is_some() { 22.0 * scale } else { 0.0 };
+                // (the button keeps its size at every text size, and a gap stands before it: without the gap "Open in Terminal" was cut
+                // off by a pixel or two, in a menu that still had room to be wider)
+                let side_w = if side.is_some() { SIDE_BUTTON + 8.0 * scale } else { 0.0 };
                 let hint_w = hint.as_ref().map_or(0.0, |h| 16.0 * scale + measure(h));
                 row_chrome + side_w + measure(label) + hint_w
             }
@@ -1228,6 +1232,7 @@ impl Render for LevelView {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.menu.update(cx, |m, cx| m.on_key(ev, window, cx));
             }))
+            .children(rf_ui::wheel_pan::in_window(window, cx))
             .children(panel)
     }
 }
@@ -2118,7 +2123,7 @@ fn side_button(level: usize, ix: usize, s: &Side, p: &Palette, cx: &mut Context<
     div()
         .id(("menu-side", id))
         .relative()
-        .size(px(22.))
+        .size(px(SIDE_BUTTON))
         .rounded(px(6.))
         .flex()
         .items_center()
@@ -2933,6 +2938,20 @@ mod tests {
         assert!(hinted > 176.0 && hinted < 280.0);
         assert_eq!(super::compact_width_from_measure(&very_long, 0, 280.0, 1.0, measure), 280.0);
         assert!(super::compact_width_from_measure(&short, 6, 280.0, 1.0, measure) >= 6.0 * 36.0 + 16.0);
+        // A row with a side button and a shortcut has room for all of its label, at every text size: 4 px of panel and 8 of row at each
+        // side, the icon and three gaps of 8, all following the text, and the button and the panel's border, which do not.
+        let run: super::Run = std::rc::Rc::new(|_, _| {});
+        let mut terminal = super::Item::action("Open in Terminal", super::MenuIcon::None, |_, _| {}).hint("Ctrl+Shift+`");
+        if let super::Item::Action { side, .. } = &mut terminal {
+            *side = Some(super::Side { icon: super::L::Check, tip: "As administrator".into(), keys: None, magic: false, run });
+        }
+        for scale in [0.75f32, 0.87, 1.0, 1.25] {
+            let measure = |s: &str| s.chars().count() as f32 * 5.5 * scale;
+            let texts = measure("Open in Terminal") + measure("Ctrl+Shift+`");
+            let needed = texts + (2.0 * (4.0 + 8.0) + 16.0 + 3.0 * 8.0) * scale + super::SIDE_BUTTON + 2.0;
+            let width = super::compact_width_from_measure(&[terminal.clone()], 0, 280.0 * scale, scale, measure);
+            assert!(width >= needed, "{scale}: {width} for {needed}");
+        }
         // Submenu placement uses the parent's own width rather than the child's.
         assert_eq!(super::submenu_x_for(100., 180., 260., 0., 1920., false), 278.);
     }

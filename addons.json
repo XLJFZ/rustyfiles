@@ -134,31 +134,31 @@
     {
       "id": "inalterm",
       "name": "inalterm",
-      "version": "0.2.1",
+      "version": "0.2.4",
       "license": "MIT",
       "by": "rustyfiles",
       "source": "https://github.com/gelenmedya/inalterm",
       "experimental": true,
       "files": {
         "x64": {
-          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.1/inalterm-0.2.1-x64.zip",
-          "sha256": "99ee83b30d9a2f45dbf3e142a0aad40c9953d56d40d0a737732dceb6c4a079f2",
-          "size": 17265992
+          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.4/inalterm-0.2.4-x64.zip",
+          "sha256": "e0e19c937905d51fbe7ba0a7cca1ef43c77752d25c5e824d07dd395610485326",
+          "size": 17271373
         },
         "arm64": {
-          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.1/inalterm-0.2.1-arm64.zip",
-          "sha256": "11b500df32680ba1fda5858c24b41d2a16afc3e8e526e4e147ac2a20fc8402c8",
-          "size": 16590357
+          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.4/inalterm-0.2.4-arm64.zip",
+          "sha256": "f7d2454ef5e1c8fb9eb3fa97ade0a7bae8a74c80c4dd9d0849893af89e9ab2eb",
+          "size": 16602672
         },
         "macos-arm64": {
-          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.1/inalterm-0.2.1-macos-arm64.zip",
-          "sha256": "7ea5a3769aff26594c12a0af6e66776b650897e530b2e10a2a6a421e64c10112",
-          "size": 26306377
+          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.4/inalterm-0.2.4-macos-arm64.zip",
+          "sha256": "79e7953aab5f0f3adba22a0fd814648d5df42b06a30bd4f66e26b4ed56e3020f",
+          "size": 26349432
         },
         "macos-x64": {
-          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.1/inalterm-0.2.1-macos-x64.zip",
-          "sha256": "7ea5a3769aff26594c12a0af6e66776b650897e530b2e10a2a6a421e64c10112",
-          "size": 26306377
+          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.4/inalterm-0.2.4-macos-x64.zip",
+          "sha256": "79e7953aab5f0f3adba22a0fd814648d5df42b06a30bd4f66e26b4ed56e3020f",
+          "size": 26349432
         }
       },
       "icon": "https://raw.githubusercontent.com/gelenmedya/inalterm/main/crates/inalterm/assets/icon.svg"
@@ -372,7 +372,7 @@
     {
       "id": "rustywallpaper",
       "name": "RustyWallpaper",
-      "version": "0.6.0",
+      "version": "0.6.2",
       "license": "MIT",
       "by": "community",
       "author": "pham-noah",
@@ -380,31 +380,31 @@
       "source": "https://github.com/pham-noah/rustywallpaper",
       "files": {
         "x64": {
-          "url": "https://github.com/pham-noah/rustywallpaper/releases/download/v0.6.0/rustywallpaper-0.6.0-x64.zip",
-          "sha256": "6d35557d9d7a6db46a5809d92766d8a9048738022460a30dac055f0813fe3ea6",
-          "size": 18900645
+          "url": "https://github.com/pham-noah/rustywallpaper/releases/download/v0.6.2/rustywallpaper-0.6.2-x64.zip",
+          "sha256": "caa8543568dd6ab3b07aa59bfeccd03422095ee725438f42be2f5970e056a646",
+          "size": 21637151
         }
       },
-      "icon": "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.6.0/assets-logo/png/mark-256.png",
+      "icon": "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.6.2/assets-logo/png/mark-256.png",
       "summary": "Live wallpapers behind the desktop icons: video, pictures, GIFs, web pages and Wallpaper Engine scenes, with a studio to pick and tune them",
-      "description": "RustyWallpaper draws live wallpapers behind the desktop icons: videos, still images, GIFs and slideshows, web pages, and Wallpaper Engine scenes (a .pkg package or a scene.json project folder). One decoder per file feeds every display, with a fade or a circle-reveal between wallpapers, and each monitor can have its own wallpaper or playlist. The studio holds the library with search, filters, favourites and playlists, a full-screen selector on a global hotkey, 31 desktop widgets, day/night switching, visual adjustments, audio-reactive scenes and a performance page with quality presets and live counters. It works under Explorer and in rustyfiles' shell mode. Version 0.6.0 is the current release.",
+      "description": "RustyWallpaper draws live wallpapers behind the desktop icons: videos, still images, GIFs and slideshows, web pages, and Wallpaper Engine scenes (a .pkg package or a scene.json project folder). One decoder per file feeds every display, with a fade or a circle-reveal between wallpapers, and each monitor can have its own wallpaper or playlist. The studio holds the library with search, filters, favourites and playlists, a full-screen selector on a global hotkey, 31 desktop widgets, day/night switching, visual adjustments, audio-reactive scenes and a performance page with quality presets and live counters. It works under Explorer and in rustyfiles' shell mode. Version 0.6.2 is the current release.",
       "usage": "Install it, then press Open to start the studio: the engine starts with it and picks up the wallpapers in your library. Press \"+ Add\" or drop files or folders on the window, then Apply to put the selected wallpaper on screen. The update check in Preferences only reports a newer release; nothing downloads by itself.",
       "screenshots": [
-        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.6.0/docs/screenshots/studio-installed.png",
-        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.6.0/docs/screenshots/studio-widgets.png",
-        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.6.0/docs/screenshots/studio-displays.png",
-        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.6.0/docs/screenshots/studio-performance.png"
+        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.6.2/docs/screenshots/studio-installed.png",
+        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.6.2/docs/screenshots/studio-widgets.png",
+        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.6.2/docs/screenshots/studio-displays.png",
+        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.6.2/docs/screenshots/studio-performance.png"
       ],
       "uninstall": "--uninstall",
       "locales": {
         "zh-Hans": {
           "summary": "动态桌面壁纸：支持视频、图片、GIF、网页与 Wallpaper Engine 场景，内置壁纸库与控制面板",
-          "description": "RustyWallpaper 可在桌面渲染动态壁纸：支持视频、静态图片、GIF 与幻灯片、网页，以及 Wallpaper Engine 场景（.pkg 包或 scene.json 项目文件夹）。单个文件只需一个解码器即可同步输出到所有显示器，支持淡入淡出或圆形展开切换效果，每台显示器均可独立指定壁纸或播放列表。\n\n内置控制面板提供壁纸库（含搜索、筛选、收藏与播放列表）、全局快捷键全屏选择器、31 款桌面小组件、昼夜切换、画面调节、音频响应场景，以及带画质预设和实时性能监控的性能页。同时兼容 Windows 文件资源管理器与 rustyfiles Shell 模式。当前版本为 0.6.0。",
+          "description": "RustyWallpaper 可在桌面渲染动态壁纸：支持视频、静态图片、GIF 与幻灯片、网页，以及 Wallpaper Engine 场景（.pkg 包或 scene.json 项目文件夹）。单个文件只需一个解码器即可同步输出到所有显示器，支持淡入淡出或圆形展开切换效果，每台显示器均可独立指定壁纸或播放列表。\n\n内置控制面板提供壁纸库（含搜索、筛选、收藏与播放列表）、全局快捷键全屏选择器、31 款桌面小组件、昼夜切换、画面调节、音频响应场景，以及带画质预设和实时性能监控的性能页。同时兼容 Windows 文件资源管理器与 rustyfiles Shell 模式。当前版本为 0.6.2。",
           "usage": "安装后点击“打开”启动控制面板，引擎会随之启动并加载壁纸库中的壁纸。点击“+ Add”或将文件/文件夹拖入窗口，再点击“Apply”即可应用所选壁纸。偏好设置中的检查更新仅提示新版本，不会自动下载。"
         },
         "ko-KR": {
           "summary": "바탕 화면 아이콘 뒤에 표시되는 라이브 배경 화면: 동영상, 이미지, GIF, 웹 페이지 및 Wallpaper Engine 장면을 선택하고 조정하는 스튜디오",
-          "description": "RustyWallpaper는 동영상, 정지 이미지, GIF 및 슬라이드 쇼, 웹 페이지, Wallpaper Engine 장면(.pkg 패키지 또는 scene.json 프로젝트 폴더)을 바탕 화면 아이콘 뒤의 라이브 배경 화면으로 표시합니다. 파일당 디코더 하나로 모든 디스플레이에 표시하고, 배경 화면 간 페이드 또는 원형 전환 효과를 사용할 수 있습니다. 모니터마다 배경 화면이나 재생 목록을 따로 지정할 수 있습니다. 스튜디오에는 검색, 필터, 즐겨찾기 및 재생 목록이 있는 라이브러리, 전역 단축키로 열리는 전체 화면 선택기, 31개의 바탕 화면 위젯, 주간/야간 전환, 시각적 조정, 오디오 반응형 장면, 품질 사전 설정과 실시간 지표가 있는 성능 페이지가 있습니다. Explorer 및 rustyfiles의 셸 모드에서 작동합니다. 현재 릴리스는 버전 0.6.0입니다.",
+          "description": "RustyWallpaper는 동영상, 정지 이미지, GIF 및 슬라이드 쇼, 웹 페이지, Wallpaper Engine 장면(.pkg 패키지 또는 scene.json 프로젝트 폴더)을 바탕 화면 아이콘 뒤의 라이브 배경 화면으로 표시합니다. 파일당 디코더 하나로 모든 디스플레이에 표시하고, 배경 화면 간 페이드 또는 원형 전환 효과를 사용할 수 있습니다. 모니터마다 배경 화면이나 재생 목록을 따로 지정할 수 있습니다. 스튜디오에는 검색, 필터, 즐겨찾기 및 재생 목록이 있는 라이브러리, 전역 단축키로 열리는 전체 화면 선택기, 31개의 바탕 화면 위젯, 주간/야간 전환, 시각적 조정, 오디오 반응형 장면, 품질 사전 설정과 실시간 지표가 있는 성능 페이지가 있습니다. Explorer 및 rustyfiles의 셸 모드에서 작동합니다. 현재 릴리스는 버전 0.6.2입니다.",
           "usage": "설치 후 열기를 눌러 스튜디오를 실행하세요. 엔진도 함께 시작되고 라이브러리의 배경 화면을 불러옵니다. \"+ Add\"(추가)를 누르거나 파일 또는 폴더를 창에 끌어 놓은 다음 Apply(적용)를 눌러 선택한 배경 화면을 적용하세요. 기본 설정의 업데이트 확인은 새 버전이 있으면 알려 주기만 하며 자동으로 다운로드하지 않습니다."
         }
       }
@@ -446,7 +446,7 @@
     {
       "id": "wave",
       "name": "Wave",
-      "version": "0.1.3",
+      "version": "0.1.4",
       "license": "AGPL-3.0-or-later",
       "by": "community",
       "author": "itszspikey-dotcom",
@@ -454,15 +454,15 @@
       "source": "https://github.com/itszspikey-dotcom/wave",
       "files": {
         "x64": {
-          "url": "https://github.com/itszspikey-dotcom/wave/releases/download/v0.1.3/wave-0.1.3-x64.zip",
-          "sha256": "a6bd37c810888c0460f759e282bdea446cb9ad1c8f9f2dee88e0a917b39a86a0",
-          "size": 5760023
+          "url": "https://github.com/itszspikey-dotcom/wave/releases/download/v0.1.4/wave-0.1.4-x64.zip",
+          "sha256": "1279f7b51adfcfdf328b0fb26544104b06cce84f584b001255f5524e5acf41c5",
+          "size": 5790172
         }
       },
       "uninstall": "--uninstall",
-      "icon": "https://raw.githubusercontent.com/itszspikey-dotcom/wave/v0.1.3/assets/wave-256.png",
+      "icon": "https://raw.githubusercontent.com/itszspikey-dotcom/wave/v0.1.4/assets/wave-256.png",
       "summary": "RGB lighting for Windows",
-      "description": "RGB lighting for Windows with built-in effects. It writes to the hardware of motherboards, memory and graphics cards you switch on; memory lighting needs PawnIO (a kernel driver you install) and administrator rights. It uses the network only when you ask Studio to make an effect: the text you type goes to Gemini, or to Claude Code if you choose that.",
+      "description": "RGB lighting for Windows with built-in effects. It writes to the hardware of motherboards, memory and graphics cards you switch on; memory lighting needs PawnIO (a kernel driver you install) and administrator rights. It can also light devices through your own OpenRGB, which it connects to on this PC only, and installs OpenRGB with winget if you click to. Beyond that it uses the network only when you ask Studio to make an effect: the text you type goes to Gemini, or to Claude Code if you choose that.",
       "usage": "Open it, then switch devices on in Devices. Settings are in %LOCALAPPDATA%\\WaveOpen.",
       "screenshots": [
         "https://raw.githubusercontent.com/itszspikey-dotcom/wave/main/assets/screenshot.jpg"
@@ -522,7 +522,7 @@
     {
       "id": "atonacht",
       "name": "Atonacht",
-      "version": "0.1.7",
+      "version": "0.1.8",
       "license": "MIT",
       "by": "community",
       "author": "pham-noah",
@@ -530,29 +530,29 @@
       "source": "https://github.com/pham-noah/atonacht-revival",
       "files": {
         "x64": {
-          "url": "https://github.com/pham-noah/atonacht-revival/releases/download/v0.1.7/atonacht-0.1.7-x64.zip",
-          "sha256": "b7465ddf06b2af77af8497d7497ea54fe611200e4a210ae3d243d3cd7f01126d",
-          "size": 29030681
+          "url": "https://github.com/pham-noah/atonacht-revival/releases/download/v0.1.8/atonacht-0.1.8-x64.zip",
+          "sha256": "84041c467330b44e52119b81ad15b95317456cd4ba900676c1d0727ba7a33203",
+          "size": 29566638
         }
       },
-      "icon": "https://raw.githubusercontent.com/pham-noah/atonacht-revival/v0.1.7/assets/branding/app-icon-352.png",
+      "icon": "https://raw.githubusercontent.com/pham-noah/atonacht-revival/v0.1.8/assets/branding/app-icon-352.png",
       "summary": "Notes in plain Markdown folders, with to-dos, whiteboards and version history, on a native Rust window",
-      "description": "Atonacht keeps every note as an ordinary .md file in folders on your disk, and adds to-dos, databases, a whiteboard inside a note (.excalidraw files too) and version history. Any folder on the computer can be added where it sits, and a Markdown file opened on its own is edited in place. The interface is English. What it sends over the network: web images shown in notes (Settings > Network & Privacy turns them off), GitHub sync to a repository you set up, and the update check (off while RustyFiles runs it, since RustyFiles updates it).",
+      "description": "Atonacht keeps every note as an ordinary .md file in folders on your disk, and adds to-dos, databases, a whiteboard inside a note (.excalidraw files too) and version history. Any folder on the computer can be added where it sits, and a Markdown file opened on its own is edited in place. The interface is available in nine languages (English, Korean, Arabic, Spanish, French, Japanese, Turkish, Vietnamese and Traditional Chinese). What it sends over the network: web images shown in notes (Settings > Network & Privacy turns them off), GitHub sync to a repository you set up, and the update check (off while RustyFiles runs it, since RustyFiles updates it).",
       "usage": "Install it and press Open: Atonacht opens on a notes folder in Documents with a Getting started guide, or on your library if you used it before. Add folders from the File menu. Settings live in Settings and in the library's .atonacht folder; notes stay as plain files where you keep them.",
       "screenshots": [
-        "https://raw.githubusercontent.com/pham-noah/atonacht-revival/v0.1.7/docs/screenshots/addon-home-dark.png",
-        "https://raw.githubusercontent.com/pham-noah/atonacht-revival/v0.1.7/docs/screenshots/addon-home-light.png"
+        "https://raw.githubusercontent.com/pham-noah/atonacht-revival/v0.1.8/docs/screenshots/addon-home-dark.png",
+        "https://raw.githubusercontent.com/pham-noah/atonacht-revival/v0.1.8/docs/screenshots/addon-home-light.png"
       ],
       "uninstall": "--uninstall",
       "locales": {
         "zh-Hans": {
           "summary": "原生 Rust Markdown 笔记工具：直接管理本地文件夹，支持待办、白板与版本历史",
-          "description": "Atonacht 将每篇笔记以普通 .md 文件保存在磁盘文件夹中，并提供待办事项、数据库、笔记内嵌白板（兼容 .excalidraw 文件）与版本历史。电脑上的任意文件夹都可原地添加，单独打开的 Markdown 文件也会直接原地编辑。界面语言为英语。联网行为仅包括：加载笔记中的网络图片（可在“Settings > Network & Privacy”中关闭）、向你配置的仓库进行 GitHub 同步，以及更新检查（通过 RustyFiles 启动时会自动关闭，改由 RustyFiles 统一更新）。",
+          "description": "Atonacht 将每篇笔记以普通 .md 文件保存在磁盘文件夹中，并提供待办事项、数据库、笔记内嵌白板（兼容 .excalidraw 文件）与版本历史。电脑上的任意文件夹都可原地添加，单独打开的 Markdown 文件也会直接原地编辑。界面语言共九种（英语、韩语、阿拉伯语、西班牙语、法语、日语、土耳其语、越南语和繁体中文），可在设置中选择或跟随系统。联网行为仅包括：加载笔记中的网络图片（可在“Settings > Network & Privacy”中关闭）、向你配置的仓库进行 GitHub 同步，以及更新检查（通过 RustyFiles 启动时会自动关闭，改由 RustyFiles 统一更新）。",
           "usage": "安装后点击“打开”，首次启动会打开“文档”中的笔记文件夹并附带入门指南；若此前使用过，则会直接打开原有笔记库。可通过“File”菜单添加文件夹。设置保存在“设置”与笔记库的 .atonacht 文件夹中，笔记始终以普通文件留在原位置。"
         },
         "ko-KR": {
           "summary": "기본 Rust 창에서 할 일, 화이트보드, 버전 기록을 제공하는 일반 Markdown 폴더 기반 메모",
-          "description": "Atonacht는 모든 메모를 디스크의 폴더에 일반 .md 파일로 보관하며, 할 일, 데이터베이스, 메모 내부의 화이트보드(.excalidraw 파일 포함) 및 버전 기록을 제공합니다. 컴퓨터의 임의 폴더를 기존 위치 그대로 추가할 수 있고 개별 Markdown 파일을 열면 해당 파일을 직접 편집합니다. 인터페이스는 영어입니다. 네트워크로 전송되는 데이터는 메모에 표시되는 웹 이미지 요청(Settings > Network & Privacy에서 끌 수 있음), 직접 설정한 저장소에 대한 GitHub 동기화 및 업데이트 확인입니다(RustyFiles에서 실행 중이면 RustyFiles가 업데이트하므로 꺼집니다).",
+          "description": "Atonacht는 모든 메모를 디스크의 폴더에 일반 .md 파일로 보관하며, 할 일, 데이터베이스, 메모 내부의 화이트보드(.excalidraw 파일 포함) 및 버전 기록을 제공합니다. 컴퓨터의 임의 폴더를 기존 위치 그대로 추가할 수 있고 개별 Markdown 파일을 열면 해당 파일을 직접 편집합니다. 인터페이스는 영어, 한국어, 아랍어, 스페인어, 프랑스어, 일본어, 터키어, 베트남어, 중국어 번체의 아홉 가지 언어를 지원합니다. 네트워크로 전송되는 데이터는 메모에 표시되는 웹 이미지 요청(Settings > Network & Privacy에서 끌 수 있음), 직접 설정한 저장소에 대한 GitHub 동기화 및 업데이트 확인입니다(RustyFiles에서 실행 중이면 RustyFiles가 업데이트하므로 꺼집니다).",
           "usage": "설치 후 열기를 누르세요. Atonacht는 문서 폴더 안의 메모 폴더에서 Getting started 안내와 함께 열리거나 이전에 사용한 라이브러리에서 열립니다. File(파일) 메뉴로 폴더를 추가하세요. 설정은 Settings 및 라이브러리의 .atonacht 폴더에 저장되고, 메모는 원하는 위치에 일반 파일로 유지됩니다."
         }
       }
@@ -560,30 +560,31 @@
     {
       "id": "wyspa",
       "name": "Ripple Island",
-      "version": "0.2.0",
+      "version": "0.3.5",
       "license": "MIT",
       "by": "community",
       "author": "DrQwerciaks",
       "experimental": true,
       "source": "https://github.com/DrQwerciaks/wyspa",
-      "icon": "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.2.0/assets/ripple-256.png",
+      "icon": "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.5/assets/ripple-256.png",
       "files": {
         "x64": {
-          "url": "https://github.com/DrQwerciaks/wyspa/releases/download/v0.2.0/wyspa-0.2.0-x64.zip",
-          "sha256": "428e9c99b5d27daf60de2dd55b943cb60ef45202db671094c5b2ff7e746f409d",
-          "size": 2812327
+          "url": "https://github.com/DrQwerciaks/wyspa/releases/download/v0.3.5/wyspa-0.3.5-x64.zip",
+          "sha256": "c5a007b0da2ed7da8fbf6b727e4d08f17ee7668cecbf355f790f1cdabf24caef",
+          "size": 2987149
         }
       },
       "uninstall": "--uninstall",
-      "summary": "An island at the top of the screen in rustyfiles' own look: music with lyrics, your drives and folders, running copies and downloads, shelf, clipboard and more",
-      "description": "A small pill at the top edge of the screen that opens when you hover it. It takes rustyfiles' colours, accent, font, text size, language and HyperGlass, and follows them while it runs. Music has a large cover, volume and synced lyrics; while a music player plays, the closed island comes out a little with how far the song is, the cover and title, the lyrics flowing along as they are sung, and bars that move to that player's sound (nothing of it is kept), and it can take the cover's colour, which flows into the next song's; it can show on every screen; pushed up, the island stays away as a thin line until you pull it back; Files shows the drives, your pinned folders (they open in rustyfiles), the files opened last and how far a running copy or a HyperDownload download is; files dragged onto the island go to a folder or a drive, or stay on the shelf; then a shelf for files, clipboard history, calendar, notes, weather and timer, screenshots and conversions, notifications and quick controls. More tabs can be turned on in its Settings. It hides while a program is full screen. It goes online only for lyrics (title and artist, to LRCLIB), the weather in the Widgets tab (the place you type, to Open-Meteo), calendars you add by link and, if you turn that tab on, wallpapers (Bing, Wallhaven, Lorem Picsum). Called Wyspa up to 0.1.0. Built on PixelPerch by Rover1218 (MIT).",
-      "usage": "Install it, then Open it. Hover the top edge of the screen. Right-click the island, or Open it again, for its Settings; starting with Windows is there too and off at first. Settings and data are in %APPDATA%\\Wyspa.",
+      "summary": "An island at the top of the screen in rustyfiles' own look: music with lyrics, your drives and folders, running copies and downloads, alarms, shelf, clipboard and more",
+      "description": "A small pill at the top edge of the screen that opens when you hover it. It takes rustyfiles' colours, accent, font, text size, language and HyperGlass, and follows them while it runs. Music has a large cover, volume and synced lyrics; while a music player or a music website plays, the closed island comes out a little with how far the song is, the cover and title, the lyrics flowing along as they are sung, and bars that move to that app's sound (nothing of it is kept), and it can take the cover's colour, which flows into the next song's; it can show on every screen; pushed up, the island stays away as a thin line until you pull it back; Files shows the drives, your pinned folders (they open in rustyfiles), the files opened last and how far a running copy or a HyperDownload download is; files dragged onto the island go to a folder or a drive, or stay on the shelf; the Clock tab has alarms (the island has to run for them to ring), the time and temperature in other cities, a stopwatch and a timer; then a shelf for files, clipboard history, calendar, notes, weather, screenshots and conversions, notifications by date or by app and quick controls. Its tabs can be dragged into your order, its animations can be calmer or quicker, it can stay hidden until the pointer rests at the top edge, and it asks before it deletes. More tabs can be turned on in its Settings, among them a terminal, which runs what you type in PowerShell or cmd with the rights of your account. It hides while a program is full screen. It goes online only for lyrics (title and artist, to LRCLIB), the weather in the Widgets and Clock tabs (the places you type, to Open-Meteo), calendars you add by link and, if you turn that tab on, wallpapers (Bing, Wallhaven, Lorem Picsum). Called Wyspa up to 0.1.0. Ideas and testing for most of 0.3.0: IAmSympathy. Built on PixelPerch by Rover1218 (MIT).",
+      "usage": "Install it, then Open it. Hover the top edge of the screen. The gear at the right of its tabs opens its Settings, as does opening it again; starting with Windows is there too and off at first. Settings and data are in %APPDATA%\\Wyspa.",
       "screenshots": [
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.2.0/assets/music.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.2.0/assets/files.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.2.0/assets/popup.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.2.0/assets/clipboard.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.2.0/assets/shelf.png"
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.5/assets/music.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.5/assets/files.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.5/assets/clock.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.5/assets/popup.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.5/assets/clipboard.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.5/assets/shelf.png"
       ],
       "locales": {
         "zh-Hans": {
@@ -677,7 +678,7 @@
     {
       "id": "rfglide",
       "name": "Glide",
-      "version": "1.6.1",
+      "version": "1.6.2",
       "license": "MIT",
       "by": "community",
       "author": "Batyan45",
@@ -685,32 +686,32 @@
       "source": "https://github.com/Batyan45/glide",
       "files": {
         "x64": {
-          "url": "https://github.com/Batyan45/glide/releases/download/v1.6.1/rfglide-1.6.1-x64.zip",
-          "sha256": "0fbc31ca079f81459826d689c5bdcd6ba0a63f426bf5b4b100f9fcda80a9065f",
-          "size": 723098
+          "url": "https://github.com/Batyan45/glide/releases/download/v1.6.2/rfglide-1.6.2-x64.zip",
+          "sha256": "f4a24ae3cf09586971725380bf4b566a0f1bb4e93519498dafbd91cd60d86468",
+          "size": 725735
         }
       },
       "uninstall": "--uninstall",
-      "icon": "https://github.com/Batyan45/glide/releases/download/v1.6.1/Glide.ico",
+      "icon": "https://github.com/Batyan45/glide/releases/download/v1.6.2/Glide.ico",
       "screenshots": [
-        "https://github.com/Batyan45/glide/releases/download/v1.6.1/gestures.png",
-        "https://github.com/Batyan45/glide/releases/download/v1.6.1/desktops.png",
-        "https://github.com/Batyan45/glide/releases/download/v1.6.1/sensitivity.png",
-        "https://github.com/Batyan45/glide/releases/download/v1.6.1/general.png"
+        "https://github.com/Batyan45/glide/releases/download/v1.6.2/gestures.png",
+        "https://github.com/Batyan45/glide/releases/download/v1.6.2/desktops.png",
+        "https://github.com/Batyan45/glide/releases/download/v1.6.2/sensitivity.png",
+        "https://github.com/Batyan45/glide/releases/download/v1.6.2/general.png"
       ],
       "summary": "Three- and four-finger gestures for Windows Precision Touchpads.",
-      "description": "Show the desktop, restore windows and switch apps when RustyFiles replaces Explorer. Glide processes touchpad input locally and sends no data over the network.",
-      "usage": "Choose Open to configure gestures or return to settings. Test mode pauses Glide actions. System gestures stay active. You can enable the tray icon in General.",
+      "description": "Show the desktop, restore windows and switch apps when rustyfiles replaces Explorer. Glide processes touchpad input locally and sends no data over the network.",
+      "usage": "Choose Open to configure gestures. Updating from 1.6.1? Choose Update, then Open once. Glide switches versions automatically after future store updates. Test mode pauses Glide actions. Windows gestures stay active.",
       "locales": {
         "ru-RU": {
           "summary": "Жесты тремя и четырьмя пальцами на сенсорной панели Windows Precision Touchpad.",
-          "description": "Показывайте рабочий стол, возвращайте окна и переключайте приложения, когда RustyFiles заменяет Проводник. Glide обрабатывает жесты локально и не отправляет данные по сети.",
-          "usage": "Нажмите «Открыть», чтобы настроить жесты или вернуться к настройкам. В режиме проверки действуют только системные жесты и другие обработчики. Значок в трее можно включить в разделе «Общие»."
+          "description": "Показывайте рабочий стол, возвращайте окна и переключайте приложения, когда rustyfiles заменяет Проводник. Glide обрабатывает жесты локально и не отправляет данные по сети.",
+          "usage": "Для настройки жестов нажмите «Открыть». При переходе с 1.6.1 нажмите «Обновить», затем один раз «Открыть». При следующих обновлениях запущенный Glide переключится сам. В режиме проверки системные жесты остаются активными."
         },
         "tr": {
           "summary": "Windows Precision Touchpad için üç ve dört parmak hareketleri.",
-          "description": "Dosya Gezgini yerine RustyFiles kullanırken masaüstünü gösterin, pencereleri geri getirin ve uygulamalar arasında geçiş yapın. Glide hareketleri bilgisayarınızda işler ve ağ üzerinden veri göndermez.",
-          "usage": "Hareketleri ayarlamak veya ayarlara dönmek için Aç düğmesine basın. Test modunda Windows hareketleri etkin kalır. Sistem tepsisi simgesini Genel bölümünde açabilirsiniz."
+          "description": "Dosya Gezgini yerine rustyfiles kullanırken masaüstünü gösterin, pencereleri geri getirin ve uygulamalar arasında geçiş yapın. Glide hareketleri bilgisayarınızda işler ve ağ üzerinden veri göndermez.",
+          "usage": "Hareketleri ayarlamak için Aç düğmesine basın. 1.6.1 sürümünden geçerken Güncelle ve ardından bir kez Aç düğmesine basın. Sonraki güncellemelerde çalışan Glide yeni sürüme kendiliğinden geçer. Test modunda Windows hareketleri etkin kalır."
         }
       }
     },
@@ -886,6 +887,155 @@
           "usage": "Pulsa Abrir: RustyPop espera junto al reloj y la primera vez muestra sus ajustes. Conecta algo, o elige Ver una demo. Un clic en el icono junto al reloj abre los ajustes; el clic derecho permite pausarlo o salir."
         }
       }
+    },
+    {
+      "id": "hypergit",
+      "name": "HyperGit",
+      "version": "1.1.2",
+      "license": "MIT",
+      "by": "community",
+      "author": "AS82mr",
+      "experimental": true,
+      "uninstall": "--uninstall",
+      "source": "https://github.com/AS82mr/HyperGit",
+      "files": {
+        "x64": {
+          "url": "https://github.com/AS82mr/HyperGit/releases/download/v1.1.2/hypergit-1.1.2-x64.zip",
+          "sha256": "3694f11d2a5734024f9c20ba338c0643cdcbe1ea47637baf4f173dd665e39284",
+          "size": 13177041
+        },
+        "arm64": {
+          "url": "https://github.com/AS82mr/HyperGit/releases/download/v1.1.2/hypergit-1.1.2-arm64.zip",
+          "sha256": "6e8e3b89e50a06060b53f5c8ac956c0e338b1d04a85db66f0edb7a27e4e98c36",
+          "size": 12646672
+        }
+      },
+      "icon": "https://github.com/AS82mr/HyperGit/releases/download/v1.1.2/hypergit-256.png",
+      "summary": "Quick Git source control sidebar that follows the active rustyfiles folder: stage, commit, push, pull, branches, history and diff preview.",
+      "description": "HyperGit sits at the edge of the screen (Top, Left, Right, or floating bubble) and tracks the Git repository open in rustyfiles. You can review changes, stage or discard individual files, commit, amend, push, pull, switch or create branches, inspect commit history, revert a single file from an older commit, hold Diff to preview changes, and publish a folder to a new remote repository. It uses Git Credential Manager for account sign-in, disables core.fsmonitor and ext-diff/textconv when reading repositories, and goes online only for explicit Git operations you trigger. Optionally syncs live repo badge and toast notifications with dcIslands over localhost loopback (127.0.0.1, toggleable in Settings). It follows rustyfiles' look.json live (light, dark, black, colors, accent, font, text size, and Solid, Mica, Mica Alt, Acrylic, or HyperGlass via rf-glass), with standalone themes when opened on its own. No telemetry and no self-updater; updates are handled by rustyfiles.",
+      "usage": "Install it, then press Open. Open a Git folder in rustyfiles or pick a repository from the top bar. Press Ctrl+Alt+G to toggle from anywhere, Esc to collapse, or drag the pill to snap it to Top, Left, Right, or Float. Hold left-click on any Diff button and scroll to preview without moving the pointer. Settings are stored in %APPDATA%\\hypergit\\config.json; optional Start with Windows adds HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\HyperGitNative and is removed by --uninstall.",
+      "screenshots": [
+        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.2/assets/hero-changes.png",
+        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.2/assets/history-hold-diff.png",
+        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.2/assets/liquid-glass.png",
+        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.2/assets/publish-and-organizer.png"
+      ]
+    },
+    {
+      "id": "rfgenie",
+      "name": "rfgenie",
+      "version": "0.3.1",
+      "license": "GPL-3.0-or-later",
+      "by": "community",
+      "author": "maximemchlt",
+      "experimental": true,
+      "source": "https://github.com/maximemchlt/rfgenie",
+      "files": {
+        "x64": {
+          "url": "https://github.com/maximemchlt/rfgenie/releases/download/v0.3.1/rfgenie-0.3.1-x64.zip",
+          "sha256": "48ceed66cb6e1b1be8e848e8caabef65df76796b76ce6f34150206580f6263b8",
+          "size": 4421276
+        },
+        "arm64": {
+          "url": "https://github.com/maximemchlt/rfgenie/releases/download/v0.3.1/rfgenie-0.3.1-arm64.zip",
+          "sha256": "de68115194035659be15e591856f4ff5144477c1601f204414fab1964761142a",
+          "size": 4131321
+        }
+      },
+      "uninstall": "--uninstall",
+      "icon": "https://github.com/maximemchlt/rfgenie/releases/download/v0.3.1/rfgenie-256.png",
+      "summary": "Window animations: the genie into the Dock, fire, broken glass and 30 more",
+      "description": "Plays an animation when a window is minimized or closed, and backwards when it returns or opens: macOS' genie, which pours the window into its icon in the Dock, or one of the 32 effects of Burn-My-Windows, the GNOME extension by Simon Schneegans and contributors (fire, matrix, broken glass, portal...). Each effect has its options and a preview, and profiles use other effects for some apps, for dialogs or on battery. The settings window follows rustyfiles' theme, colours, accent, font, text size and language (English and French); with HyperGlass it has Acrylic. To show a window that is already closed, it pictures the windows used last while they are in front: the pictures stay in memory, are never saved, and nothing goes over the network. Windows 11, with the Dock at the bottom.",
+      "usage": "Install it and press Open: the animations begin, and the settings show. Turn on an effect, and press its eye to preview it. Start with Windows is at the bottom of the settings, off until you turn it on. Minimizing is left to the Dock's own flight while that is on (Settings › Dock).",
+      "screenshots": [
+        "https://raw.githubusercontent.com/maximemchlt/rfgenie/v0.3.1/assets/settings.png",
+        "https://raw.githubusercontent.com/maximemchlt/rfgenie/v0.3.1/assets/effects.png"
+      ]
+    },
+    {
+      "id": "rustytree",
+      "name": "RustyTree",
+      "version": "2612.28.7",
+      "license": "MIT",
+      "by": "community",
+      "author": "gad-ass",
+      "experimental": true,
+      "source": "https://github.com/gad-ass/rustytree",
+      "files": {
+        "x64": {
+          "url": "https://github.com/gad-ass/rustytree/releases/download/v2612.28.7/rustytree-2612.28.7-x64.zip",
+          "sha256": "8d4b67cf18dffcb01576b638b42b59f624b562ac2870b91e1ef04295b1eb68ce",
+          "size": 7533924
+        },
+        "arm64": {
+          "url": "https://github.com/gad-ass/rustytree/releases/download/v2612.28.7/rustytree-2612.28.7-arm64.zip",
+          "sha256": "ad68ecff50cb2926c43739e8d7a1bb8d7803d481228e8060b5ee0274572c472c",
+          "size": 7098030
+        }
+      },
+      "uninstall": "--uninstall",
+      "icon": "https://github.com/gad-ass/rustytree/releases/download/v2612.28.7/rustytree-256.png",
+      "summary": "See what takes up the space on a drive: a folder tree beside a map of tiles",
+      "description": "RustyTree scans a drive or a folder and shows the folder tree and a treemap side by side, already while it scans. Tiles are coloured by size, by file type or by depth, and there are lists of the largest files, of the file types and of files with the same content, where a whole image sequence or simulation counts as one. A filter shows only the files you ask for, and numbered pictures are one row and one tile. It lists older versions too (film_v1, film_v2), says where something does not fit together, and marks nothing by itself. Space shows a file before you delete it, in the preview of rustyfiles (1.3.3 or later). Deleting goes to the Recycle Bin only, after a question, and is refused where the bin would not keep the file. It follows rustyfiles' theme, accent, font, text size, glass and language; 89 of its 178 texts were translated by machine. It needs no administrator rights; a faster scan of NTFS drives asks for them only when you choose it. It sends nothing over the network. The program is unsigned.",
+      "usage": "Install it, press Open and choose a drive or a folder. Click a tile to find the file in the tree, double-click to look at one folder alone. The settings can add \"Scan with RustyTree\" to the menu of folders and drives (off until you turn it on); removing the add-on removes it.",
+      "screenshots": [
+        "https://raw.githubusercontent.com/gad-ass/rustytree/v2612.28.7/docs/pictures/numbered.png",
+        "https://raw.githubusercontent.com/gad-ass/rustytree/v2612.28.7/docs/pictures/older-versions.png",
+        "https://raw.githubusercontent.com/gad-ass/rustytree/v2612.28.7/docs/pictures/filter.png"
+      ]
+    },
+    {
+      "id": "ripple-dock",
+      "name": "Ripple Dock",
+      "version": "0.1.1",
+      "license": "MIT",
+      "by": "community",
+      "author": "DrQwerciaks",
+      "experimental": true,
+      "source": "https://github.com/DrQwerciaks/ripple-dock",
+      "icon": "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.1/assets/icon-256.png",
+      "files": {
+        "x64": {
+          "url": "https://github.com/DrQwerciaks/ripple-dock/releases/download/v0.1.1/rippledock-0.1.1-x64.zip",
+          "sha256": "5cf3ef092cf77437a67de8f781671389e476e259261a3b6eb2cdd59041441989",
+          "size": 807553
+        }
+      },
+      "uninstall": "--uninstall",
+      "summary": "One more pill in rustyfiles' dock: music with lyrics, your Discord call and the batteries of your wireless devices",
+      "description": "It stands beside the clock in the dock's own glass and height. Music: cover, title, previous, pause, next and, if you turn them on, the song's words running along. Discord: who is in the call, who speaks and who is muted, mute and deafen with a click. Batteries: percent and a bar for each wireless device, with two short notes and a word when one gets its cable or loses it. Pull the pill by its left end and it becomes small, with the cover as a turning record. Twelve themes, your own #hex colours or a theme.css file, the cover's colour, or Ripple Island's theme. It hides while a program is full screen. It goes online only for lyrics (title, artist, album and length, to lrclib.net; off until you turn them on) and for Discord once you connect it, with a Discord app of your own. Ideas and testing for its sister, Ripple Island: IAmSympathy. The music part comes from PixelPerch by Rover1218 (MIT).",
+      "usage": "Install it, then Open it. The pill appears beside the clock in the dock. Right-click it for the menu and Settings; the window at the first start shows how to connect Discord. Settings are in %APPDATA%\\Ripple Dock; starting with Windows is off at first.",
+      "screenshots": [
+        "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.1/assets/dock.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.1/assets/settings.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/ripple-dock/v0.1.1/assets/menu.png"
+      ]
+    },
+    {
+      "id": "kinoplay",
+      "name": "KinoPlay",
+      "version": "0.1.1",
+      "license": "MIT",
+      "by": "community",
+      "author": "leonsivanaDev",
+      "experimental": true,
+      "source": "https://github.com/leonsivanaDev/kinoplay",
+      "files": {
+        "x64": {
+          "url": "https://github.com/leonsivanaDev/kinoplay/releases/download/v0.1.1/kinoplay-0.1.1-x64.zip",
+          "sha256": "52ef7c5c2cfdba84056b29817f1f1364d88aa65df4ed08e25b65379cdbfce8fe",
+          "size": 8112174
+        }
+      },
+      "uninstall": "--uninstall",
+      "icon": "https://raw.githubusercontent.com/leonsivanaDev/kinoplay/v0.1.1/assets/app_icon.png",
+      "summary": "Fast native Rust & GPUI video and audio player with Blurred glass UI (requires ffmpeg & ffprobe in PATH).",
+      "description": "KinoPlay is a lightweight, native media player for Windows built with Rust and GPUI. It provides instant cached library startup, responsive uniform grid cards, sorting and grouping by date, name, and size, full-canvas video playback with auto-hiding controls, a docked Mini-Player, and Windows Open With integration. Note: requires ffmpeg and ffprobe installed in your system PATH for media probing, decoding, and thumbnails.",
+      "usage": "Make sure ffmpeg and ffprobe are in your PATH, then install and open KinoPlay to browse Music, Videos, and Downloads or pass any media file path on the command line. Use Configuracion -> Asociar con RustyFiles / Windows to register Open With; uninstalling runs kinoplay.exe --uninstall to remove those registry entries.",
+      "screenshots": [
+        "https://raw.githubusercontent.com/leonsivanaDev/kinoplay/v0.1.1/docs/screenshots/home.png",
+        "https://raw.githubusercontent.com/leonsivanaDev/kinoplay/v0.1.1/docs/screenshots/miniplayer.png"
+      ]
     }
   ]
 }

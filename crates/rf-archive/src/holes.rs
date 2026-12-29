@@ -73,6 +73,11 @@ impl<'a, R: Read> Entry<'a, R> {
         }
     }
 
+    /// The entry as the archive holds it: its pieces, not the file.
+    pub(crate) fn raw(&mut self) -> &mut tar::Entry<'a, R> {
+        &mut self.entry
+    }
+
     pub(crate) fn size(&self) -> u64 {
         self.holes.as_ref().map_or_else(|| self.entry.size(), |h| h.size)
     }

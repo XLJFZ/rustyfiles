@@ -848,7 +848,12 @@ fn start_rows() -> Vec<Entry> {
             L::Search,
             t!("Dock'ta arama"),
             Some(t!("Sol adadaki arama: bir kutu, yalnızca simgesi ya da hiç. Logo Başlat'ı yine açar.")),
-            Control::Search(|s| s.dock_search, |s, v| s.dock_search = v),
+            Control::Search(|s| s.dock_search, |s, v| {
+                // (a width the user dragged goes along with the search, issue 7201)
+                let vertical = matches!(s.dock_position, crate::settings::DockPosition::Left | crate::settings::DockPosition::Right);
+                s.dock_left_width = crate::dock::plan::dragged_width_for_search(s.dock_left_width, s.dock_search, v, vertical);
+                s.dock_search = v;
+            }),
         ),
         e(
             "dock-search-hyper",
@@ -1823,7 +1828,11 @@ fn row(p: &Palette, s: &Settings, e: &Entry, slider: Option<AnyElement>, shell_h
         let control = match slider {
             Some(slider) if is_slider && state != RowState::Inert => slider,
             // (the slider without its widget, as in a test, shows the value)
-            _ if state == RowState::Inert || is_slider => inert_control(p, s, e),
+            _ if state == RowState::Inert || is_slider => {
+                // (a list notes its own choices; a row that cannot be used now shows only its value, and is found by them all the same)
+                crate::settings_view::note_choices(choice_names(e));
+                inert_control(p, s, e)
+            }
             _ => live_control(p, s, e),
         };
         // (the card notes its title and description for the Settings search, usable or not)
@@ -2024,7 +2033,7 @@ fn takes_over(p: &Palette, s: &Settings, shell_holds_dock: bool) -> Vec<AnyEleme
                 // (the desktop's home is the Desktop page's hero; it needs the Dock like the rest, and the shell holds it on)
                 let (on, set) = crate::desktop_page::switch_of(s, field)?;
                 if s.dock_enabled && !shell_holds_dock {
-                    crate::settings_view::switch("dock-takes-desktop", p, on, move |_, cx| settings::update(cx, |s| set(s, !on)))
+                    sw("dock-takes-desktop", p, on, set)
                 } else {
                     dimmed(div().child(inert_switch("dock-takes-desktop", p, on)), RowState::Inert).into_any_element()
                 }
@@ -2314,6 +2323,22 @@ fn maximized_backdrop_choices() -> Vec<(DockMaximizedBackdrop, String)> {
         (DockMaximizedBackdrop::Blur, t!("Bulanık (Akrilik)").into()),
         (DockMaximizedBackdrop::Solid, t!("Düz").into()),
     ]
+}
+
+/// The names of what can be chosen in an entry's list, for the Settings search; none for the other controls.
+pub(crate) fn choice_names(e: &Entry) -> Vec<String> {
+    fn names<T>(choices: Vec<(T, String)>) -> Vec<String> {
+        choices.into_iter().map(|(_, name)| name).collect()
+    }
+    match e.control {
+        Control::Magnify(..) => names(magnify_choices()),
+        Control::MaximizedBackdrop(..) => names(maximized_backdrop_choices()),
+        Control::Pick(_, _, choices) => names(choices()),
+        Control::PickU16(_, _, choices) => names(choices()),
+        Control::AppsWhere(..) => names(apps_where_choices()),
+        Control::Search(..) => names(search_choices()),
+        _ => Vec::new(),
+    }
 }
 
 /// The working control of an entry.
@@ -2641,7 +2666,7 @@ mod tests {
                 // (`dock_cc_hidden` is on this page too: what our control centre shows, a card of its own: `dock/cc_card.rs`)
                 // (`dock_app_menu_hidden` is on this page too: the rows of the icons' right-click menu, a card of its own: `dock/menu_card.rs`)
                 // (`dock_side_*` and `dock_other_*` live in the two size cards right under `dock_size`: `dock/side_card.rs`)
-                let own_cards = ["dock_weather_location", "dock_weather_fahrenheit", "dock_status_order", "dock_status_hidden", "dock_cc_hidden", "dock_app_menu_hidden", "dock_side_same", "dock_side_size", "dock_other_same", "dock_other_size"];
+                let own_cards = ["dock_weather_location", "dock_weather_fahrenheit", "dock_status_order", "dock_status_hidden", "dock_autohide_shown_on", "dock_cc_hidden", "dock_app_menu_hidden", "dock_side_same", "dock_side_size", "dock_other_same", "dock_other_size"];
                 // Clipboard history lives with Win+. in Shortcuts, including when the Dock is off
                 if name == "shell_clip_panel" {
                     assert!(uses_field(include_str!("settings_view.rs"), name));

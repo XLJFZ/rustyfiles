@@ -97,6 +97,9 @@ impl SettingsExt for Settings {
         }
         rf_win::glass::set_freeze_when_behind(self.hg_freeze_behind);
         gpui_platform_windows::SMOOTH_SCROLL.store(self.smooth_scroll, Ordering::Relaxed);
+        // (not in the Dock: nothing to move there, and its middle clicks act on the press)
+        let hand = self.middle_drag_scroll && !crate::background::DOCK_PROCESS.load(Ordering::Relaxed);
+        rf_ui::wheel_pan::ON.store(hand, Ordering::Relaxed);
         WINDOWS_FILE_EXPLORER_THEME.store(self.windows_file_explorer_theme, Ordering::Relaxed);
         SHORTCUT_ARROWS_HIDDEN.store(self.hide_shortcut_arrows, Ordering::Relaxed);
         SHORT_SHORTCUT_NAMES.store(self.short_shortcut_names, Ordering::Relaxed);
@@ -356,7 +359,8 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     let window_changed = window_theme_changed(&old, &s);
     let directlook_reload = window_changed
         || s.run_in_background != old.run_in_background
-        || s.hide_tray_icon != old.hide_tray_icon;
+        || s.hide_tray_icon != old.hide_tray_icon
+        || s.middle_drag_scroll != old.middle_drag_scroll;
     // the dialog DLL reads its per-app list from a file of its own (issue 371; the built-in switch-offs of issue 3325 ride along)
     if s.dialog_windows_apps != old.dialog_windows_apps || s.dialog_windows_off != old.dialog_windows_off {
         crate::picker::mirror_windows_apps(s.dialog_windows_apps.clone(), s.dialog_windows_off.clone());
@@ -396,6 +400,25 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     // (the material, HyperGlass' values and the language are in the add-ons' look too)
     crate::addon_look::refresh(cx);
     cx.refresh_windows();
+}
+
+/// What a press on a switch does: turns the setting `set` writes the other way round. `on` is what the switch showed when it was
+/// drawn, and `drawn` the [`changes`] of that moment.
+pub(crate) fn flip(cx: &mut App, drawn: u64, on: bool, set: fn(&mut Settings, bool)) {
+    let stale = drawn != changes();
+    update(cx, |s| flip_in(s, stale, on, set));
+}
+
+/// WHY NOT JUST `set(s, !on)`. The window is drawn at its next frame, and until then its switch still carries the value from before
+/// the first press: a second press in that time wrote the same value again and was lost. With a frame that comes late (a busy
+/// computer, a screen that draws seldom) that was every other press of a quick hand on "Merge the left island into the middle
+/// island". So when the settings changed since the switch was drawn and its press would change nothing, it turns the switch back.
+fn flip_in(s: &mut Settings, stale: bool, on: bool, set: fn(&mut Settings, bool)) {
+    let before = stale.then(|| toml::Table::try_from(&*s).ok()).flatten();
+    set(s, !on);
+    if before.is_some() && before == toml::Table::try_from(&*s).ok() {
+        set(s, on);
+    }
 }
 
 /// Like [`update`] for a control that changes on every step of a drag (a slider): the change is applied and drawn at once, the file is
@@ -440,6 +463,28 @@ pub fn starts_rename_after_create(s: &Settings) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A switch pressed again before its window is drawn anew still shows the old value: every press has to count.
+    #[test]
+    fn every_press_on_a_switch_counts_also_before_the_window_is_drawn_again() {
+        use super::flip_in;
+        let set: fn(&mut Settings, bool) = |s, v| s.dock_merge_left = v;
+        for first in [false, true] {
+            let mut s = Settings { dock_merge_left: first, ..Default::default() };
+            for press in 0..5 {
+                flip_in(&mut s, press > 0, first, set);
+                assert_eq!(s.dock_merge_left, first ^ (press % 2 == 0), "press {press} on a switch drawn as {first}");
+            }
+        }
+        // another setting changed meanwhile: one press still turns this one, once
+        let mut s = Settings { dock_side_tall: true, ..Default::default() };
+        flip_in(&mut s, true, false, set);
+        assert!(s.dock_merge_left && s.dock_side_tall);
+        // nothing changed since the switch was drawn: a press that changes nothing is not turned round
+        let mut s = Settings { dock_merge_left: true, ..Default::default() };
+        flip_in(&mut s, false, false, set);
+        assert!(s.dock_merge_left);
+    }
+
     #[test]
     fn duration_column_defaults_off_and_roundtrips_in_settings() {
         let def = Settings::default();
@@ -1950,6 +1995,32 @@ dock_own_notifications = 3
         let custom = Settings { middle_click_up: true, ..Default::default() };
         let text = toml::to_string_pretty(&custom).unwrap();
         assert!(Settings::parse_lenient(&text).unwrap().middle_click_up);
+    }
+
+    #[test]
+    fn middle_drag_scroll_defaults_off_and_round_trips() {
+        assert!(!Settings::default().middle_drag_scroll);
+        assert!(!Settings::parse_lenient("theme = \"dark\"\n").unwrap().middle_drag_scroll);
+        let custom = Settings { middle_drag_scroll: true, ..Default::default() };
+        let text = toml::to_string_pretty(&custom).unwrap();
+        assert!(Settings::parse_lenient(&text).unwrap().middle_drag_scroll);
+    }
+
+    #[test]
+    fn the_click_for_the_convert_ring_is_the_wheel_until_a_key_is_chosen() {
+        use rf_settings::RingClick as R;
+        let click = |text: &str| Settings::parse_lenient(text).unwrap().menu.convert_ring_click;
+        assert_eq!(click("[menu]\nconvert_ring = true\n"), R::Wheel, "a file from before the choice");
+        let mut custom = Settings::default();
+        custom.menu.convert_ring_click = R::Ctrl;
+        assert_eq!(click(&toml::to_string_pretty(&custom).unwrap()), R::Ctrl);
+        // ctrl, shift, alt
+        let keys = [(false, false, false), (true, false, false), (false, true, false), (false, false, true), (true, true, false)];
+        let opens = |c: R| keys.map(|(ctrl, shift, alt)| c.is(ctrl, shift, alt));
+        assert_eq!(opens(R::Wheel), [true; 5], "as before, whatever is held");
+        assert_eq!(opens(R::Ctrl), [false, true, false, false, false]);
+        assert_eq!(opens(R::Shift), [false, false, true, false, false]);
+        assert_eq!(opens(R::Alt), [false, false, false, true, false]);
     }
 }
 

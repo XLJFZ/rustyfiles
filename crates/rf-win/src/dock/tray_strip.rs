@@ -433,9 +433,13 @@ pub const OVF_EMPTY_H: f32 = 48.0;
 /// wanted. Programs give 16 px pictures (at 100 %), and the dock's size makes the place 12 to 24 px: scaled to 13.6 px such a
 /// picture is a blur, drawn at its own 16 px it is as sharp
 /// as the program made it. A picture far from the size wanted (a 32 px one in a 14 px place) is still scaled.
+/// Only a picture of the usual size ([`ICON`]) may be clearly larger than its place; another may by a tenth (32 px in the 30 px
+/// place of a 150 % screen). A larger one is scaled down to the place, like the 32 px ones: a program that gave a 24 px picture stood
+/// at 24 px in the hidden-icons panel, where every other icon has 16 to 20 px, and it jumped to that size while running when the
+/// program changed its picture for a larger one.
 pub fn picture_size(wanted: f32, own_px: u32, scale: f32) -> f32 {
     let own = own_px as f32 / if scale > 0.0 { scale } else { 1.0 };
-    if own_px > 0 && own >= wanted * 0.8 && own <= wanted * 1.25 { own } else { wanted }
+    if own_px > 0 && own >= wanted * 0.8 && own <= (wanted * 1.25).min(ICON.max(wanted * 1.1)) { own } else { wanted }
 }
 
 #[cfg(test)]
@@ -486,6 +490,27 @@ mod picture_size_tests {
         assert_eq!(picture_size(24.0, 16, 1.0), 24.0);
         assert_eq!(picture_size(16.0, 0, 1.0), 16.0);
         assert_eq!(picture_size(16.0, 16, 0.0), 16.0);
+    }
+
+    /// Whatever size a program hands over, its picture stays in the place every icon has.
+    #[test]
+    fn no_picture_is_drawn_clearly_larger_than_its_place() {
+        use super::{ICON, OVF_ICON};
+        // the 24 px picture in the panel of hidden icons, and one in the strip
+        assert_eq!(picture_size(OVF_ICON, 24, 1.0), OVF_ICON);
+        assert_eq!(picture_size(ICON, 20, 1.0), ICON);
+        // the usual one keeps its own pixels there
+        assert_eq!(picture_size(OVF_ICON, 16, 1.0), 16.0);
+        // and so does a 32 px one on a 150 % screen, where the place has 30 px
+        assert_eq!((picture_size(OVF_ICON, 32, 1.5) * 1.5).round(), 32.0);
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 3.0] {
+            for wanted in [12.0, 13.6, ICON, OVF_ICON, 24.0] {
+                for own in 1..=256 {
+                    let side = picture_size(wanted, own, scale);
+                    assert!(side <= f32::max(wanted * 1.1, ICON) && side >= wanted * 0.8, "{own} px at {scale} in {wanted}: {side}");
+                }
+            }
+        }
     }
 }
 

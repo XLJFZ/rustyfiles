@@ -4,7 +4,7 @@
 #[cfg(target_os = "linux")]
 use crate::gpui_platform_windows;
 use crate::t;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use futures::channel::oneshot;
 use rf_ui::input::{InputEvent, InputState};
@@ -187,6 +187,42 @@ pub(crate) fn classic_extra_shown(id: u32, background: bool, mp: &crate::setting
 /// of them, or the box opens in an inactive window with no selection and no caret.
 fn classic_outcome_opens_rename(outcome: &MenuOutcome) -> bool {
     matches!(outcome, MenuOutcome::Rename | MenuOutcome::NewFolder | MenuOutcome::NewFile(_) | MenuOutcome::Custom(MENU_NEW_FOLDER | MENU_NEW_TEXT))
+}
+
+/// The name that `from` is to get when `name` was typed: `name` itself when it is free (a change of case alone is), or else the first
+/// free "name (2)", when the user says yes to it, as Explorer asks (issue 7160). The disk is asked again after each answer, since the
+/// name offered can be taken while the question is open. `None`: the item keeps the name it has.
+pub(crate) async fn settle_taken_name(from: &Path, name: String, is_dir: bool, handle: AnyWindowHandle, cx: &mut AsyncApp) -> Option<String> {
+    let mut name = name;
+    loop {
+        let (src, wanted) = (from.to_path_buf(), name.clone());
+        let (clash, free) = cx
+            .background_spawn(async move {
+                let dst = src.with_file_name(&wanted);
+                let case_only = src.to_string_lossy().to_lowercase() == dst.to_string_lossy().to_lowercase();
+                let exists = |p: &Path| std::fs::symlink_metadata(exact(p)).is_ok();
+                if case_only || !exists(&dst) {
+                    return (false, None);
+                }
+                (true, rf_core::rename::free_name(&wanted, is_dir, |n| exists(&src.with_file_name(n))))
+            })
+            .await;
+        if !clash {
+            return Some(name);
+        }
+        let title = t!("Yeniden adlandır");
+        let Some(free) = free else {
+            let msg = format!("{name}\n\n{}", t!("Bu adda bir öğe zaten var. Başka bir ad deneyin."));
+            let _ = handle.update(cx, |_, window, cx| crate::prompt::notice(title, msg, window, cx));
+            return None;
+        };
+        let msg = t!("“{name}” adında bir öğe zaten var.\n\nBunun yerine “{free}” adı verilsin mi?").replace("{free}", &free).replace("{name}", &name);
+        let answer = handle.update(cx, |_, window, cx| crate::prompt::ask(title, msg, window, cx)).ok()?;
+        if !answer.await.unwrap_or(false) {
+            return None;
+        }
+        name = free;
+    }
 }
 
 /// Our "in use" window, for `path` that another program holds (the shell showed its own "File In Use" / "Folder In Use"): it names
@@ -510,45 +546,46 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
 
 /// Undo of a flatten: the folders come back, every file goes back to where it was. A file
 /// that is gone, or whose old place is taken by a new one, is left alone (and reported).
-pub(crate) fn unflatten(rec: &Flattened) -> anyhow::Result<bool> {
+/// Keep only what came back. Otherwise Redo could take that new file or a folder it did not make.
+pub(crate) fn unflatten(rec: &mut Flattened) -> anyhow::Result<bool> {
     // shallowest first (create_dir_all would manage anyway; this keeps it obvious)
-    let mut dirs = rec.removed.clone();
+    let moves = std::mem::take(&mut rec.moves);
+    let mut dirs = std::mem::take(&mut rec.removed);
     dirs.sort_by_key(|d| d.components().count());
-    for d in &dirs {
-        std::fs::create_dir_all(exact(d))?;
+    for d in dirs {
+        match std::fs::create_dir(exact(&d)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && exact(&d).is_dir() => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(exact(&d))?,
+            Err(e) => return Err(e.into()),
+        }
+        rec.removed.push(d);
     }
-    let mut failed = 0usize;
-    for (old, new) in rec.moves.iter().rev() {
-        let (old, new) = (exact(old), exact(new));
-        if std::fs::symlink_metadata(&old).is_ok() || std::fs::symlink_metadata(&new).is_err() {
-            failed += 1;
+    let total = moves.len();
+    for (old, new) in moves.into_iter().rev() {
+        if std::fs::symlink_metadata(exact(&new)).is_err() {
             continue;
         }
-        if let Some(parent) = old.parent() {
+        if let Some(parent) = exact(&old).parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if std::fs::rename(new, old).is_err() {
-            failed += 1;
+        if fileops::rename_no_replace(&new, &old).is_ok() {
+            rec.moves.push((old, new));
         }
     }
+    rec.moves.reverse();
+    let failed = total - rec.moves.len();
     anyhow::ensure!(failed == 0, "{failed} {}", t!("dosya eski yerine taşınamadı"));
     Ok(true)
 }
 
 /// Redo of a flatten: the same moves again, then the same folders removed (if still empty).
-pub(crate) fn reflatten(rec: &Flattened) -> anyhow::Result<bool> {
-    let mut failed = 0usize;
-    for (old, new) in &rec.moves {
-        let (old, new) = (exact(old), exact(new));
-        if new.exists() || !old.exists() || std::fs::rename(old, new).is_err() {
-            failed += 1;
-        }
-    }
-    let mut dirs = rec.removed.clone();
-    dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
-    for d in dirs {
-        let _ = std::fs::remove_dir(exact(&d));
-    }
+pub(crate) fn reflatten(rec: &mut Flattened) -> anyhow::Result<bool> {
+    let total = rec.moves.len();
+    rec.moves.retain(|(old, new)| fileops::rename_no_replace(old, new).is_ok());
+    rec.removed.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    rec.removed.retain(|d| std::fs::remove_dir(exact(d)).is_ok());
+    let failed = total - rec.moves.len();
     anyhow::ensure!(failed == 0, "{failed} {}", t!("dosya taşınamadı"));
     Ok(true)
 }
@@ -1711,11 +1748,11 @@ impl FolderView {
         if !new_name.is_empty() && new_name != old {
             if let Some(dir) = self.parent_of(ei).map(|d| d.to_path_buf()) {
                 let from = dir.join(&old);
-                let to = dir.join(&new_name);
+                let is_dir = self.entry(ei).is_dir();
                 self.set_reselect_renamed(new_name.clone());
                 // (the row shows the new name at once, not the old one until the watcher has seen the rename)
                 self.show_renamed(&old, &new_name);
-                let confirm_rx = confirm_extension_change(&old, &new_name, self.entry(ei).is_dir(), window, cx);
+                let confirm_rx = confirm_extension_change(&old, &new_name, is_dir, window, cx);
                 quiet = confirm_rx.is_none();
                 let handle = window.window_handle();
                 let (f2, n2) = (from.clone(), new_name.clone());
@@ -1726,21 +1763,23 @@ impl FolderView {
                             return;
                         }
                     }
-                    // Another item already has that name (a case-only change is fine): say so
-                    // plainly instead of the shell's "parameter is incorrect".
-                    let (src, dst) = (f2.clone(), f2.with_file_name(&n2));
-                    let clash = cx
-                        .background_spawn(async move {
-                            let case_only = src.to_string_lossy().to_lowercase() == dst.to_string_lossy().to_lowercase();
-                            !case_only && std::fs::symlink_metadata(exact(&dst)).is_ok()
-                        })
-                        .await;
-                    if clash {
-                        let msg = format!("{}\n\n{}", n2, crate::t!("Bu adda bir öğe zaten var. Başka bir ad deneyin."));
-                        let _ = handle.update(cx, |_, window, cx| crate::prompt::notice(crate::t!("Yeniden adlandır"), msg, window, cx));
+                    // Another item already has that name: a free one is offered, instead of the shell's "parameter is incorrect".
+                    let Some(settled) = settle_taken_name(&f2, n2.clone(), is_dir, handle, cx).await else {
                         let _ = this.update(cx, |v, cx| v.rename_failed(cx));
                         return;
+                    };
+                    let to = f2.with_file_name(&settled);
+                    if settled != n2 {
+                        let _ = this.update(cx, |v, cx| {
+                            v.show_renamed(&old, &settled);
+                            // (after Tab the box is on the next item, which stays the selected one)
+                            if v.renaming.is_none() {
+                                v.set_reselect_renamed(settled.clone());
+                            }
+                            cx.notify();
+                        });
                     }
+                    let n2 = settled;
                     // a folder that is renamed: nothing of ours may hold one under it (issue 1236; see `workspace::release_paths`)
                     let _ = cx.update(|cx| crate::workspace::release_paths(std::slice::from_ref(&f2), cx));
                     let ftp = rf_win::ftp::is_remote(&f2);
@@ -1818,7 +1857,7 @@ impl FolderView {
                 item(MENU_REFRESH, t!("Yenile\tCtrl+R")),
                 ExtraItem { enabled: !shares, ..item(MENU_NEW_FOLDER, t!("Yeni klasör\tCtrl+Shift+N")) },
                 ExtraItem { enabled: !shares, ..item(MENU_NEW_TEXT, t!("Yeni metin belgesi")) },
-                ExtraItem { id: MENU_PASTE, label: t!("Yapıştır\tCtrl+V").into(), enabled: !shares && (cloud_clipboard() || rf_win::clipboard::can_paste()) },
+                ExtraItem { id: MENU_PASTE, label: t!("Yapıştır\tCtrl+V").into(), enabled: !shares && (cloud_clipboard() || crate::archive_view::can_paste()) },
                 item(MENU_TERMINAL, crate::ctx_menu::terminal_labels().0),
                 item(MENU_TERMINAL_ADMIN, crate::ctx_menu::terminal_labels().1),
                 item(MENU_COPY_PATH, t!("Yolu kopyala")),
@@ -2984,10 +3023,10 @@ mod tests {
         pause.store(false, Ordering::Relaxed);
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
         cancel.store(true, Ordering::Relaxed);
-        let rec = work.join().unwrap();
+        let mut rec = work.join().unwrap();
         assert_eq!(rec.moves.len(), 1);
         assert!(rec.removed.is_empty());
-        assert!(unflatten(&rec).unwrap());
+        assert!(unflatten(&mut rec).unwrap());
         assert_eq!(listing(&root), before);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -3009,7 +3048,7 @@ mod tests {
         assert!(flatten(&root, &t, &mut rec).unwrap());
         assert_eq!(listing(&root).len(), 2, "both files and no folder");
         assert!(root.join("dot.txt").is_file() && root.join("plain.txt").is_file());
-        assert!(unflatten(&rec).unwrap());
+        assert!(unflatten(&mut rec).unwrap());
         assert!(files.iter().all(|f| f.is_file()));
         std::fs::remove_dir_all(&verbatim).unwrap();
     }
@@ -3032,17 +3071,51 @@ mod tests {
         assert_eq!(rec.moves.len(), 3);
         assert_eq!(rec.removed.len(), 4); // Gün1, Gün1/derin, Gün2, bos
 
-        assert!(unflatten(&rec).unwrap());
+        assert!(unflatten(&mut rec).unwrap());
         assert_eq!(listing(&root), before); // folders (also the empty one) and files back
 
-        assert!(reflatten(&rec).unwrap());
+        assert!(reflatten(&mut rec).unwrap());
         assert_eq!(listing(&root), flat);
 
         // a file deleted after flattening: the rest still goes back, the miss is reported
         std::fs::remove_file(root.join("b.mp4")).unwrap();
-        assert!(unflatten(&rec).is_err());
+        assert!(unflatten(&mut rec).is_err());
         assert!(root.join("Gün1/derin/a.mp4").exists() && root.join("Gün1/a.mp4").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn flatten_undo_and_redo_leave_replacements_at_skipped_names() {
+        let root = std::env::temp_dir().join(format!("rf-flatten-skip-{}", std::process::id()));
+        let sub = root.join("sub");
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir(&empty).unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(sub.join(name), name).unwrap();
+        }
+        let t = fileops::Tracker::new(Box::new(|_, _, _| {}), Default::default());
+        let mut rec = Flattened::default();
+        assert!(flatten(&root, &t, &mut rec).unwrap());
+
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::create_dir(&empty).unwrap();
+        std::fs::rename(root.join("b"), root.join("aside")).unwrap();
+        std::fs::write(sub.join("b"), b"new b").unwrap();
+        assert!(unflatten(&mut rec).is_err());
+        assert_eq!(rec.moves.len(), 2);
+        assert!(rec.removed.is_empty());
+
+        std::fs::write(root.join("c"), b"new c").unwrap();
+        assert!(reflatten(&mut rec).is_err());
+        assert!(empty.is_dir());
+        assert_eq!(std::fs::read(sub.join("b")).unwrap(), b"new b");
+        assert_eq!(std::fs::read(root.join("a")).unwrap(), b"a");
+        std::fs::rename(sub.join("c"), root.join("saved")).unwrap();
+        assert!(unflatten(&mut rec).unwrap());
+        assert_eq!(std::fs::read(root.join("c")).unwrap(), b"new c");
+        assert_eq!(std::fs::read(sub.join("a")).unwrap(), b"a");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -3071,21 +3144,29 @@ pub(crate) const SHORTCUT_END: &str = if cfg!(target_os = "linux") { "" } else {
 pub(crate) fn make_shortcuts(paths: &[std::path::PathBuf], dir: &std::path::Path) -> anyhow::Result<()> {
     let mut made = Vec::new();
     let mut failed = None;
+    let mut refused: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
     for p in paths {
         let stem = short_shortcut_name(p).or_else(|| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| t!("Kısayol").into());
         let mut link = dir.join(format!("{stem}{SHORTCUT_END}"));
         let mut n = 2;
-        while link.exists() {
+        while link.exists() || refused.iter().any(|(l, _)| *l == link) {
             link = dir.join(format!("{stem} ({n}){SHORTCUT_END}"));
             n += 1;
         }
         match rf_win::shortcut::create(&link, p) {
             Ok(()) => made.push(link),
+            Err(e) if rf_win::shortcut::is_access_denied(&e) => refused.push((link, p.clone())),
             Err(e) => {
                 log::warn!("shortcut {link:?}: {e:#}");
                 failed.get_or_insert(e);
             }
         }
+    }
+    // (a folder that only an administrator may write in: Windows asks, as for a copy into it, issue 7547)
+    if !refused.is_empty() {
+        let (more, e) = rf_win::shortcut::create_asking(&refused);
+        made.extend(more);
+        failed = failed.or(e);
     }
     // Ctrl+Z takes these shortcuts away. Without a record it undid the operation BEFORE them: after a copy of two
     // pictures and a mistaken "Paste shortcut", Ctrl+Z sent the two pictures to the Recycle Bin and left the shortcut

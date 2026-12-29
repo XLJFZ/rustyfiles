@@ -193,6 +193,8 @@ static APPS: Mutex<Option<(Instant, Arc<Vec<rf_win::apps::App>>)>> = Mutex::new(
 static LISTING: Mutex<()> = Mutex::new(());
 /// Flipped when a Start Menu `Programs` folder changes so the next Start/HyperSearch read gets the new app (issue 2662).
 static APPS_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Ensures at most one fallback-triggered background refresh runs at a time while `APPS_DIRTY` is set.
+static DIRTY_REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static APPS_WATCHES: std::sync::OnceLock<Vec<rf_win::watch::DirWatch>> = std::sync::OnceLock::new();
 
 fn start_menu_program_dirs() -> Vec<PathBuf> {
@@ -384,8 +386,41 @@ pub(crate) fn apps_if_read() -> Option<Arc<Vec<rf_win::apps::App>>> {
     APPS.lock().ok()?.as_ref().map(|(_, l)| l.clone())
 }
 
-/// "All apps": cached; a stale list, or the one of the last run, is served while a fresh one is read. Blocks while the very first
-/// list on this PC is read (a second or more): not on the UI thread.
+fn spawn_dirty_refresh_with(flag: &'static std::sync::atomic::AtomicBool, run: impl FnOnce() + Send + 'static) -> bool {
+    if flag.compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire).is_err() {
+        return false;
+    }
+    struct Reset(&'static std::sync::atomic::AtomicBool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let spawned = std::thread::Builder::new()
+        .name("quick-search-dirty-refresh".into())
+        .spawn(move || {
+            let _reset = Reset(flag);
+            run();
+        });
+    if spawned.is_err() {
+        flag.store(false, std::sync::atomic::Ordering::Release);
+        return false;
+    }
+    true
+}
+
+fn spawn_dirty_refresh(fallback: Arc<Vec<rf_win::apps::App>>) {
+    spawn_dirty_refresh_with(&DIRTY_REFRESHING, move || {
+        if let Some(now) = refresh_apps_now()
+            && *now != *fallback
+        {
+            tell_apps_changed();
+        }
+    });
+}
+
+/// "All apps": cached; a stale, dirty, or previous-run list is served immediately while a fresh one is read off-thread.
+/// Blocks only while the very first list on this PC is read (when no cache exists yet): not on the UI thread.
 pub(crate) fn apps() -> Arc<Vec<rf_win::apps::App>> {
     ensure_apps_watches();
     let dirty = APPS_DIRTY.load(std::sync::atomic::Ordering::Acquire);
@@ -402,7 +437,12 @@ pub(crate) fn apps() -> Arc<Vec<rf_win::apps::App>> {
             }
             list
         }
-        Some((_, fallback)) => refresh_apps_now().unwrap_or(fallback),
+        Some((_, fallback)) => {
+            // Serve the cached list immediately while refreshing in the background so a slow or hung
+            // shell thread never stalls Start search when a Start menu folder changed (#4860).
+            spawn_dirty_refresh(fallback.clone());
+            fallback
+        }
         None => apps_from_last_run().or_else(refresh_apps_now).unwrap_or_else(|| Arc::new(Vec::new())),
     }
 }
@@ -983,7 +1023,8 @@ pub(crate) fn web_url(engine: WebSearch, q: &str) -> String {
         })
         .collect();
     match engine {
-        WebSearch::Google => format!("https://www.google.com/search?q={enc}"),
+        // (off, there is no row that would ask for the address)
+        WebSearch::Google | WebSearch::Off => format!("https://www.google.com/search?q={enc}"),
         WebSearch::Bing => format!("https://www.bing.com/search?q={enc}"),
         WebSearch::DuckDuckGo => format!("https://duckduckgo.com/?q={enc}"),
         WebSearch::Brave => format!("https://search.brave.com/search?q={enc}"),
@@ -998,6 +1039,7 @@ pub(crate) fn engine_name(engine: WebSearch) -> &'static str {
         WebSearch::DuckDuckGo => "DuckDuckGo",
         WebSearch::Brave => "Brave Search",
         WebSearch::Yandex => "Yandex",
+        WebSearch::Off => "",
     }
 }
 
@@ -1286,15 +1328,19 @@ pub(crate) fn search_local(query: &str, engine: WebSearch, with_bookmarks: bool)
         b.sort_by_key(|i| std::cmp::Reverse(i.score));
         items.extend(b.into_iter().take(MAX_BOOKMARKS));
     }
-    // the web, always last
-    items.push(Item {
+    items.extend(web_item(query, engine));
+    items
+}
+
+/// The web search, always last; none with it off in Settings (issue 7283).
+fn web_item(query: &str, engine: WebSearch) -> Option<Item> {
+    (engine != WebSearch::Off).then(|| Item {
         target: Target::Web { query: query.trim().to_string() },
         title: query.trim().to_string(),
         detail: engine_name(engine).to_string(),
         section: Section::Web,
         score: 0,
-    });
-    items
+    })
 }
 
 /// What the file index found for a query.
@@ -1518,6 +1564,8 @@ pub fn toggle(cx: &mut App) {
         log::info!("quick search: a full screen program is in front and the window stays closed");
         return;
     }
+    // (the file index is let go of while nobody searches: it is read again while the window comes up)
+    rf_win::indexer::wake();
     let images = match host(cx).images.clone() {
         Some(i) => i,
         None => {
@@ -1882,16 +1930,19 @@ impl QuickSearch {
             // (the rows of the last letter are not there yet, and their first may be an app: looked at again when they come)
             self.preview_wanted = !self.preview_wanted;
             self.preview_held = self.preview_wanted.then(Instant::now);
+            crate::folder_view::QUICK_LOOK_USED.store(false, std::sync::atomic::Ordering::Relaxed);
         } else if self.items.get(self.selected).is_some_and(|i| matches!(i.target, Target::Path { .. })) {
             self.activate(How::Preview, cx);
             self.preview_held = Some(Instant::now());
+            crate::folder_view::QUICK_LOOK_USED.store(false, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
     /// The preview's own keys were let go: held for a while, they showed it only for that long, as a held Space does in a folder.
     fn preview_let_go(&mut self, cx: &mut Context<Self>) {
         let Some(pressed) = self.preview_held.take() else { return };
-        if (self.previewing || self.preview_wanted) && pressed.elapsed() >= Duration::from_millis(400) && crate::look::config::LookSettings::load().look_hold_to_close {
+        let used = crate::folder_view::QUICK_LOOK_USED.load(std::sync::atomic::Ordering::Relaxed);
+        if (self.previewing || self.preview_wanted) && crate::folder_view::peek_ends(pressed.elapsed(), used) && crate::look::config::LookSettings::load().look_hold_to_close {
             self.preview_wanted = false;
             if self.previewing {
                 self.toggle_preview(cx);
@@ -2555,6 +2606,7 @@ impl Render for QuickSearch {
         };
         v_flex()
             .size_full()
+            .children(rf_ui::wheel_pan::in_window(window, cx))
             .when(!bar, |d| d.bg(fill))
             // the transparent margin around the card is not the search: a click there closes it, as a click beside it does
             .when(bar, |d| {
@@ -3119,6 +3171,14 @@ mod tests {
     }
 
     #[test]
+    fn the_web_search_can_be_turned_off() {
+        assert!(super::web_item("rust", WebSearch::Off).is_none());
+        assert_eq!(super::web_item(" rust ", WebSearch::Bing).unwrap().target, Target::Web { query: "rust".into() });
+        // an address typed whole is still opened: it is no search
+        assert!(direct_web_url("https://example.com").is_some());
+    }
+
+    #[test]
     fn web_search_urls() {
         assert_eq!(web_url(WebSearch::Google, "rust gpui"), "https://www.google.com/search?q=rust+gpui");
         assert_eq!(web_url(WebSearch::DuckDuckGo, "ç&="), "https://duckduckgo.com/?q=%C3%A7%26%3D");
@@ -3375,5 +3435,33 @@ mod installed_tests {
         assert!(!super::blocked_by_fullscreen(false, false));
         assert!(!super::blocked_by_fullscreen(true, true));
         assert!(!super::blocked_by_fullscreen(true, false));
+    }
+
+    #[test]
+    fn dirty_refresh_runs_one_background_job_at_a_time_and_resets_after_panic() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+        static FLAG: AtomicBool = AtomicBool::new(false);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        assert!(super::spawn_dirty_refresh_with(&FLAG, move || {
+            let _ = started_tx.send(());
+            let _ = held.recv_timeout(Duration::from_secs(5));
+        }));
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // A second ask while the first is running is coalesced.
+        assert!(!super::spawn_dirty_refresh_with(&FLAG, || {}));
+        let _ = release.send(());
+        // Wait for the guard to release the flag, then verify a panicking job also releases it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while FLAG.load(std::sync::atomic::Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(super::spawn_dirty_refresh_with(&FLAG, || panic!("simulated refresh panic")));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while FLAG.load(std::sync::atomic::Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!FLAG.load(std::sync::atomic::Ordering::Acquire), "flag resets even when the refresh panics");
     }
 }

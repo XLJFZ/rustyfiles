@@ -143,6 +143,10 @@ pub struct Shared {
     believed: AtomicU8,
     /// Set when the interface closes a held chord after seeing Alt up on the keyboard: the callback clears its held Alt flags on its next event.
     forget_alt: AtomicBool,
+    /// Set when the heartbeat sees both Windows keys up while the layer believed one remained down (released in an out-of-reach
+    /// window, on the secure desktop, or in an upstream hook): the callback clears its held Win state on its next event without
+    /// reinstalling and reordering the hook chain.
+    forget_win: AtomicBool,
     /// The chord is open as a HELD one (the layer believes Alt is down and a switcher is up): written by the callback after each
     /// event, read at the beats, which compare it with the keyboard's own state of Alt.
     chord_held: AtomicBool,
@@ -185,6 +189,7 @@ impl Shared {
             open_seq: AtomicU32::new(0),
             believed: AtomicU8::new(0),
             forget_alt: AtomicBool::new(false),
+            forget_win: AtomicBool::new(false),
             chord_held: AtomicBool::new(false),
             mask_failed: AtomicU32::new(0),
             hook_events: AtomicU64::new(0),
@@ -249,6 +254,13 @@ impl Shared {
         self.believed.fetch_and(!2, Ordering::Relaxed);
         self.forget_alt.store(true, Ordering::Release);
         self.chord_closed(((n & 0xFFFF) as u16).max(1));
+    }
+
+    /// Clears a stale believed-down Windows key from the heartbeat side without reinstalling the hook (the callback clears its
+    /// internal Windows-key state on its next event).
+    pub fn release_stale_win(&self) {
+        self.believed.fetch_and(!1, Ordering::Relaxed);
+        self.forget_win.store(true, Ordering::Release);
     }
 
     /// Whether the chord is open as a held one, as the callback last left it.
@@ -545,6 +557,10 @@ impl Shared {
 
     pub fn take_forget_alt(&self) -> bool {
         self.forget_alt.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn take_forget_win(&self) -> bool {
+        self.forget_win.swap(false, Ordering::AcqRel)
     }
 
     pub fn set_chord_held(&self, held: bool) {

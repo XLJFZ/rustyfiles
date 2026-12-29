@@ -15,7 +15,7 @@ use rf_win::dock::appmenu::{self as model, Fixed, Hideable};
 
 use super::app_menu::fixed_label;
 use crate::settings::{self, Settings};
-use crate::settings_view::{card_body, shell};
+use crate::settings_view::{card_body, note_choices, shell};
 use crate::t;
 use crate::theme::Palette;
 
@@ -68,6 +68,7 @@ pub(crate) fn card(p: &Palette, s: &Settings, live: bool) -> Div {
                     .on_click(move |_, _, cx| settings::update(cx, move |s| s.dock_app_menu_hidden = model::with_hidden(&s.dock_app_menu_hidden, row, shown)))
             })
     });
+    note_choices(Hideable::ALL.map(name));
     let inner = v_flex()
         .child(card_body(p, L::ListChecks, title().into(), Some(desc().into()), None))
         .child(h_flex().pl(px(50.)).pr_4().pb_3().flex_wrap().gap_2().children(chips));

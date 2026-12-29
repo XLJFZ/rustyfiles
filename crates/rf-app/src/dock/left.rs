@@ -1254,6 +1254,11 @@ impl Render for LeftIsland {
                                 }
                                 // (the app comes forward: its preview goes, as on the middle island)
                                 super::hover_preview::clicked(cx);
+                                // (Shift: another instance, as on the middle island, issue 7126)
+                                if ev.modifiers().shift {
+                                    super::actions::middle_click_app(&for_click, super::open_here::wish(me.mon, &for_click, cx));
+                                    return;
+                                }
                                 let mut app = for_click.clone();
                                 if let Some(mid) = super::host::middle_island_on(me.mon, cx) {
                                     mid.read(cx).target_for_click(&mut app, cx);
@@ -1299,8 +1304,8 @@ impl Render for LeftIsland {
                 .id("dock-left-resize")
                 .group("dock-left-resize")
                 .absolute()
-                .when(!vertical, |d| d.right_0().top_0().bottom_0().w(px(plan::SIDE_PAD * k)).cursor_col_resize())
-                .when(vertical, |d| d.left_0().right_0().bottom_0().h(px(plan::SIDE_PAD * k)).cursor_row_resize())
+                .when(!vertical, |d| d.right_0().top_0().bottom_0().w(px(plan::RESIZE_GRAB * k)).cursor_col_resize())
+                .when(vertical, |d| d.left_0().right_0().bottom_0().h(px(plan::RESIZE_GRAB * k)).cursor_row_resize())
                 .flex()
                 .items_center()
                 .justify_center()

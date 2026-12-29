@@ -127,6 +127,51 @@ pub struct TrayOrder {
     shown: Vec<StableId>,
 }
 
+/// Normalizes a single lowercase Windows path segment for app update continuity:
+/// Squirrel/Velopack `app-<ver>` becomes `app-*`, and MSIX `Name_Ver_Arch_Res_PubId`
+/// immediately under `windowsapps` becomes `Name_PubId`.
+fn normalize_segment(seg: &str, after_windowsapps: bool) -> String {
+    if after_windowsapps {
+        let parts: Vec<&str> = seg.split('_').collect();
+        if parts.len() == 5
+            && !parts[0].is_empty()
+            && !parts[4].is_empty()
+            && !parts[1].is_empty()
+            && parts[1].bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        {
+            return format!("{}_{}", parts[0], parts[4]);
+        }
+    }
+    if let Some(ver) = seg.strip_prefix("app-")
+        && !ver.is_empty()
+        && ver.bytes().any(|b| b.is_ascii_digit())
+        && ver.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return "app-*".to_string();
+    }
+    seg.to_string()
+}
+
+/// Normalized program key for `exe:<path>|<uid>` ids so a single-icon app keeps its pin
+/// across dynamic `uID` changes or versioned-folder updates. `None` for GUID or pathless ids.
+fn program_family(id: &StableId) -> Option<String> {
+    let rest = id.as_str().strip_prefix("exe:")?;
+    let (path, _) = rest.rsplit_once('|')?;
+    if path.is_empty() {
+        return None;
+    }
+    let mut prev_windowsapps = false;
+    let mut out = String::with_capacity(path.len());
+    for (i, seg) in path.split('\\').enumerate() {
+        if i > 0 {
+            out.push('\\');
+        }
+        out.push_str(&normalize_segment(seg, prev_windowsapps));
+        prev_windowsapps = seg == "windowsapps";
+    }
+    Some(out)
+}
+
 impl TrayOrder {
     pub fn new() -> TrayOrder {
         TrayOrder::default()
@@ -145,24 +190,66 @@ impl TrayOrder {
         self.place_of(id) == Dest::Hidden
     }
 
+    /// Maps an unknown present icon to a unique absent stored entry of the same `program_family`
+    /// when that family has only one live icon (never conflates multi-icon apps).
+    fn fallback_matches<'a>(&'a self, present: &[StableId]) -> HashMap<usize, &'a StableId> {
+        let present_set: HashSet<&StableId> = present.iter().collect();
+        let mut family_counts: HashMap<String, usize> = HashMap::new();
+        for id in present {
+            if let Some(fam) = program_family(id) {
+                *family_counts.entry(fam).or_insert(0) += 1;
+            }
+        }
+        let mut used_stored: HashSet<&'a StableId> = HashSet::new();
+        let mut matches = HashMap::new();
+        for (i, id) in present.iter().enumerate() {
+            if self.order.contains(id) || self.shown.contains(id) || self.hidden.contains(id) {
+                continue;
+            }
+            let Some(fam) = program_family(id) else { continue };
+            if family_counts.get(&fam).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+            let candidate = |s: &&'a StableId| {
+                !present_set.contains(*s)
+                    && !used_stored.contains(*s)
+                    && program_family(s).as_deref() == Some(fam.as_str())
+            };
+            let matched = self
+                .shown
+                .iter()
+                .rev()
+                .find(candidate)
+                .or_else(|| self.hidden.iter().rev().find(candidate))
+                .or_else(|| self.order.iter().rev().find(candidate));
+            if let Some(m) = matched {
+                used_stored.insert(m);
+                matches.insert(i, m);
+            }
+        }
+        matches
+    }
+
     /// The icons that are there now (`present`, in the order the tray host listed them), arranged by the user's list. An icon the list has
     /// never seen goes to the end, among themselves by their identity: the host lists icons in the order the programs happened to add
     /// them, which differs from one start to the next, and a panel whose unplaced icons jumped about at every start would be a panel
     /// nobody can find anything in. (The same identity twice keeps the host's order.)
     pub fn arrange(&self, present: &[StableId]) -> Arrangement {
+        let fallbacks = self.fallback_matches(present);
         let mut rank: HashMap<&StableId, usize> = HashMap::with_capacity(self.order.len());
         for (i, id) in self.order.iter().enumerate() {
             rank.entry(id).or_insert(i);
         }
+        let key_at = |i: usize| fallbacks.get(&i).copied().unwrap_or(&present[i]);
         let mut all: Vec<usize> = (0..present.len()).collect();
-        let placed = |i: usize| rank.get(&present[i]).copied();
+        let placed = |i: usize| rank.get(key_at(i)).copied();
         all.sort_by(|&a, &b| match (placed(a), placed(b)) {
             (Some(x), Some(y)) => x.cmp(&y).then(a.cmp(&b)),
             (Some(_), None) => std::cmp::Ordering::Less,
             (None, Some(_)) => std::cmp::Ordering::Greater,
             (None, None) => present[a].cmp(&present[b]).then(a.cmp(&b)),
         });
-        let hidden = present.iter().map(|id| self.is_hidden(id)).collect();
+        let hidden = (0..present.len()).map(|i| self.is_hidden(key_at(i))).collect();
         Arrangement { all, hidden }
     }
 
@@ -208,6 +295,19 @@ impl TrayOrder {
         self.order = order;
 
         let id = &present[who];
+        // When a single-icon program's uID or versioned folder changed, drop its stale absent
+        // entries so tray-order.json doesn't accumulate duplicates when the user reorders it.
+        if let Some(fam) = program_family(id) {
+            let live_same = present.iter().filter(|p| program_family(p).as_deref() == Some(fam.as_str())).count();
+            if live_same == 1 {
+                let stale = |s: &StableId| {
+                    s != id && !present_set.contains(s) && program_family(s).as_deref() == Some(fam.as_str())
+                };
+                self.order.retain(|s| !stale(s));
+                self.hidden.retain(|s| !stale(s));
+                self.shown.retain(|s| !stale(s));
+            }
+        }
         self.hidden.retain(|h| h != id);
         self.shown.retain(|s| s != id);
         match dest {
@@ -717,5 +817,73 @@ mod tests {
         assert_ne!(moved, second);
         assert_eq!(std::fs::read_to_string(&moved).unwrap(), "{ half written");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_single_icon_program_with_a_new_uid_stays_on_the_strip_in_its_place() {
+        let mut order = TrayOrder::new();
+        let old_present = vec![g(1), p("Flux", 51041336), g(2)];
+        assert!(order.reorder(&old_present, 1, Dest::Strip, 0));
+        assert!(order.reorder(&old_present, 0, Dest::Strip, 1));
+        // Flux restarts with a different uID; its pin and slot on the strip stay.
+        let new_present = vec![g(1), p("Flux", 56218888), g(2)];
+        let a = order.arrange(&new_present);
+        assert_eq!(a.strip(), vec![1, 0]);
+        assert_eq!(a.hidden_list(), vec![2]);
+    }
+
+    #[test]
+    fn a_single_icon_program_that_was_hidden_stays_hidden_with_a_new_uid() {
+        let mut order = TrayOrder::new();
+        let old_present = vec![p("Flux", 100), g(1)];
+        assert!(order.reorder(&old_present, 0, Dest::Strip, 0));
+        assert!(order.reorder(&old_present, 0, Dest::Hidden, 0));
+        let new_present = vec![p("Flux", 200), g(1)];
+        let a = order.arrange(&new_present);
+        assert!(a.strip().is_empty());
+        assert_eq!(a.hidden_list(), vec![0, 1]);
+    }
+
+    #[test]
+    fn a_multi_icon_program_does_not_conflate_its_icons_on_new_uid() {
+        let mut order = TrayOrder::new();
+        let old_present = vec![p("Mail", 1)];
+        assert!(order.reorder(&old_present, 0, Dest::Strip, 0));
+        // Two live icons from Mail appear with new uIDs: neither inherits Mail|1's strip pin.
+        let new_present = vec![p("Mail", 10), p("Mail", 20)];
+        let a = order.arrange(&new_present);
+        assert!(a.strip().is_empty());
+        assert_eq!(a.hidden_list(), vec![0, 1]);
+    }
+
+    #[test]
+    fn a_versioned_app_path_keeps_its_strip_pin_after_updating() {
+        let mut order = TrayOrder::new();
+        let squirrel_old = StableId::from_program(r"C:\Users\me\AppData\Local\Google\Gemini\app-1.24.1\GeminiAppLauncher.exe", 1);
+        let msix_old = StableId::from_program(r"C:\Program Files\WindowsApps\21090PaddyXu.QuickLook_4.6.0.0_neutral__egxr34yet59cg\Package\QuickLook.exe", 1);
+        let old_present = vec![squirrel_old, msix_old];
+        assert!(order.reorder(&old_present, 0, Dest::Strip, 0));
+        assert!(order.reorder(&old_present, 1, Dest::Strip, 1));
+        let squirrel_new = StableId::from_program(r"C:\Users\me\AppData\Local\Google\Gemini\app-1.25.0\GeminiAppLauncher.exe", 1);
+        let msix_new = StableId::from_program(r"C:\Program Files\WindowsApps\21090PaddyXu.QuickLook_4.7.0.0_neutral__egxr34yet59cg\Package\QuickLook.exe", 1);
+        let new_present = vec![msix_new, squirrel_new];
+        let a = order.arrange(&new_present);
+        assert_eq!(a.strip(), vec![1, 0]);
+        assert!(a.hidden_list().is_empty());
+    }
+
+    #[test]
+    fn reordering_a_migrated_uid_drops_the_stale_absent_uid() {
+        let mut order = TrayOrder::new();
+        let old_present = vec![p("Flux", 1), g(1)];
+        assert!(order.reorder(&old_present, 0, Dest::Strip, 0));
+        assert!(order.reorder(&old_present, 1, Dest::Strip, 1));
+        let new_present = vec![p("Flux", 2), g(1)];
+        assert!(order.reorder(&new_present, 0, Dest::Strip, 1));
+        assert!(!order.order.contains(&p("Flux", 1)));
+        assert!(!order.shown.contains(&p("Flux", 1)));
+        assert!(order.order.contains(&p("Flux", 2)));
+        assert!(order.shown.contains(&p("Flux", 2)));
+        assert_eq!(order.arrange(&new_present).strip(), vec![1, 0]);
     }
 }

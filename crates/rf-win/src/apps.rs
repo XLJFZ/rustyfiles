@@ -410,7 +410,11 @@ fn icon_preference(app: &App, target: Option<&Path>, args: Option<&str>) -> (boo
             crate::apps_direct::same_target(&info.target, target) && info.args.trim().eq_ignore_ascii_case(args.trim())
         })
     });
-    let icon_file = link.and_then(|path| crate::shortcut::resolve(&path).ok()).is_some_and(|info| !info.icon.is_empty() && Path::new(&info.icon).is_file());
+    let icon_file = link.and_then(|path| crate::shortcut::resolve(&path).ok()).is_some_and(|info| {
+        // (one on another computer is not looked for: `folder_custom::icon_on_another_computer`)
+        let icon = Path::new(&info.icon);
+        !info.icon.is_empty() && !crate::folder_custom::icon_on_another_computer(icon, None) && icon.is_file()
+    });
     (icon_file, packaged, target.is_file())
 }
 

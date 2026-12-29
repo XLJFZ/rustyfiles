@@ -2703,7 +2703,8 @@ mod tests {
         assert_eq!(ids("HYPERTASK"), ["hypertask"]);
         assert_eq!(ids("rclone"), ["hyperdrive"]);
         assert_eq!(ids("Dropbox"), ["hyperdrive"]);
-        assert_eq!(ids("hyper"), ["hyperdownload", "hyperdrive", "hypertask", "hypersnip"]);
+        // (ours come first; a community add-on of such a name follows them)
+        assert_eq!(ids("hyper")[..4], ["hyperdownload", "hyperdrive", "hypertask", "hypersnip"]);
         assert!(ids("hyper task download").is_empty(), "every word has to match");
         assert_eq!(ids("task hyper"), ["hypertask"], "in any order");
         assert!(ids("no such add-on anywhere").is_empty());

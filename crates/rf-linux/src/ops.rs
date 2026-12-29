@@ -248,8 +248,36 @@ fn write_part(src: &Path, mut from: std::fs::File, mut to: std::fs::File, md: &s
     Ok(true)
 }
 
+// A move to another drive (or a folder merge) copies first. Remember what was
+// copied, children before parents. Walking the source again to delete it also
+// deleted files saved there while the copy was running.
+#[derive(PartialEq)]
+struct SourceVersion {
+    dev: u64,
+    ino: u64,
+    // Removing children changes a folder's size and time. Only remove it if empty.
+    file: Option<(u64, i64, i64)>,
+}
+
+impl SourceVersion {
+    fn of(md: &std::fs::Metadata) -> Self {
+        Self {
+            dev: md.dev(),
+            ino: md.ino(),
+            file: (!md.is_dir()).then(|| (md.len(), md.mtime(), md.mtime_nsec())),
+        }
+    }
+
+    fn remove(&self, path: &Path) -> std::io::Result<()> {
+        if *self != Self::of(&std::fs::symlink_metadata(path)?) {
+            return Err(std::io::Error::other("the source changed during the move"));
+        }
+        if self.file.is_some() { std::fs::remove_file(path) } else { std::fs::remove_dir(path) }
+    }
+}
+
 /// Copies `src` (file or folder) to `dst`, merging into a folder that is there. `Ok(false)`: cancelled.
-fn copy_tree(src: &Path, dst: &Path, run: &mut Run) -> bool {
+fn copy_tree(src: &Path, dst: &Path, run: &mut Run, mut copied: Option<&mut Vec<(PathBuf, SourceVersion)>>) -> bool {
     if run.cancelled() {
         return false;
     }
@@ -305,7 +333,7 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run) -> bool {
                 run.fail(&target, &e);
                 continue;
             }
-            if !copy_tree(&child, &target, run) {
+            if !copy_tree(&child, &target, run, copied.as_deref_mut()) {
                 return false;
             }
         }
@@ -315,7 +343,6 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run) -> bool {
             let _ = std::fs::File::open(dst).and_then(|f| f.set_times(times));
         }
         let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(md.mode() & 0o7777));
-        true
     } else {
         if dst.is_dir() && !md.file_type().is_symlink() {
             if let Err(e) = std::fs::remove_dir_all(dst) {
@@ -324,17 +351,18 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run) -> bool {
             }
         }
         match copy_file(src, dst, run) {
-            Ok(true) => {
-                run.step(src);
-                true
-            }
-            Ok(false) => false,
+            Ok(true) => run.step(src),
+            Ok(false) => return false,
             Err(e) => {
                 run.fail(src, &e);
-                true
+                return true;
             }
         }
     }
+    if let Some(copied) = copied {
+        copied.push((src.to_owned(), SourceVersion::of(&md)));
+    }
+    true
 }
 
 fn remove_any(p: &Path) -> std::io::Result<()> {
@@ -497,7 +525,7 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
     tracker.bytes.set(0, totals.bytes);
     (tracker.on_progress)(totals.items.max(1), 0, None);
 
-    for item in &mut plan {
+    'items: for item in &mut plan {
         if run.cancelled() {
             return Ok(false);
         }
@@ -550,7 +578,8 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
             None
         };
         let before = run.errors.len();
-        if !copy_tree(src, dst, &mut run) {
+        let mut copied = Vec::new();
+        if !copy_tree(src, dst, &mut run, move_dir.is_some().then_some(&mut copied)) {
             return Ok(false);
         }
         if run.errors.len() != before {
@@ -561,9 +590,14 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
                 run.fail(dst, &e);
                 continue;
             }
-            if let Err(e) = remove_any(src) {
-                run.fail(src, &e);
-                continue;
+            for (path, version) in copied {
+                if run.cancelled() {
+                    return Ok(false);
+                }
+                if let Err(e) = version.remove(&path) {
+                    run.fail(&path, &e);
+                    continue 'items;
+                }
             }
         }
         tracker.results.lock().unwrap().push((src.clone(), dst.clone()));
@@ -1109,6 +1143,76 @@ mod tests {
         assert_eq!(std::fs::read(out.join("saved")).unwrap(), b"old");
         assert_eq!(std::fs::read(out.join("a")).unwrap(), b"other");
         assert_eq!(std::fs::read(out.join("a (2)")).unwrap(), b"mine");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    // Merging into an existing folder takes the same copy-and-remove path as a move to another drive.
+    #[test]
+    fn a_move_leaves_files_added_after_the_folder_was_read() {
+        let d = scratch("move-new-file");
+        let src = d.join("src");
+        let dst = d.join("out/src");
+        std::fs::create_dir_all(src.join("inner")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("inner/item"), b"copied").unwrap();
+        let late = src.join("inner/new");
+        let mut t = tracker();
+        t.on_progress = Box::new(move |total, done, _| {
+            if done == total {
+                std::fs::write(&late, b"new work").unwrap();
+            }
+        });
+        let result = transfer(Transfer::Move, std::slice::from_ref(&src), &d.join("out"), &t);
+        assert_eq!(std::fs::read(dst.join("inner/item")).unwrap(), b"copied");
+        assert_eq!(std::fs::read(src.join("inner/new")).unwrap(), b"new work");
+        assert!(result.is_err());
+        assert!(t.results.lock().unwrap().is_empty());
+        assert_eq!(t.failures.lock().unwrap().len(), 1);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_move_keeps_a_file_saved_again_under_the_same_name() {
+        let d = scratch("move-saved");
+        let src = d.join("src");
+        let dst = d.join("out/src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("item"), b"old").unwrap();
+        let item = src.join("item");
+        let saved = d.join("saved");
+        std::fs::write(&saved, b"new").unwrap();
+        let mut t = tracker();
+        t.on_progress = Box::new(move |total, done, _| {
+            if done == total {
+                std::fs::rename(&saved, &item).unwrap();
+            }
+        });
+        let result = transfer(Transfer::Move, std::slice::from_ref(&src), &d.join("out"), &t);
+        assert_eq!(std::fs::read(dst.join("item")).unwrap(), b"old");
+        assert_eq!(std::fs::read(src.join("item")).unwrap(), b"new");
+        assert!(result.is_err());
+        assert!(t.results.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_move_removes_copied_links_and_empty_folders_from_the_source() {
+        let d = scratch("move-links");
+        let src = d.join("src");
+        let dst = d.join("out/src");
+        std::fs::create_dir_all(src.join("inner/empty")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("inner/a"), b"data").unwrap();
+        std::fs::hard_link(src.join("inner/a"), src.join("b")).unwrap();
+        std::os::unix::fs::symlink("inner/a", src.join("link")).unwrap();
+        let t = tracker();
+        assert!(transfer(Transfer::Move, std::slice::from_ref(&src), &d.join("out"), &t).unwrap());
+        assert!(!src.exists());
+        assert!(dst.join("inner/empty").is_dir());
+        assert_eq!(std::fs::read(dst.join("b")).unwrap(), b"data");
+        assert_eq!(std::fs::read_link(dst.join("link")).unwrap(), Path::new("inner/a"));
+        assert_eq!(*t.results.lock().unwrap(), [(src, dst)]);
         std::fs::remove_dir_all(d).unwrap();
     }
 

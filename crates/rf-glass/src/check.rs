@@ -62,7 +62,7 @@ pub fn run(excluded: &[isize], max_wait: Duration, monitor_at: (i32, i32)) -> Re
         let g = Gpu::on_adapter(&loc.adapter).map_err(|e| format!("the D3D11 device: {e}"))?;
 
         let t0 = Instant::now();
-        let mut mon = Monitor::open_session(&g, hmon, wgc::Power::Mains)?;
+        let mut mon = Monitor::open_session(&g, hmon, wgc::Power::Mains, &Default::default())?;
         let open = t0.elapsed();
         log::info!("glass: screen capture through a Windows.Graphics.Capture session (manual check)");
 
@@ -250,7 +250,7 @@ pub fn probe(opts: &ProbeOpts) -> Result<ProbeReport, String> {
         let r = Renderer::new(gpu, false)?;
         let mut rep = ProbeReport { vram: [vram(&loc.adapter), 0], ..Default::default() };
 
-        let mut mon = SessionMonitor::open_with(&r.g, hmon, Power::Mains, opts.buffers)?;
+        let mut mon = SessionMonitor::open_with(&r.g, hmon, Power::Mains, opts.buffers, None)?;
         match opts.interval {
             ProbeInterval::Policy { on_battery } => {
                 mon.retune(if on_battery { Power::Battery } else { Power::Mains });
@@ -371,7 +371,7 @@ pub fn probe_force(trials: u32, limit: Duration, monitor_at: (i32, i32)) -> Resu
         let hmon = MonitorFromPoint(POINT { x: monitor_at.0, y: monitor_at.1 }, MONITOR_DEFAULTTOPRIMARY).0 as isize;
         let loc = locate(hmon).map_err(|e| format!("the monitor is not among the DXGI outputs: {e}"))?;
         let gpu = Gpu::on_adapter(&loc.adapter).map_err(|e| format!("the D3D11 device: {e}"))?;
-        let mut mon = SessionMonitor::open_with(&gpu, hmon, Power::Mains, 2)?;
+        let mut mon = SessionMonitor::open_with(&gpu, hmon, Power::Mains, 2, None)?;
         let mut ex = Exclusion::default();
         // the first picture, then quiet
         let t = Instant::now();
@@ -528,7 +528,7 @@ pub fn probe_resume(pause: Duration, limit: Duration, monitor_at: (i32, i32)) ->
         let hmon = MonitorFromPoint(POINT { x: monitor_at.0, y: monitor_at.1 }, MONITOR_DEFAULTTOPRIMARY).0 as isize;
         let loc = locate(hmon).map_err(|e| format!("the monitor is not among the DXGI outputs: {e}"))?;
         let gpu = Gpu::on_adapter(&loc.adapter).map_err(|e| format!("the D3D11 device: {e}"))?;
-        let mut mon = Monitor::open_session(&gpu, hmon, wgc::Power::Mains)?;
+        let mut mon = Monitor::open_session(&gpu, hmon, wgc::Power::Mains, &Default::default())?;
         let mut ex = Exclusion::default();
         // the first picture
         let t = Instant::now();
@@ -611,7 +611,7 @@ pub fn probe_dirty(secs: f64, interval: ProbeInterval, monitor_at: (i32, i32)) -
         let hmon = MonitorFromPoint(POINT { x: monitor_at.0, y: monitor_at.1 }, MONITOR_DEFAULTTOPRIMARY).0 as isize;
         let loc = locate(hmon).map_err(|e| format!("the monitor is not among the DXGI outputs: {e}"))?;
         let gpu = Gpu::on_adapter(&loc.adapter).map_err(|e| format!("the D3D11 device: {e}"))?;
-        let mut mon = SessionMonitor::open_with(&gpu, hmon, Power::Mains, 2)?;
+        let mut mon = SessionMonitor::open_with(&gpu, hmon, Power::Mains, 2, None)?;
         match interval {
             ProbeInterval::Policy { on_battery } => {
                 mon.retune(if on_battery { Power::Battery } else { Power::Mains });

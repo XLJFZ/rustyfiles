@@ -1530,7 +1530,7 @@ impl CcView {
             items.push(match t {
                 Tile::Wifi => {
                     let w = self.wifi_now().unwrap_or_default();
-                    self.tile("cc-wifi", cc_model::wifi_icon(&w), cc_model::wifi_text(&w, net.as_ref(), words), None, look, act, Some(Switch::Radio(RadioKind::WiFi)), cx)
+                    self.tile("cc-wifi", cc_model::wifi_icon(&w, net.as_ref()), cc_model::wifi_text(&w, net.as_ref(), words), None, look, act, Some(Switch::Radio(RadioKind::WiFi)), cx)
                 }
                 Tile::Network => match self.wired_card() {
                     // a wired card: the Ethernet tile, whose button turns it on and off
@@ -1946,6 +1946,13 @@ impl CcView {
         div().h(px(cc_model::DETAIL_ROW_H)).flex_shrink_0().px(px(8.)).flex().items_center().text_sm().text_color(look.pal.text_secondary().hsla()).child(div().truncate().child(text)).into_any_element()
     }
 
+    /// [`Self::detail_line`] for a sentence: two rows tall (`detail_rows` counts them), wrapped. On one line the end was cut off, and in
+    /// Polish that was the part that says what the permission is for (issue 3543).
+    fn detail_note(&self, text: &'static str, look: &Look) -> AnyElement {
+        let words = div().flex_1().min_w_0().line_clamp(2).child(text);
+        div().h(px(2.0 * cc_model::DETAIL_ROW_H)).flex_shrink_0().px(px(8.)).flex().items_center().text_sm().text_color(look.pal.text_secondary().hsla()).child(words).into_any_element()
+    }
+
     /// The last row of a detail: the way to Windows' own page for it.
     fn detail_link(&self, id: &'static str, text: &'static str, uri: &'static str, look: &Look, cx: &mut Context<Self>) -> AnyElement {
         self.detail_row((id, 0), Some(L::Settings), text.to_string(), None, None, look, Some(Rc::new(move |this, _, cx| this.open_settings(uri, cx))), cx)
@@ -2096,12 +2103,13 @@ impl CcView {
             RadioPower::Off => rows.push(self.detail_line(t!("Wi-Fi kapalı"), look)),
             RadioPower::On if w.listing == Listing::Denied => {
                 // (the names of the networks in range are location data to Windows: with location off it does not give them)
-                rows.push(self.detail_line(t!("Ağları listelemek için Windows'ta konum izni gerekiyor"), look));
+                rows.push(self.detail_note(t!("Ağları listelemek için Windows'ta konum izni gerekiyor"), look));
                 rows.push(self.detail_link("cc-wifi-location", t!("Konum ayarları"), "ms-settings:privacy-location", look, cx));
             }
             RadioPower::On if w.networks.is_empty() => rows.push(self.detail_line(t!("Ağlar aranıyor…"), look)),
             RadioPower::On => {
                 let sign_in = wants_sign_in(cx);
+                let connected_icon = cc_model::wifi_icon(&w, cx.try_global::<SysState>().and_then(|s| s.network.as_ref()));
                 for (i, n) in w.networks.iter().enumerate() {
                     let joining = self.joining.as_ref().is_some_and(|(s, at)| *s == n.ssid && at.elapsed() < JOIN_WAIT);
                     let portal = n.connected && sign_in;
@@ -2120,7 +2128,8 @@ impl CcView {
                     let click: RowClick = Rc::new(move |this, window, cx| this.choose_network(&ssid, window, cx));
                     // (the mark at the right: a way out to the browser for a network that wants a sign-in, else the lock of one with a password)
                     let mark = if portal { Some(L::ExternalLink) } else { n.needs_password().then_some(L::Lock) };
-                    rows.push(self.detail_row(("cc-wifi-net", i), Some(cc_model::signal_icon(n.bars)), n.ssid.clone(), note.map(str::to_string), mark, look, Some(click), cx));
+                    let icon = if n.connected { connected_icon } else { cc_model::signal_icon(n.bars) };
+                    rows.push(self.detail_row(("cc-wifi-net", i), Some(icon), n.ssid.clone(), note.map(str::to_string), mark, look, Some(click), cx));
                     // the network whose password is asked for: the field, right under its row
                     if self.wifi_asking.as_deref() == Some(n.ssid.as_str()) {
                         rows.extend(self.wifi_password_row(look, cx));

@@ -1,3 +1,5 @@
+> **Historical note.** Settings now includes Terminal button on tabs, on by default.
+
 # The terminal button on a tab
 
 A terminal icon on each folder tab (hover-revealed, same size as the close button). Clicking it opens a terminal in that tab's folder; on a background tab it does so without activating the tab (`stop_propagation` on both mouse-down and click).

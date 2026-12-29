@@ -108,6 +108,29 @@ pub struct Image {
     pub alt: String,
 }
 
+/// Whether text stands above the line (the 2 of `10²`), below it (the 2 of `H₂O`) or on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Level {
+    #[default]
+    Line,
+    Above,
+    Below,
+}
+
+impl Level {
+    /// `text` of this level for a plain text: `10` and a raised `2` are `10²`, not `102`. Text that has no such signs (the `st` of
+    /// `1st`) stays as it is.
+    pub(crate) fn signs(self, text: &str) -> String {
+        let (from, to) = match self {
+            Level::Line => return text.to_string(),
+            Level::Above => ("0123456789+-\u{2212}=()nixy", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻⁼⁽⁾ⁿⁱˣʸ"),
+            Level::Below => ("0123456789+-\u{2212}=()nix", "₀₁₂₃₄₅₆₇₈₉₊₋₋₌₍₎ₙᵢₓ"),
+        };
+        let sign = |c: char| if " ,.\n".contains(c) { Some(c) } else { from.chars().position(|f| f == c).and_then(|i| to.chars().nth(i)) };
+        text.chars().map(sign).collect::<Option<String>>().unwrap_or_else(|| text.to_string())
+    }
+}
+
 /// A run of text with one look.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Span {
@@ -115,6 +138,9 @@ pub struct Span {
     pub bold: bool,
     pub italic: bool,
     pub code: bool,
+    /// Crossed out: words that no longer count.
+    pub strike: bool,
+    pub level: Level,
     pub link: Option<String>,
 }
 
@@ -580,5 +606,27 @@ text ![a picture](pic.png) and ![web](https://example.com/x.png)
         let drm = fonts_only.replace("http://www.idpf.org/2008/embedding", "http://www.w3.org/2001/04/xmlenc#aes128-cbc");
         let e = crate::doc_read::epub(&build(Some(&drm))).unwrap_err();
         assert!(format!("{e:#}").contains("protected"), "{e:#}");
+    }
+
+    #[test]
+    fn raised_and_lowered_text_of_an_odt_file_keeps_its_level() {
+        use std::io::Write;
+        for (position, level) in [("super 58%", Level::Above), ("33% 58%", Level::Above), ("sub 58%", Level::Below), ("-33% 58%", Level::Below), ("0% 100%", Level::Line)] {
+            let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            z.start_file("content.xml", zip::write::SimpleFileOptions::default()).unwrap();
+            write!(z, r#"<o:document-content xmlns:o="o" xmlns:t="t" xmlns:s="s"><s:style s:name="T1"><s:text-properties s:text-position="{position}"/></s:style><o:body><o:text><t:p><t:span t:style-name="T1">2</t:span></t:p></o:text></o:body></o:document-content>"#).unwrap();
+            let doc = crate::doc_read::odt(&z.finish().unwrap().into_inner()).unwrap();
+            assert_eq!(doc.blocks, [Block::Para(vec![Span { text: "2".into(), level, ..Span::default() }])], "{position}");
+        }
+    }
+
+    #[test]
+    fn crossed_out_words_of_an_odt_file_stay_crossed_out() {
+        use std::io::Write;
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        z.start_file("content.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        z.write_all(br#"<o:document-content xmlns:o="o" xmlns:t="t" xmlns:s="s"><s:style s:name="T1"><s:text-properties s:text-line-through-style="solid"/></s:style><s:style s:name="T2"><s:text-properties s:text-line-through-style="none"/></s:style><o:body><o:text><t:p><t:span t:style-name="T1">20</t:span><t:span t:style-name="T2"> 15</t:span></t:p></o:text></o:body></o:document-content>"#).unwrap();
+        let doc = crate::doc_read::odt(&z.finish().unwrap().into_inner()).unwrap();
+        assert_eq!(doc.blocks, [Block::Para(vec![Span { text: "20".into(), strike: true, ..Span::default() }, Span::plain(" 15")])]);
     }
 }

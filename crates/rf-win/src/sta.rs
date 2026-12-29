@@ -31,7 +31,16 @@ thread_local! {
     static ON_SHELL_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-static THREAD: OnceLock<ShellThread> = OnceLock::new();
+static SHELL_THREADS: Mutex<Vec<&'static ShellThread>> = Mutex::new(Vec::new());
+/// A shell thread busy with one job for longer than this is taken as stuck: the next shell job gets a new thread.
+const SHELL_STUCK_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
+/// Hard cap on replacement shell threads so repeated hangs cannot leak unlimited OS threads.
+const MAX_SHELL_THREADS: usize = 6;
+/// The threads of [`call_launch`]: what the user just clicked open. The last one is the one in use, as with the shell threads.
+static LAUNCH_THREADS: Mutex<Vec<&'static ShellThread>> = Mutex::new(Vec::new());
+/// A launch thread busy with one start for longer than this is left behind: a program whose start hangs, or Windows' permission
+/// question that nobody answers, does not hold the next click.
+const LAUNCH_STUCK_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
 /// The thread of [`run_drag`]: a second one of the same kind, for drags only.
 static DRAG_THREAD: OnceLock<ShellThread> = OnceLock::new();
 /// The thread of [`run_preview`]: a dedicated STA for `preview_host` (preview handlers and MFPlay).
@@ -68,8 +77,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 fn drain(hwnd: HWND) {
     // (all STA threads share this window procedure: the window says whose queue it is)
     let mine = |t: &&ShellThread| t.hwnd.load(std::sync::atomic::Ordering::SeqCst) == hwnd.0 as isize;
-    let fixed = [THREAD.get(), DRAG_THREAD.get(), PREVIEW_THREAD.get(), CLIPBOARD_THREAD.get(), DESKTOPS_THREAD.get()].into_iter().flatten().find(mine);
-    let Some(t) = fixed.or_else(|| MENU_THREADS.lock().iter().copied().find(mine)) else { return };
+    let fixed = [DRAG_THREAD.get(), PREVIEW_THREAD.get(), CLIPBOARD_THREAD.get(), DESKTOPS_THREAD.get()].into_iter().flatten().find(mine);
+    let Some(t) = fixed
+        .or_else(|| SHELL_THREADS.lock().iter().copied().find(mine))
+        .or_else(|| MENU_THREADS.lock().iter().copied().find(mine))
+        .or_else(|| LAUNCH_THREADS.lock().iter().copied().find(mine))
+    else {
+        return;
+    };
     run_queue(t, hwnd);
 }
 
@@ -152,33 +167,70 @@ fn start(name: &str, shell_thread: bool) -> ShellThread {
     ShellThread { hwnd: std::sync::atomic::AtomicIsize::new(hwnd), queue: Mutex::new(VecDeque::new()), busy_since: Mutex::new(None) }
 }
 
-/// A new menu thread, not waited for. A menu thread is started from the interface thread, after the last one got stuck in a shell
-/// extension's call, and the new thread's start can wait on what that extension holds: [`start`]'s wait then froze the whole window
-/// (issue 3523: its log has "starting a shell thread took", then the interface thread held; repeated right-clicks, issue 5331).
-/// Jobs posted while it starts wait in its queue and run once its window is there; until then it counts as busy, so a start that
-/// never ends is left behind like a stuck job.
-fn start_menu() -> &'static ShellThread {
+/// Starts a named STA thread without waiting for its OLE setup or owner window.
+/// Jobs posted while it starts wait in its queue and run once its window is ready; until then
+/// it counts as busy so a startup that hangs is left behind like a stuck job.
+fn start_async(name: &'static str, shell_thread: bool) -> &'static ShellThread {
     let t: &'static ShellThread = Box::leak(Box::new(ShellThread {
         hwnd: std::sync::atomic::AtomicIsize::new(0),
         queue: Mutex::new(VecDeque::new()),
         busy_since: Mutex::new(Some(std::time::Instant::now())),
     }));
     std::thread::Builder::new()
-        .name("rf-menu-sta".into())
+        .name(name.into())
         .spawn(move || unsafe {
-            let hwnd = set_up(true);
+            let hwnd = set_up(shell_thread);
             t.hwnd.store(hwnd, std::sync::atomic::Ordering::SeqCst);
             *t.busy_since.lock() = None;
             run_queue(t, HWND(hwnd as *mut _));
             pump();
         })
-        .expect("spawn menu thread");
+        .expect("spawn shell thread");
     t
+}
+
+/// A new menu thread, not waited for. A menu thread is started from the interface thread, after the last one got stuck in a shell
+/// extension's call, and the new thread's start can wait on what that extension holds: [`start`]'s wait then froze the whole window
+/// (issue 3523: its log has "starting a shell thread took", then the interface thread held; repeated right-clicks, issue 5331).
+/// Jobs posted while it starts wait in its queue and run once its window is there; until then it counts as busy, so a start that
+/// never ends is left behind like a stuck job.
+fn start_menu() -> &'static ShellThread {
+    start_async("rf-menu-sta", true)
+}
+
+fn pick_shell_thread(
+    threads: &mut Vec<&'static ShellThread>,
+    now: std::time::Instant,
+    stuck_after: std::time::Duration,
+    max: usize,
+    make: impl FnOnce() -> &'static ShellThread,
+) -> &'static ShellThread {
+    match threads.last().copied() {
+        Some(t) if !is_stuck(*t.busy_since.lock(), now, stuck_after) || threads.len() >= max => t,
+        last => {
+            if last.is_some() {
+                log::warn!(
+                    "sta: a shell thread has been busy with one job for over {} s; a new one takes its work",
+                    stuck_after.as_secs()
+                );
+            }
+            let fresh = make();
+            threads.push(fresh);
+            fresh
+        }
+    }
+}
+
+fn shell_thread() -> &'static ShellThread {
+    let mut threads = SHELL_THREADS.lock();
+    pick_shell_thread(&mut threads, std::time::Instant::now(), SHELL_STUCK_AFTER, MAX_SHELL_THREADS, || {
+        start_async("rf-shell-sta", true)
+    })
 }
 
 /// Runs `f` on the shell STA thread. `f` receives the hidden owner window.
 pub fn run(f: impl FnOnce(HWND) + Send + 'static) {
-    post(THREAD.get_or_init(|| start("rf-shell-sta", true)), Box::new(f));
+    post(shell_thread(), Box::new(f));
 }
 
 /// Runs `f` on the drag thread: a thread like the shell thread (OLE, a message pump, a hidden owner window that `f` receives) that
@@ -278,8 +330,31 @@ fn post_at(t: &ShellThread, job: Job, first: bool) {
     }
 }
 
+fn call_on<R: Send + 'static>(t: &ShellThread, limit: std::time::Duration, first: bool, f: impl FnOnce() -> R + Send + 'static) -> Option<R> {
+    let given_up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let job_given_up = given_up.clone();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    post_at(
+        t,
+        Box::new(move |_| {
+            if job_given_up.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            let _ = tx.send(f());
+        }),
+        first,
+    );
+    match rx.recv_timeout(limit) {
+        Ok(v) => Some(v),
+        Err(_) => {
+            given_up.store(true, std::sync::atomic::Ordering::Release);
+            None
+        }
+    }
+}
+
 /// Runs `f` on the shell thread and waits for its answer, at most `limit`. `None` when the thread did not get to it or did not
-/// finish in that time (the job still runs to its end there; its answer is dropped).
+/// finish in that time (a job that has not started yet is skipped instead of running for nobody).
 ///
 /// For shell work that must not run on worker threads. A worker that calls the shell becomes a single-threaded apartment that never
 /// pumps messages (`shell::ensure_com`), and the shell does not survive several of those asking at once: in the dock's first live
@@ -293,11 +368,7 @@ pub fn call<R: Send + 'static>(limit: std::time::Duration, f: impl FnOnce() -> R
     if ON_SHELL_THREAD.with(|c| c.get()) {
         return Some(f());
     }
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    run(move |_| {
-        let _ = tx.send(f());
-    });
-    rx.recv_timeout(limit).ok()
+    call_on(shell_thread(), limit, false, f)
 }
 
 /// [`call`] on a thread that answers the window switcher's questions about virtual desktops and does nothing else.
@@ -326,15 +397,22 @@ pub fn call_first<R: Send + 'static>(limit: std::time::Duration, f: impl FnOnce(
     if ON_SHELL_THREAD.with(|c| c.get()) {
         return Some(f());
     }
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    post_at(
-        THREAD.get_or_init(|| start("rf-shell-sta", true)),
-        Box::new(move |_| {
-            let _ = tx.send(f());
-        }),
-        true,
-    );
-    rx.recv_timeout(limit).ok()
+    call_on(shell_thread(), limit, true, f)
+}
+
+/// [`call_first`] on a thread that only starts what the user just clicked: an app, a system tool, a Windows page.
+///
+/// WHY (issue 7492): going first in the shell thread's queue does not help while that thread is in a slow job (ejecting a drive, the
+/// listing of the apps, a property handler): "the shell did not answer in 15s" for clicks on the Dock and in Start.
+pub fn call_launch<R: Send + 'static>(limit: std::time::Duration, f: impl FnOnce() -> R + Send + 'static) -> Option<R> {
+    if ON_SHELL_THREAD.with(|c| c.get()) {
+        return Some(f());
+    }
+    let t = {
+        let mut threads = LAUNCH_THREADS.lock();
+        pick_shell_thread(&mut threads, std::time::Instant::now(), LAUNCH_STUCK_AFTER, MAX_SHELL_THREADS, || start_async("rf-launch-sta", true))
+    };
+    call_on(t, limit, false, f)
 }
 
 /// [`call`], with `limit` counted from the moment the job starts on the shell thread, not from when it was asked for: the time it
@@ -370,7 +448,7 @@ fn from_start<R: Send + 'static>(limit: std::time::Duration, wait_cap: std::time
         let _ = started_tx.send(());
         let _ = tx.send(f());
     };
-    post_at(THREAD.get_or_init(|| start("rf-shell-sta", true)), Box::new(job), first);
+    post_at(shell_thread(), Box::new(job), first);
     if started_rx.recv_timeout(wait_cap).is_err() {
         given_up.store(true, std::sync::atomic::Ordering::Release);
         return None;
@@ -414,6 +492,22 @@ mod tests {
         let _ = release.send(());
         assert_eq!(urgent.join().unwrap(), Some(()));
         assert_eq!(order.lock().first(), Some(&99), "the urgent job ran before the twenty that waited");
+    }
+
+    #[test]
+    fn a_start_does_not_wait_for_the_shell_thread_nor_for_a_start_that_hangs() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        super::run(move |_| {
+            let _ = held.recv_timeout(Duration::from_secs(2));
+        });
+        assert_eq!(super::call_launch(Duration::from_secs(1), || 7), Some(7), "the shell thread is held meanwhile");
+        let _ = release.send(());
+        // (what a start asks of the shell thread is answered in place)
+        assert_eq!(super::call_launch(Duration::from_secs(1), || super::call(Duration::from_millis(10), || 8)), Some(Some(8)));
+        let (_free, stuck) = std::sync::mpsc::channel::<()>();
+        assert_eq!(super::call_launch(Duration::from_millis(50), move || drop(stuck.recv_timeout(Duration::from_secs(8)))), None);
+        std::thread::sleep(super::LAUNCH_STUCK_AFTER);
+        assert_eq!(super::call_launch(Duration::from_secs(1), || 9), Some(9), "the next click has a thread of its own");
     }
 
     #[test]
@@ -577,5 +671,57 @@ mod tests {
         assert_eq!(slow, None);
         // the slow job ends; the next call is answered
         assert_eq!(super::call(Duration::from_secs(10), || 1), Some(1));
+    }
+
+    #[test]
+    fn a_timed_out_call_that_has_not_started_yet_is_skipped() {
+        let t = super::start_async("rf-sta-cancel-test", false);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        super::post(t, Box::new(move |_| {
+            let _ = held.recv_timeout(Duration::from_secs(5));
+        }));
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_job = ran.clone();
+        assert_eq!(
+            super::call_on(t, Duration::from_millis(40), false, move || {
+                ran_job.store(true, std::sync::atomic::Ordering::Release);
+                7
+            }),
+            None
+        );
+        let _ = release.send(());
+        // Follow-up job runs after the canceled one was popped and skipped.
+        assert_eq!(super::call_on(t, Duration::from_secs(5), false, || 9), Some(9));
+        assert!(!ran.load(std::sync::atomic::Ordering::Acquire), "timed-out queued call must be skipped");
+    }
+
+    #[test]
+    fn a_stuck_shell_thread_is_replaced_up_to_the_cap() {
+        let make = || -> &'static super::ShellThread {
+            Box::leak(Box::new(super::ShellThread {
+                hwnd: std::sync::atomic::AtomicIsize::new(0),
+                queue: parking_lot::Mutex::new(std::collections::VecDeque::new()),
+                busy_since: parking_lot::Mutex::new(None),
+            }))
+        };
+        let mut threads: Vec<&'static super::ShellThread> = Vec::new();
+        let now = std::time::Instant::now();
+        let limit = Duration::from_secs(20);
+        // Empty -> starts first thread.
+        let t1 = super::pick_shell_thread(&mut threads, now, limit, 2, make);
+        assert_eq!(threads.len(), 1);
+        // Idle -> reuses it.
+        assert!(std::ptr::eq(t1, super::pick_shell_thread(&mut threads, now, limit, 2, make)));
+        // Busy within limit -> reuses it.
+        *t1.busy_since.lock() = Some(now);
+        assert!(std::ptr::eq(t1, super::pick_shell_thread(&mut threads, now + Duration::from_secs(5), limit, 2, make)));
+        // Busy past limit -> replaces with a new thread.
+        let t2 = super::pick_shell_thread(&mut threads, now + Duration::from_secs(21), limit, 2, make);
+        assert!(!std::ptr::eq(t1, t2));
+        assert_eq!(threads.len(), 2);
+        // Even if the second gets stuck, the cap stops unbounded spawning.
+        *t2.busy_since.lock() = Some(now);
+        assert!(std::ptr::eq(t2, super::pick_shell_thread(&mut threads, now + Duration::from_secs(25), limit, 2, make)));
+        assert_eq!(threads.len(), 2);
     }
 }

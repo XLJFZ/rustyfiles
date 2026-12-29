@@ -63,6 +63,11 @@ const GIVE_UP_AFTER: u32 = 3;
 /// A helper not used for this long is closed from here (the helper's own `IDLE_EXIT` is longer: only a backstop). The GPU memory
 /// of an idle helper goes back, and a helper that ended by itself is never written to.
 const RECYCLE_AFTER: Duration = Duration::from_secs(4 * 60);
+/// The same for a helper that drew folders on the network. It ends by itself after [`NETWORK_EXIT`]; the second between the two keeps a
+/// request from going to one that is just ending.
+const NETWORK_RECYCLE: Duration = Duration::from_secs(1);
+/// How long a helper that drew a folder on the network waits for the next request before it ends.
+pub const NETWORK_EXIT: Duration = Duration::from_secs(2);
 /// Files taken for the shell after a helper died on them, at most this many remembered.
 const BAD_FILES: usize = 256;
 
@@ -507,6 +512,19 @@ pub fn is_for_shell(path: &Path) -> bool {
 /// that process (issues 5483 and 7052). `None` when there is none. Called from a worker; it waits for the helper.
 pub fn shell_picture(path: &Path, size: u32) -> Option<Bgra> {
     static P: OnceLock<Pool> = OnceLock::new();
+    // A folder on the network has helpers of its own, which end soon after their last answer: while one runs, the folders it drew cannot
+    // be renamed (`rf_win::thumbs::network_folder`). A slow share must not switch the previews of the other folders off either.
+    static NETWORK: OnceLock<Pool> = OnceLock::new();
+    if rf_win::thumbs::network_folder(path) {
+        return NETWORK
+            .get_or_init(|| {
+                let mut pool = Pool::new(Box::new(spawn_helper), 2, LIMIT, NETWORK_RECYCLE);
+                (pool.what, pool.takes, pool.shell, pool.slow_is_failure) = ("network folder", is_for_shell, true, false);
+                pool.wait = LIMIT * 4;
+                pool
+            })
+            .make(path, size);
+    }
     P.get_or_init(|| {
         let mut pool = Pool::new(Box::new(spawn_helper), 1, LIMIT, RECYCLE_AFTER);
         (pool.what, pool.takes, pool.shell) = ("shell", is_for_shell, true);

@@ -1,3 +1,5 @@
+> **Historical note.** The Dock now has separate [taskbar and tray switches](../../crates/rf-app/src/dock/parts.rs).
+
 # Hiding Explorer's taskbar while the dock runs (experimental, off by default)
 
 Shell plan increment E1 (rows B11 to B13 of section 1.2, section 6 "the safety net"). One switch on the dock's Settings page,

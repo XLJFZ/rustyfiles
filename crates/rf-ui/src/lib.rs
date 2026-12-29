@@ -21,6 +21,7 @@ pub mod title_bar;
 pub mod toggle;
 pub mod tokens;
 pub mod tooltip;
+pub mod wheel_pan;
 pub mod winapi;
 
 pub use assets::IconAssets;

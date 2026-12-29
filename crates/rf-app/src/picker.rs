@@ -1220,7 +1220,8 @@ pub(crate) fn accept(ws: &mut Workspace, window: &mut Window, cx: &mut Context<W
     // Windows' own dialog (a sponsor's mail, 2026-12-07: a folder of shortcuts to get around with, and the save made
     // "Projects.lnk.pdf" in it). The link is read off the UI thread; anything else goes on as typed.
     if !matches!(s.req.mode, Mode::Folder) {
-        let dir = ws.active_view().read(cx).current_dir();
+        let view = ws.active_view().read(cx);
+        let dir = if s.req.mode == Mode::Save { view.save_dir() } else { view.current_dir() };
         let text = s.name.read(cx).value().trim().to_string();
         if let Some(link) = typed_shortcut(dir.as_deref(), &text).filter(|l| l.is_file()) {
             cx.spawn_in(window, async move |ws, cx| {
@@ -1274,7 +1275,7 @@ fn open_typed_folder(ws: &mut Workspace, s: &PickSession, to: PathBuf, window: &
 fn accept_as_typed(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
     let Some(s) = ws.picker() else { return };
     let view = ws.active_view();
-    let dir = view.read(cx).current_dir();
+    let dir = if s.req.mode == Mode::Save { view.read(cx).save_dir() } else { view.read(cx).current_dir() };
     let text = s.name.read(cx).value().trim().to_string();
     let sel = selection(ws, cx);
     match s.req.mode {

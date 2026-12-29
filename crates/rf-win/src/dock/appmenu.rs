@@ -56,7 +56,8 @@ pub enum Fixed {
 /// there a file to start as administrator, a folder to show and Properties to open. The order follows Windows' own menu of a
 /// taskbar icon (open, as administrator, the pin, properties), with the folder beside the two ways to start.
 ///
-/// "End task" is the LAST row, under the close rows: it loses unsaved work, so it stands furthest from the pointer's way in.
+/// "End task" stands right above the close row, as in Windows 11: the last row is the easiest to hit and "Close window" is the one
+/// people reach for, while "End task" loses unsaved work (issue 7135).
 pub fn fixed_rows(can_start: bool, on_disk: bool, can_pin: bool, pinned: bool, windows: usize, can_end: bool) -> Vec<Fixed> {
     let mut rows = Vec::new();
     if can_start {
@@ -76,13 +77,13 @@ pub fn fixed_rows(can_start: bool, on_disk: bool, can_pin: bool, pinned: bool, w
     if on_disk {
         rows.push(Fixed::Properties);
     }
+    if windows > 0 && can_end {
+        rows.push(Fixed::EndTask);
+    }
     match windows {
         0 => {}
         1 => rows.push(Fixed::CloseWindow),
         n => rows.push(Fixed::CloseAll(n)),
-    }
-    if windows > 0 && can_end {
-        rows.push(Fixed::EndTask);
     }
     rows
 }
@@ -123,12 +124,12 @@ pub fn with_screen_row(mut rows: Vec<Fixed>, here: Option<bool>) -> Vec<Fixed> {
 
 /// The fixed rows with the rows for a monitor put in. `monitors`: the numbers to offer (none with one monitor).
 /// * An app with a window (a close row is there): one "open on monitor N" for every monitor the window is not on, and "fit to the
-///   screen", before the close rows.
+///   screen", before "End task" and the close rows.
 /// * An app with no window that can be started: one "open on monitor N" for every monitor, after everything else: a start with a
 ///   place. (The caller offers none for an app whose window could not be told from others: `winmove::program_of`.)
 pub fn with_window_rows(mut rows: Vec<Fixed>, monitors: &[u32]) -> Vec<Fixed> {
     let on_monitors = monitors.iter().map(|n| Fixed::MoveToMonitor(*n));
-    match rows.iter().position(|r| matches!(r, Fixed::CloseWindow | Fixed::CloseAll(_))) {
+    match rows.iter().position(|r| matches!(r, Fixed::EndTask | Fixed::CloseWindow | Fixed::CloseAll(_))) {
         Some(at) => {
             rows.splice(at..at, on_monitors.chain(std::iter::once(Fixed::FitToScreen)));
         }
@@ -163,8 +164,8 @@ impl Hideable {
         Hideable::Properties,
         Hideable::Monitor,
         Hideable::Fit,
-        Hideable::Close,
         Hideable::EndTask,
+        Hideable::Close,
     ];
 
     /// Its name in the settings file.
@@ -414,13 +415,13 @@ pub fn better_name(pinned: bool, current: &str, display: Option<&str>, descripti
 mod tests {
     use super::*;
 
-    /// "End task" is offered for a running app that has a process of its own to end, after the close rows, and for nothing else.
+    /// "End task" is offered for a running app that has a process of its own to end, above the close row, and for nothing else.
     /// An app that is started from a file gets the three rows of the file, in Windows' order; a packaged app gets none of them.
-    /// The window's rows: before the close rows, one per other monitor and "fit", and none for an app with no window.
+    /// The window's rows: before "End task" and the close rows, one per other monitor and "fit", and none for an app with no window.
     #[test]
     fn a_window_can_be_sent_to_another_monitor_and_fitted_from_the_menu() {
         let two = with_window_rows(fixed_rows(true, false, true, true, 1, true), &[2]);
-        assert_eq!(two, vec![Fixed::Open, Fixed::Unpin, Fixed::MoveToMonitor(2), Fixed::FitToScreen, Fixed::CloseWindow, Fixed::EndTask]);
+        assert_eq!(two, vec![Fixed::Open, Fixed::Unpin, Fixed::MoveToMonitor(2), Fixed::FitToScreen, Fixed::EndTask, Fixed::CloseWindow]);
         let three = with_window_rows(fixed_rows(true, false, true, false, 3, false), &[1, 3]);
         assert_eq!(three, vec![Fixed::Open, Fixed::Pin, Fixed::MoveToMonitor(1), Fixed::MoveToMonitor(3), Fixed::FitToScreen, Fixed::CloseAll(3)]);
         // one monitor: nothing to move to, the fit row alone
@@ -438,7 +439,7 @@ mod tests {
     fn an_app_on_disk_can_be_started_as_administrator_shown_in_its_folder_and_asked_for_its_properties() {
         assert_eq!(
             fixed_rows(true, true, true, true, 1, true),
-            vec![Fixed::Open, Fixed::RunAsAdmin, Fixed::OpenLocation, Fixed::Unpin, Fixed::Properties, Fixed::CloseWindow, Fixed::EndTask]
+            vec![Fixed::Open, Fixed::RunAsAdmin, Fixed::OpenLocation, Fixed::Unpin, Fixed::Properties, Fixed::EndTask, Fixed::CloseWindow]
         );
         assert_eq!(fixed_rows(true, true, true, false, 0, false), vec![Fixed::Open, Fixed::RunAsAdmin, Fixed::OpenLocation, Fixed::Pin, Fixed::Properties]);
         assert!(!fixed_rows(true, false, true, true, 2, true).iter().any(|r| matches!(r, Fixed::RunAsAdmin | Fixed::OpenLocation | Fixed::Properties)));
@@ -447,16 +448,16 @@ mod tests {
     }
 
     #[test]
-    fn end_task_is_the_last_row_of_a_running_app_that_can_be_ended() {
-        assert_eq!(fixed_rows(true, false, true, false, 1, true), vec![Fixed::Open, Fixed::Pin, Fixed::CloseWindow, Fixed::EndTask]);
-        assert_eq!(fixed_rows(true, false, true, true, 3, true), vec![Fixed::Open, Fixed::Unpin, Fixed::CloseAll(3), Fixed::EndTask]);
+    fn end_task_stands_above_the_close_row_of_a_running_app_that_can_be_ended() {
+        assert_eq!(fixed_rows(true, false, true, false, 1, true), vec![Fixed::Open, Fixed::Pin, Fixed::EndTask, Fixed::CloseWindow]);
+        assert_eq!(fixed_rows(true, false, true, true, 3, true), vec![Fixed::Open, Fixed::Unpin, Fixed::EndTask, Fixed::CloseAll(3)]);
         // not running: nothing to end, whatever the caller says
         assert_eq!(fixed_rows(true, false, true, true, 0, true), vec![Fixed::Open, Fixed::Unpin]);
         // running, but its windows are the shell's or a Store app's frame with nothing inside: no such row
         assert_eq!(fixed_rows(true, false, true, true, 2, false), vec![Fixed::Open, Fixed::Unpin, Fixed::CloseAll(2)]);
         // the keyboard reaches it like any fixed row
         let m = Menu::new(fixed_rows(true, false, true, false, 1, true));
-        assert_eq!(m.rows().last(), Some(&RowId::Fixed(Fixed::EndTask)));
+        assert!(m.rows().ends_with(&[RowId::Fixed(Fixed::EndTask), RowId::Fixed(Fixed::CloseWindow)]));
     }
 
     fn names(v: &[&str]) -> Vec<String> {
@@ -473,7 +474,7 @@ mod tests {
         assert_eq!(without_hidden(full(1, true), &[]), full(1, true), "nothing hidden: the menu as it was");
         assert_eq!(
             without_hidden(full(1, true), &names(&["admin", "start_pin", "properties", "fit"])),
-            vec![Fixed::Open, Fixed::OpenLocation, Fixed::Unpin, Fixed::MoveToMonitor(1), Fixed::CloseWindow, Fixed::EndTask]
+            vec![Fixed::Open, Fixed::OpenLocation, Fixed::Unpin, Fixed::MoveToMonitor(1), Fixed::EndTask, Fixed::CloseWindow]
         );
         // hiding the row the monitors are placed by does not take them along
         assert_eq!(

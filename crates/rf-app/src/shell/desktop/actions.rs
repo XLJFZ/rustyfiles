@@ -198,6 +198,13 @@ impl DesktopView {
         }
     }
 
+    /// "Başlat'a sabitle": pins the selected shortcut to the dock's Start, which runs in this process (issue 4730).
+    pub(super) fn pin_selection_to_start(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.paths_of(&self.selection_ids()).pop() {
+            crate::dock::start::pin_path(path, cx);
+        }
+    }
+
     /// "Kısayol oluştur": a shortcut to each selected file or folder, on the user's own Desktop.
     pub(super) fn create_shortcuts(&mut self, cx: &mut Context<Self>) {
         if let Err(why) = policy::add_to_desktop(self.read_only()) {
@@ -349,7 +356,8 @@ impl DesktopView {
                 }
             }
             if let Err(e) = rf_win::desktop::wallpaper::next_slideshow_picture() {
-                log::warn!("desktop: next background: {e:#}");
+                // (with no Explorer that object does not exist; what is missing then is a theme whose pictures we can read)
+                log::warn!("desktop: next background: {e:#}; the theme is {:?}", rf_win::desktop::themewall::current_theme());
             }
         });
     }

@@ -130,6 +130,7 @@ fn before_uninstall() {
     if rf_win::default_fm::is_enabled(classes) {
         let _ = rf_win::default_fm::disable(classes);
     }
+    rf_win::default_fm::remove_menu_entry(classes);
     // (its DLL stays, outside the install folder: a packaged app can keep the registration in a hive of its own, and without the DLL
     // that app opens no file dialog any more; see `dialog_registration`)
     let _ = rf_win::dialog_reg::disable(rf_win::dialog_reg::CLASSES);

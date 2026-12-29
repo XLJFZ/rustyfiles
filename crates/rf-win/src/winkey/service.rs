@@ -39,6 +39,7 @@
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
+use super::keys::{KeyBits, SilentDropDetector};
 use super::layer::KeyLayer;
 use super::machine::{VK_LWIN, VK_RWIN};
 use super::mask::{MaskSender, SendInputMask};
@@ -77,6 +78,10 @@ pub trait KeyProbe: Send + Sync {
     /// The system's stamp of the last keyboard or mouse input in the session. Only whether it changed is asked of it.
     fn last_input(&self) -> u32 {
         0
+    }
+    /// Snapshot of currently pressed keyboard virtual keys (`0x08..=0xFE`, excluding mouse buttons `0x01..=0x06`).
+    fn keyboard_down(&self) -> KeyBits {
+        KeyBits::sample_keyboard(|vk| self.down(vk))
     }
 }
 
@@ -219,8 +224,9 @@ pub struct KeyService<F: KeyFeed> {
     unanswered_strikes: u8,
     /// The canary's count at the last beat.
     last_canary_events: u64,
-    /// When the canary last heard a key or was put in, and the session's last input at that moment (see `refresh_canary`).
-    canary_heard: (u64, u32),
+    /// Tracks new keyboard key-downs that reached Windows while both hooks stayed silent (#6864), without ever restarting
+    /// `CanaryHook` alone on mouse movement or upstream-swallowed keys (which would split the LIFO hook chain around other apps).
+    silent_drop: SilentDropDetector,
     /// The hook's own count (in the shared state) at the last beat.
     last_hook_events: u64,
 }
@@ -262,7 +268,7 @@ impl<F: KeyFeed> KeyService<F> {
             chord_strikes: 0,
             unanswered_strikes: 0,
             last_canary_events: 0,
-            canary_heard: (0, 0),
+            silent_drop: SilentDropDetector::new(),
             last_hook_events: 0,
         }
     }
@@ -316,6 +322,7 @@ impl<F: KeyFeed> KeyService<F> {
             self.chord_strikes = 0;
             self.unanswered_strikes = 0;
             self.last_canary_events = 0;
+            self.silent_drop.reset();
             self.last_hook_events = 0;
             self.last_beat = None;
             let shared = Arc::new(Shared::new(self.clock.clone(), self.log_only));
@@ -463,46 +470,81 @@ impl<F: KeyFeed> KeyService<F> {
         }
         let actual = read_tracked(self.probe.as_ref());
         self.watch_chord(&shared, actual);
+        let out_of_reach = self.probe.front_out_of_reach();
+        let remote = shared.remote_in_front();
         // the fourth check: keys the canary heard that the layer's own hook was not called for (read the canary first: an event
-        // landing between the two reads then counts for the hook but not for the canary, which is the direction that cannot lie)
+        // landing between the two reads then counts for the hook but not for the canary, which is the direction that cannot lie).
+        // When BOTH hooks were silently dropped together (#6864), neither counter moves; `silent_drop` detects real keyboard
+        // presses reaching `gafAsyncKeyState` without ever refreshing `CanaryHook` alone (which would place `CanaryHook` ahead of
+        // third-party `WH_KEYBOARD_LL` hooks while leaving `LowLevelHook` behind them).
         let canary_events = self.canary.events();
         let hook_events = shared.hook_events();
-        if canary_events > self.last_canary_events && hook_events <= self.last_hook_events {
-            self.unanswered_strikes = self.unanswered_strikes.saturating_add(1);
-        } else {
+        if hook_events > self.last_hook_events {
             self.unanswered_strikes = 0;
-        }
-        if canary_events > self.last_canary_events {
-            self.canary_heard = (now, self.probe.last_input());
+            self.silent_drop.reset();
+        } else if canary_events > self.last_canary_events {
+            self.unanswered_strikes = self.unanswered_strikes.saturating_add(1);
+            self.silent_drop.reset();
+        } else if out_of_reach || remote {
+            self.unanswered_strikes = 0;
+            self.silent_drop.reset();
+        } else {
+            let cur_input = self.probe.last_input();
+            let probe = &self.probe;
+            let canary = &self.canary;
+            let missed = self.silent_drop.step(
+                cur_input,
+                || probe.keyboard_down(),
+                || shared.hook_events() > hook_events || canary.events() > canary_events,
+            );
+            if missed {
+                self.unanswered_strikes = self.unanswered_strikes.saturating_add(1);
+            }
         }
         self.last_canary_events = canary_events;
         self.last_hook_events = hook_events;
+        let believed = shared.believed();
         let why = if !self.feed.running() {
             Some(Why::ThreadEnded)
         } else if stalled {
             Some(Why::Stall)
-        } else if self.probe.front_out_of_reach() {
-            // A program of a higher integrity level is in front (an elevated game, an installer): Windows gives the hook none of its
-            // keys, so Alt or the Windows key held there disagrees with the layer while the hook is fine. Counted as a lost hook, a game
-            // where Alt is held now and then installed it again five times within a minute and the layer was off for five minutes,
-            // Alt+Tab with it (FiveM, Discord 2026-12-14).
+        } else if out_of_reach || remote {
+            // A program of a higher integrity level or a remote-desktop client is in front: Windows gives the hook none of its keys
+            // (or the remote session owns them), so Alt or the Windows key held there disagrees with the layer while the hook is
+            // fine. Counted as a lost hook, a game where Alt is held now and then installed it again five times within a minute and
+            // the layer was off for five minutes, Alt+Tab with it (FiveM, Discord 2026-12-14).
             self.watchdog.clear();
             None
-        } else if self.watchdog.step(shared.believed(), actual) {
-            Some(Why::Disagreement)
+        } else if self.watchdog.step(believed, actual) {
+            let missed_press = (actual.win && !believed.win) || (actual.alt && !believed.alt);
+            if !missed_press && self.canary_ok && self.unanswered_strikes == 0 {
+                // Only a release went unseen (in an elevated window, on the secure desktop, or swallowed by an upstream hook),
+                // while our canary confirms the hook chain itself is healthy. Resync the stale belief in-place instead of
+                // reinstalling so we never leapfrog ahead of other `WH_KEYBOARD_LL` applications.
+                if believed.win && !actual.win {
+                    shared.release_stale_win();
+                }
+                if believed.alt && !actual.alt {
+                    let had_chord = shared.chord_held();
+                    shared.close_current_chord();
+                    if had_chord {
+                        (self.deliver)(Posted::Lost);
+                    }
+                }
+                self.watchdog.clear();
+                self.chord_strikes = 0;
+                None
+            } else {
+                Some(Why::Disagreement)
+            }
         } else if self.unanswered_strikes >= 2 {
             Some(Why::Unanswered)
         } else {
             None
         };
         let Some(why) = why else {
-            self.refresh_canary(now);
             return Beat::Fine;
         };
-        // A disagreement while the canary is in and heard nothing the hook missed is a key change that NO hook of ours saw: it went to
-        // a window we get no keys from (an elevated game that had the foreground for a moment, or took it back while Alt was held; the
-        // secure desktop). The hook is fine and only its belief is stale: it is started afresh, but that does not count toward giving
-        // up, or a few Alt+Tabs out of an elevated game turn Alt+Tab and the Windows key off for five minutes.
         let counted = !(why == Why::Disagreement && self.canary_ok && self.unanswered_strikes == 0);
         self.reinstall(why, now, &shared, counted)
     }
@@ -523,18 +565,7 @@ impl<F: KeyFeed> KeyService<F> {
         }
     }
 
-    /// Puts a fresh canary in when it heard nothing for [`CANARY_QUIET_MS`] although the person was at the PC. Mouse input counts as
-    /// well, as the system keeps one stamp for both, so a canary that is fine is replaced now and then; an idle PC is left alone.
-    fn refresh_canary(&mut self, now: u64) {
-        let (heard, input) = self.canary_heard;
-        if !self.canary_ok || now.saturating_sub(heard) < CANARY_QUIET_MS || self.probe.last_input() == input {
-            return;
-        }
-        self.canary.stop();
-        self.start_canary(now);
-    }
-
-    fn start_canary(&mut self, now: u64) {
+    fn start_canary(&mut self) {
         // (without the canary only the fourth check is missing: the hook itself is in place)
         match self.canary.start() {
             Ok(()) => self.canary_ok = true,
@@ -544,7 +575,7 @@ impl<F: KeyFeed> KeyService<F> {
             }
         }
         self.last_canary_events = self.canary.events();
-        self.canary_heard = (now, self.probe.last_input());
+        self.silent_drop.reset();
     }
 
     fn reinstall(&mut self, why: Why, now: u64, shared: &Arc<Shared>, counted: bool) -> Beat {
@@ -601,6 +632,7 @@ impl<F: KeyFeed> KeyService<F> {
         shared.set_chord_held(false);
         let _ = shared.take_reset();
         let _ = shared.take_forget_alt();
+        let _ = shared.take_forget_win();
         shared.set_believed(Tracked { win: l || r, alt: lalt || ralt });
         // every event the hook is called for is counted in the shared state, against the canary's count at the beats
         let counted = shared.clone();
@@ -610,7 +642,7 @@ impl<F: KeyFeed> KeyService<F> {
         }));
         match started {
             Ok(()) => {
-                self.start_canary(now);
+                self.start_canary();
                 self.last_hook_events = shared.hook_events();
                 log::info!("keys: hook installed");
                 Ok(())
@@ -836,10 +868,13 @@ mod tests {
         r.svc.heartbeat(false);
         // Win tap with the Windows-key setting off: nothing
         r.svc.feed_mut().push_raw(VK_LWIN, 0x5B, 0, true);
+        r.probe.set(VK_LWIN, true);
         r.svc.feed_mut().push_raw(VK_LWIN, 0x5B, 0, false);
+        r.probe.set(VK_LWIN, false);
         assert_eq!(r.mask.sent(), 0);
         r.svc.set_wanted(true, true).unwrap();
         r.svc.feed_mut().push_raw(VK_LWIN, 0x5B, 0, true);
+        r.probe.set(VK_LWIN, true);
         r.svc.feed_mut().push_raw(VK_LWIN, 0x5B, 0, false);
         assert_eq!(r.mask.sent(), 1);
         assert_eq!(wait_for(&r.got, 1), vec![Posted::StartTap]);
@@ -958,30 +993,40 @@ mod tests {
     }
 
     #[test]
-    fn alt_let_go_in_a_window_no_hook_of_ours_sees_restarts_the_hook_without_counting_toward_giving_up() {
-        // Alt+Tab out of an elevated game, the game takes the foreground back while Alt is held, Alt comes up there: neither the hook
-        // nor the canary is called for it, and the belief is stale once the front is an ordinary window again. Repeated, that used to
-        // turn the layer off for five minutes.
+    fn alt_or_win_let_go_in_a_window_no_hook_of_ours_sees_resyncs_in_place_without_reinstalling_or_giving_up() {
+        // Alt or Win goes down locally and comes up where neither the hook nor the canary is called (an elevated window, the secure
+        // desktop, or an upstream `WH_KEYBOARD_LL` hook that swallowed the release). Because our canary saw no unanswered keys, the
+        // hook chain is healthy: resyncing the stale belief in-place clears `believed` without tearing down the hook or leapfrogging
+        // ahead of other `WH_KEYBOARD_LL` hooks.
         let mut r = rig();
         r.svc.set_wanted(true, true).unwrap();
         let mut t = 1_000u64 + MIN_GAP_MS;
         for _ in 0..(MAX_REINSTALLS * 3) {
             r.svc.feed_mut().push_raw(VK_LMENU, 0x38, LLKHF_ALTDOWN, true);
+            r.svc.feed_mut().push_raw(VK_LWIN, 0x5B, 0, true);
             r.probe.set(VK_LMENU, true);
+            r.probe.set(VK_LWIN, true);
             t += 250;
             r.clock.set(t);
             assert_eq!(r.svc.heartbeat(false), Beat::Fine);
-            r.probe.set(VK_LMENU, false); // released where no hook of ours was called
+            r.probe.set(VK_LMENU, false);
+            r.probe.set(VK_LWIN, false);
             t += 250;
             r.clock.set(t);
             assert_eq!(r.svc.heartbeat(false), Beat::Fine, "one beat is not yet a verdict");
             t += 250;
             r.clock.set(t);
-            assert_eq!(r.svc.heartbeat(false), Beat::Reinstalled(Why::Disagreement));
-            assert!(!r.svc.shared().unwrap().believed().alt, "the fresh layer starts from the keyboard");
-            t += MIN_GAP_MS;
+            assert_eq!(r.svc.heartbeat(false), Beat::Fine, "resynced in-place without reinstalling");
+            assert_eq!(r.svc.shared().unwrap().believed(), Tracked::default());
+            t += 250;
         }
         assert!(r.svc.installed(), "never gave up");
+        assert_eq!(r.canary.lock().started(), 1, "hook chain order was never disturbed");
+        // Next clean Win tap still opens Start after an in-place Win resync.
+        assert!(!r.svc.feed_mut().push_raw(VK_LWIN, 0x5B, 0, true));
+        r.probe.set(VK_LWIN, true);
+        assert!(r.svc.feed_mut().push_raw(VK_LWIN, 0x5B, 0, false));
+        assert_eq!(r.mask.sent(), 1);
     }
 
     #[test]
@@ -1273,29 +1318,30 @@ mod tests {
     }
 
     #[test]
-    fn a_silent_canary_is_replaced_while_the_pc_is_in_use() {
-        // Windows dropped both hooks: neither count moves while keys are struck, so nothing is noticed until a fresh canary hears
-        // them (issue 6864).
+    fn silent_drop_of_both_hooks_is_detected_from_keyboard_transitions_while_mouse_and_swallowed_keys_never_churn_hooks() {
+        // 1. Mouse movement or keys swallowed by an upstream `WH_KEYBOARD_LL` hook advance `last_input` without setting
+        // `gafAsyncKeyState`: neither the canary nor the main hook may be restarted (which would split or leapfrog the LIFO chain).
         let mut r = rig();
         r.svc.set_wanted(true, true).unwrap();
-        let beat_until = |r: &mut Rig, from: u64, to: u64| {
-            for t in (from..=to).step_by(250) {
-                r.clock.set(t);
-                assert_eq!(r.svc.heartbeat(false), Beat::Fine, "at {t}");
-            }
-        };
-        beat_until(&mut r, 1_250, 1_000 + 2 * CANARY_QUIET_MS);
-        assert_eq!(r.canary.lock().started(), 1, "nobody is at the PC: nothing is replaced");
+        for t in (1_250..=(1_000 + 3 * CANARY_QUIET_MS)).step_by(250) {
+            r.probe.input();
+            r.clock.set(t);
+            assert_eq!(r.svc.heartbeat(false), Beat::Fine, "at {t}");
+        }
+        assert_eq!(r.canary.lock().started(), 1, "canary never churned on mouse or upstream-swallowed input");
+
+        // 2. Windows silently dropped both hooks (#6864): ordinary keys reach `gafAsyncKeyState` while neither hook count moves.
+        let base = 1_000 + 3 * CANARY_QUIET_MS;
+        r.probe.set(0x41, true); // 'A' down
         r.probe.input();
-        let t = 1_250 + 2 * CANARY_QUIET_MS;
-        beat_until(&mut r, t, t);
-        assert_eq!(r.canary.lock().started(), 2, "a fresh canary, the hook itself untouched");
-        r.canary.lock().advance();
-        r.clock.set(t + 250);
-        assert_eq!(r.svc.heartbeat(false), Beat::Fine);
-        r.canary.lock().advance();
-        r.clock.set(t + 500);
+        r.clock.set(base + 250);
+        assert_eq!(r.svc.heartbeat(false), Beat::Fine, "first silent keyboard strike");
+        r.probe.set(0x41, false);
+        r.probe.set(0x42, true); // 'B' down
+        r.probe.input();
+        r.clock.set(base + 500);
         assert_eq!(r.svc.heartbeat(false), Beat::Reinstalled(Why::Unanswered));
+        assert_eq!(r.canary.lock().started(), 2);
     }
 
     #[test]

@@ -987,6 +987,9 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         let same = self.url == url
         // another folder: a rename left open here is over (its cell is reset when reused)
         if !same { renaming = nil }
+        // the same folder with other rows (a copy into it ended, say): the name typed so far goes to its own file,
+        // before another one takes that row. (In an archive a rename goes by the member's name, not the row.)
+        if self.archive == nil { endRename(commit: true) }
         displayedFolder = folder
         self.url = url
         self.archive = archive
@@ -1132,6 +1135,8 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
 
     private func rearrange() {
         guard let folder else { return }
+        // the rows change places: the name typed so far goes to its own file first
+        endRename(commit: true)
         // by item, not name: two search results can share a name (#1975)
         let keep = folder.itemsAt(rows: selectedRows.map { UInt32($0) })
         arrange(folder)
@@ -1446,19 +1451,19 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     func extractArchive(_ archive: ArchiveView, to dest: URL, onlySelected: Bool) {
         let inner = onlySelected ? selectedInner(archive) : []
         let a = archive.archive
-        run { _ = try a.extract(innerPaths: inner, dest: dest.path) } done: { [weak self] in self?.onOpenFolder?(dest) }
+        ArchiveWork.run(String(localized: "Extracting \(archive.place.archive.lastPathComponent) to \(dest.lastPathComponent)"), folder: dest,
+                        { _ = try a.extractWatched(innerPaths: inner, dest: dest.path, watch: $0) },
+                        done: { [weak self] in self?.onOpenFolder?(dest) }, failed: { [weak self] in self?.onError?($0) })
     }
 
     /// "Extract here" for an archive file in a folder: as on Windows, into a new folder named
     /// after it unless everything in it is under one folder already.
     private func extractHere(_ file: URL) {
-        let path = file.path, into = file.deletingLastPathComponent().path
-        run {
-            let target = smartExtractTarget(archive: path, into: into)
-            let a = try Archive.open(path: path, password: nil)
-            _ = try a.extractAll(dest: target[0])
-            return target[1]
-        } done: { [weak self] shown in self?.reloadSelecting([URL(fileURLWithPath: shown).lastPathComponent]) }
+        let into = file.deletingLastPathComponent()
+        ArchiveWork.extract([file], into: into, { u in
+            let target = smartExtractTarget(archive: u.path, into: into.path)
+            return (target[0], URL(fileURLWithPath: target[1]).lastPathComponent)
+        }, done: { [weak self] in self?.reloadSelecting($0) }, failed: { [weak self] in self?.onError?($0) })
     }
 
     /// Asks where to extract, then extracts there.
@@ -1686,14 +1691,8 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     /// "Create archive…": the dialog, then the archive in the background.
     func createArchive(_ urls: [URL]) {
         guard let c = CreateArchiveDialog.ask(for: urls) else { return }
-        run {
-            try compressArchive(
-                sources: urls.map(\.path), dest: c.dest.path, format: c.format, level: c.level, password: c.password, volumeSize: c.volumeSize, dictSize: c.dictSize)
-        } done: { [weak self] made in
-            let u = URL(fileURLWithPath: made)
-            FileUndo.shared.record(.trash([u]), title: String(localized: "Compress"))
-            self?.reloadSelecting([u.lastPathComponent])
-        }
+        ArchiveWork.compress(urls, to: c.dest, format: c.format, level: c.level, password: c.password, volumeSize: c.volumeSize, dictSize: c.dictSize,
+                             done: { [weak self] in self?.reloadSelecting([$0.lastPathComponent]) }, failed: { [weak self] in self?.onError?($0) })
     }
 
     // MARK: rename
@@ -2119,9 +2118,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     }
 
     func emptyTrash() {
-        let all = TrashBin.everything()
-        guard !all.isEmpty, TrashBin.confirmDelete(all, everything: true, in: card.window) else { return }
-        run { try TrashBin.delete(all) } done: { [weak self] in self?.reloadSelecting([]) }
+        TrashBin.empty(window: card.window, failed: { [weak self] in self?.onError?($0) }) { [weak self] in self?.reloadSelecting([]) }
     }
 
     func putBack(_ urls: [URL]) {
@@ -2277,10 +2274,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         // a click on Compress makes the chosen format at once (Settings › Files); the submenu has the rest
         let compressOne: (ArchiveFormat, String) -> Void = { [weak self] format, ext in
             let dest = FileOps.archiveName(for: urls, ext: ext)
-            self?.run { try compress(sources: urls.map(\.path), dest: dest.path, format: format) } done: {
-                FileUndo.shared.record(.trash([dest]), title: String(localized: "Compress"))
-                self?.reloadSelecting([dest.lastPathComponent])
-            }
+            ArchiveWork.compress(urls, to: dest, format: format, done: { self?.reloadSelecting([$0.lastPathComponent]) }, failed: { self?.onError?($0) })
         }
         if let quick = ArchiveKinds.format(AppSettings.quickCompress) {
             b.add(String(localized: "Compress to \(quick.title)"), "archive") { compressOne(quick.format, archiveExtension(format: quick.format)) }
@@ -2322,8 +2316,9 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
 
     /// Extract ▸ for archive files: here, smartly, to a folder of its own, to a place chosen.
     private func extractMenu(_ urls: [URL], _ m: MenuBuilder) {
-        let run = { [weak self] (work: @escaping @Sendable () throws -> [String]) in
-            self?.run(work) { names in
+        guard let here = urls.first?.deletingLastPathComponent() else { return }
+        let extract = { [weak self] (one: @escaping @Sendable (URL) throws -> (dest: String, shown: String)) in
+            ArchiveWork.extract(urls, into: here, one, done: { names in
                 self?.reloadSelecting(names)
                 // Files › Open the folder after extracting
                 guard AppSettings.openAfterExtract, let dir = urls.first?.deletingLastPathComponent() else { return }
@@ -2332,42 +2327,29 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
                     var isDir: ObjCBool = false
                     if FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir), isDir.boolValue { self?.onOpenInNewTab?(u) }
                 }
-            }
+            }, failed: { self?.onError?($0) })
         }
         m.add(String(localized: "Extract here"), "folder-down") {
-            run {
-                try urls.map { u in
-                    _ = try Archive.open(path: u.path, password: nil).extractAll(dest: u.deletingLastPathComponent().path)
-                    return u.lastPathComponent
-                }
-            }
+            extract { u in (u.deletingLastPathComponent().path, u.lastPathComponent) }
         }
         m.add(String(localized: "Extract smartly"), "zap") {
-            run {
-                try urls.map { u in
-                    let target = smartExtractTarget(archive: u.path, into: u.deletingLastPathComponent().path)
-                    _ = try Archive.open(path: u.path, password: nil).extractAll(dest: target[0])
-                    return URL(fileURLWithPath: target[1]).lastPathComponent
-                }
+            extract { u in
+                let target = smartExtractTarget(archive: u.path, into: u.deletingLastPathComponent().path)
+                return (target[0], URL(fileURLWithPath: target[1]).lastPathComponent)
             }
         }
         let own = urls.count == 1
             ? String(localized: "Extract to folder: \(urls[0].deletingPathExtension().lastPathComponent)/")
             : String(localized: "Extract each to its own folder")
         m.add(own, "folder-input") {
-            run {
-                try urls.map { u in
-                    let dest = FileOps.unique(u.deletingPathExtension().lastPathComponent, ext: "", in: u.deletingLastPathComponent())
-                    _ = try Archive.open(path: u.path, password: nil).extractAll(dest: dest.path)
-                    return dest.lastPathComponent
-                }
+            extract { u in
+                let dest = FileOps.unique(u.deletingPathExtension().lastPathComponent, ext: "", in: u.deletingLastPathComponent())
+                return (dest.path, dest.lastPathComponent)
             }
         }
         m.add(String(localized: "Extract to…"), "folder-search") { [weak self] in
             self?.chooseAndExtract { dest in
-                self?.run {
-                    for u in urls { _ = try Archive.open(path: u.path, password: nil).extractAll(dest: dest.path) }
-                } done: { self?.onOpenFolder?(dest) }
+                ArchiveWork.extract(urls, into: dest, { _ in (dest.path, "") }, done: { _ in self?.onOpenFolder?(dest) }, failed: { self?.onError?($0) })
             }
         }
     }

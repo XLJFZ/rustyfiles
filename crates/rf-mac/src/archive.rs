@@ -39,6 +39,15 @@ pub trait LeftOutListener: Send + Sync {
     fn links_left_out(&self, place: String, count: u64);
 }
 
+/// Follows an archive while it is made or extracted: its card's progress and its Stop. Implemented in
+/// Swift, called from the thread that does the work (and, for `stopped`, the ones that help it).
+#[uniffi::export(with_foreign)]
+pub trait ArchiveWatch: Send + Sync {
+    fn progress(&self, done: u64, total: u64);
+    /// Asked all the time; once it is true the work ends with an error.
+    fn stopped(&self) -> bool;
+}
+
 static LEFT_OUT: std::sync::RwLock<Option<Arc<dyn LeftOutListener>>> = std::sync::RwLock::new(None);
 
 #[uniffi::export]
@@ -146,6 +155,12 @@ impl Archive {
         self.extract_max(inner_paths, dest, Some((1 << 30) + (64 << 20)))
     }
 
+    /// [`Self::extract`] (everything when `inner_paths` is empty), followed by `watch`. Stopped, what is
+    /// whole by then stays, as on Windows; a file cut short does not.
+    pub fn extract_watched(&self, inner_paths: Vec<String>, dest: String, watch: Arc<dyn ArchiveWatch>) -> Result<u64, ArchiveError> {
+        self.extract_into(inner_paths, dest, None, &mut |p| watch.progress(p.done_bytes, p.total_bytes), &|| watch.stopped())
+    }
+
     /// Everything into `dest` (created if missing).
     pub fn extract_all(&self, dest: String) -> Result<u64, ArchiveError> {
         self.extract(Vec::new(), dest)
@@ -188,9 +203,15 @@ impl Archive {
 
 impl Archive {
     fn extract_max(&self, inner_paths: Vec<String>, dest: String, max_bytes: Option<u64>) -> Result<u64, ArchiveError> {
+        self.extract_into(inner_paths, dest, max_bytes, &mut |_| {}, &|| false)
+    }
+
+    fn extract_into(
+        &self, inner_paths: Vec<String>, dest: String, max_bytes: Option<u64>, progress: &mut dyn FnMut(rf_archive::Progress), stopped: &dyn Fn() -> bool,
+    ) -> Result<u64, ArchiveError> {
         let only = inner_paths.iter().map(|p| norm(p)).collect();
         let opts = rf_archive::Options { password: self.password.clone(), only, max_bytes, ..Default::default() };
-        let stats = rf_archive::extract_with(&self.path, Path::new(&dest), &opts, &mut |_| {}, &|| false)
+        let stats = rf_archive::extract_with(&self.path, Path::new(&dest), &opts, progress, stopped)
             .map_err(ArchiveError::from_anyhow)?;
         // (without an error, opening or copying the selection would do nothing and not say so)
         if !opts.only.is_empty() && stats.files + stats.dirs == 0 {
@@ -435,8 +456,10 @@ pub fn archive_encrypts(format: ArchiveFormat) -> bool {
 
 /// "Create archive…" (ctx_menu.rs `create_archive_dialog`): any format at `level` 0-9, with a
 /// password (zip, 7z, RAR), split into parts of `volume_size` bytes (not RAR), and 7z's
-/// dictionary size. Returns the path made (the name may have been taken). Blocks.
+/// dictionary size. Returns the path made (the name may have been taken). Blocks. `watch` follows
+/// it; stopped, it leaves nothing behind.
 #[uniffi::export]
+#[allow(clippy::too_many_arguments)]
 pub fn compress_archive(
     sources: Vec<String>,
     dest: String,
@@ -445,15 +468,22 @@ pub fn compress_archive(
     password: Option<String>,
     volume_size: Option<u64>,
     dict_size: Option<u64>,
+    watch: Option<Arc<dyn ArchiveWatch>>,
 ) -> Result<String, ArchiveError> {
     let sources: Vec<PathBuf> = sources.into_iter().map(PathBuf::from).collect();
     let dest = Path::new(&dest);
+    let progress = &mut |p: rf_archive::Progress| {
+        if let Some(w) = &watch {
+            w.progress(p.done_bytes, p.total_bytes)
+        }
+    };
+    let stopped = &|| watch.as_ref().is_some_and(|w| w.stopped());
     let result = match format.core() {
         Some(f) => {
             let opts = rf_archive::CompressOptions { password, dict_size, volume_size };
-            rf_archive::compress_with(&sources, dest, f, level, &opts, &mut |_| {}, &|| false)
+            rf_archive::compress_with(&sources, dest, f, level, &opts, progress, stopped)
         }
-        None => rf_archive::compress_rar(&sources, dest, level, password.as_deref(), &mut |_| {}, &|| false),
+        None => rf_archive::compress_rar(&sources, dest, level, password.as_deref(), progress, stopped),
     };
     result.map(|s| s.path.display().to_string()).map_err(ArchiveError::from_anyhow)
 }
@@ -483,6 +513,57 @@ pub fn can_make_rar() -> bool {
 #[cfg(test)]
 mod create_tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// Says stop once more than `limit` bytes are done.
+    struct Watch {
+        limit: u64,
+        done: AtomicU64,
+    }
+    impl ArchiveWatch for Watch {
+        fn progress(&self, done: u64, _total: u64) {
+            self.done.fetch_max(done, Relaxed);
+        }
+        fn stopped(&self) -> bool {
+            self.done.load(Relaxed) > self.limit
+        }
+    }
+
+    #[test]
+    fn a_watched_archive_tells_its_progress_and_stops() {
+        const SIZE: usize = 3_000_000;
+        let d = std::env::temp_dir().join(format!("rf-mac-watched-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        for i in 0..12 {
+            std::fs::write(d.join(format!("src/{i}.bin")), vec![i as u8; SIZE]).unwrap();
+        }
+        let src = vec![d.join("src").display().to_string()];
+        let to = |n: &str| d.join(n).display().to_string();
+        let watch = |limit| Arc::new(Watch { limit, done: AtomicU64::new(0) });
+        let pack = |n: &str, f, w: Arc<Watch>| compress_archive(src.clone(), to(n), f, 5, None, None, None, Some(w));
+        let all = 12 * SIZE as u64;
+
+        let w = watch(u64::MAX);
+        let zip = pack("x.zip", ArchiveFormat::Zip, w.clone()).unwrap();
+        assert_eq!(w.done.load(Relaxed), all);
+        for (name, f) in [("s.zip", ArchiveFormat::Zip), ("s.7z", ArchiveFormat::SevenZ), ("s.tar.zst", ArchiveFormat::TarZst)] {
+            assert!(pack(name, f, watch(SIZE as u64)).is_err(), "{name} stops");
+        }
+        let left: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name()).filter(|n| n != "src" && n != "x.zip").collect();
+        assert!(left.is_empty(), "a stopped archive leaves nothing: {left:?}");
+
+        let a = Archive::open(zip, None).unwrap();
+        let w = watch(u64::MAX);
+        assert_eq!(a.extract_watched(Vec::new(), to("whole"), w.clone()).unwrap(), 12);
+        assert_eq!(w.done.load(Relaxed), all);
+        // (a tar is read in one pass, so it is always stopped at the same place; a small ZIP may be out before Stop is asked about)
+        let tar = Archive::open(pack("x.tar", ArchiveFormat::Tar, watch(u64::MAX)).unwrap(), None).unwrap();
+        assert!(tar.extract_watched(Vec::new(), to("part"), watch(2 * SIZE as u64)).is_err());
+        let sizes: Vec<u64> = std::fs::read_dir(d.join("part/src")).unwrap().flatten().map(|e| e.metadata().unwrap().len()).collect();
+        assert!((1..12).contains(&sizes.len()) && sizes.iter().all(|s| *s == SIZE as u64), "only whole files stay: {sizes:?}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn create_archive_makes_tar_zst_and_a_locked_zip() {
@@ -492,9 +573,9 @@ mod create_tests {
         std::fs::write(d.join("src/a.txt"), b"hello").unwrap();
         let src = vec![d.join("src").display().to_string()];
         assert_eq!(archive_extension(ArchiveFormat::TarZst), "tar.zst");
-        let made = compress_archive(src.clone(), d.join("x.tar.zst").display().to_string(), ArchiveFormat::TarZst, 9, None, None, None).unwrap();
+        let made = compress_archive(src.clone(), d.join("x.tar.zst").display().to_string(), ArchiveFormat::TarZst, 9, None, None, None, None).unwrap();
         assert!(Archive::open(made, None).unwrap().has_folder("src".into()));
-        let locked = compress_archive(src, d.join("l.zip").display().to_string(), ArchiveFormat::Zip, 5, Some("pw".into()), None, None).unwrap();
+        let locked = compress_archive(src, d.join("l.zip").display().to_string(), ArchiveFormat::Zip, 5, Some("pw".into()), None, None, None).unwrap();
         let a = Archive::open(locked, Some("pw".into())).unwrap();
         let out = d.join("out");
         assert_eq!(a.extract(vec!["src/a.txt".into()], out.display().to_string()).unwrap(), 1);

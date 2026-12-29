@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 
-use crate::doc::{Block, Document, Image, Span};
+use crate::doc::{Block, Document, Image, Level, Span};
 use crate::text::decode_entities;
 
 /// The most one entry of a container is read as (a bomb of a file does not fill the memory).
@@ -157,7 +157,7 @@ fn merge_spans(spans: Vec<Span>) -> Vec<Span> {
             continue;
         }
         match out.last_mut() {
-            Some(l) if l.bold == s.bold && l.italic == s.italic && l.code == s.code && l.link == s.link && l.text != "\n" && s.text != "\n" => l.text.push_str(&s.text),
+            Some(l) if l.bold == s.bold && l.italic == s.italic && l.code == s.code && l.strike == s.strike && l.level == s.level && l.link == s.link && l.text != "\n" && s.text != "\n" => l.text.push_str(&s.text),
             _ => out.push(s),
         }
     }
@@ -510,12 +510,14 @@ struct Style {
     bold: bool,
     italic: bool,
     code: bool,
+    strike: bool,
+    level: Level,
     link: Option<String>,
 }
 
 impl Style {
     fn span(&self, text: &str) -> Span {
-        Span { text: text.to_string(), bold: self.bold, italic: self.italic, code: self.code, link: self.link.clone() }
+        Span { text: text.to_string(), bold: self.bold, italic: self.italic, code: self.code, strike: self.strike, level: self.level, link: self.link.clone() }
     }
 }
 
@@ -530,7 +532,7 @@ fn md_inline(nodes: &[markdown::mdast::Node], style: &mut Style, cx: &mut MdCx) 
             Node::Break(_) => out.push(Span::line_break()),
             Node::Emphasis(e) => out.extend(md_inline(&e.children, &mut Style { italic: true, ..style.clone() }, cx)),
             Node::Strong(s) => out.extend(md_inline(&s.children, &mut Style { bold: true, ..style.clone() }, cx)),
-            Node::Delete(d) => out.extend(md_inline(&d.children, &mut style.clone(), cx)),
+            Node::Delete(d) => out.extend(md_inline(&d.children, &mut Style { strike: true, ..style.clone() }, cx)),
             Node::Link(l) => {
                 let link = (!l.url.is_empty()).then(|| l.url.clone());
                 out.extend(md_inline(&l.children, &mut Style { link, ..style.clone() }, cx));
@@ -559,6 +561,10 @@ fn md_inline(nodes: &[markdown::mdast::Node], style: &mut Style, cx: &mut MdCx) 
                     "b" | "strong" => style.bold = !closing,
                     "i" | "em" => style.italic = !closing,
                     "code" | "kbd" | "tt" => style.code = !closing,
+                    "s" | "strike" | "del" => style.strike = !closing,
+                    "sup" | "sub" if closing => style.level = Level::Line,
+                    "sup" => style.level = Level::Above,
+                    "sub" => style.level = Level::Below,
                     _ => {}
                 }
             }
@@ -1030,6 +1036,9 @@ fn html_run(nodes: &[Node], out: &mut Vec<Block>, cur: &mut Vec<Span>, style: &S
                 "b" | "strong" => s.bold = true,
                 "i" | "em" | "cite" | "var" | "dfn" => s.italic = true,
                 "code" | "kbd" | "samp" | "tt" => s.code = true,
+                "s" | "strike" | "del" => s.strike = true,
+                "sup" => s.level = Level::Above,
+                "sub" => s.level = Level::Below,
                 "a" => {
                     // (a link to another chapter names a file inside the book, which the new file is not beside)
                     let inside = |h: &str| matches!(cx.pictures, Pictures::Zip { .. }) && !h.split(['/', '?', '#']).next().unwrap_or("").contains(':');
@@ -1553,6 +1562,12 @@ fn docx_runs(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Spa
                     let on = |name: &str| rpr.children().find(|c| is_el(*c, name)).is_some_and(|c| !matches!(attr(c, "val"), Some("0" | "false" | "off")));
                     s.bold |= on("b");
                     s.italic |= on("i");
+                    s.strike |= on("strike") || on("dstrike");
+                    match rpr.children().find(|c| is_el(*c, "vertAlign")).and_then(|c| attr(c, "val")) {
+                        Some("superscript") => s.level = Level::Above,
+                        Some("subscript") => s.level = Level::Below,
+                        _ => {}
+                    }
                     hidden = on("vanish");
                     if let Some(f) = rpr.children().find(|c| is_el(*c, "rFonts")) {
                         let font = attr(f, "ascii").unwrap_or("").to_ascii_lowercase();
@@ -1635,6 +1650,19 @@ fn docx_runs(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Spa
                     }
                 }
                 docx_runs(target, style, spans, images, cx);
+            }
+            // (one that stands on a line of its own on the page does here too)
+            "oMath" | "oMathPara" => {
+                let own_line = n.tag_name().name() == "oMathPara";
+                // (Word has the break beside such an equation in the file already)
+                let end_line = |spans: &mut Vec<Span>| {
+                    if own_line && spans.last().is_some_and(|s| s.text != "\n") {
+                        spans.push(Span::line_break());
+                    }
+                };
+                end_line(spans);
+                spans.extend(crate::equation::equation_spans(n, &style.span("")));
+                end_line(spans);
             }
             _ => {}
         }
@@ -1794,7 +1822,7 @@ pub fn epub(bytes: &[u8]) -> anyhow::Result<Document> {
 struct OdtCx {
     zip: Zip,
     /// text style name → (bold, italic, code)
-    text_styles: HashMap<String, (bool, bool, bool)>,
+    text_styles: HashMap<String, (bool, bool, bool, bool, Level)>,
     /// paragraph style names that are code
     code_styles: Vec<String>,
     /// (list style name, level from 1) → ordered
@@ -1825,13 +1853,25 @@ pub fn odt(bytes: &[u8]) -> anyhow::Result<Document> {
             let props = st.children().find(|c| is_el(*c, "text-properties"));
             let bold = props.and_then(|p| attr(p, "font-weight")).is_some_and(|v| v == "bold" || v.parse::<u32>().is_ok_and(|w| w >= 600));
             let italic = props.and_then(|p| attr(p, "font-style")).is_some_and(|v| v == "italic" || v == "oblique");
+            let strike = props.and_then(|p| attr(p, "text-line-through-style")).is_some_and(|v| v != "none");
+            // (`super 58%`, `sub 58%`, or how far as a percentage: `33% 58%`, `-33% 58%`, and `0% 100%` for on the line)
+            let level = match props.and_then(|p| attr(p, "text-position")).and_then(|v| v.split_whitespace().next()) {
+                Some("super") => Level::Above,
+                Some("sub") => Level::Below,
+                Some(v) => match v.trim_end_matches('%').parse::<f32>() {
+                    Ok(p) if p > 0.0 => Level::Above,
+                    Ok(p) if p < 0.0 => Level::Below,
+                    _ => Level::Line,
+                },
+                None => Level::Line,
+            };
             let font = props.and_then(|p| attr(p, "font-name")).unwrap_or("").to_ascii_lowercase();
             let code = font.contains("mono") || font.contains("courier") || font.contains("consolas");
             let lname = name.to_ascii_lowercase();
             if attr(st, "family") == Some("paragraph") && (code || lname.contains("preformatted") || lname.contains("source")) {
                 cx.code_styles.push(name.clone());
             }
-            cx.text_styles.insert(name, (bold, italic, code));
+            cx.text_styles.insert(name, (bold, italic, code, strike, level));
         }
         for ls in d.descendants().filter(|n| is_el(*n, "list-style")) {
             let name = attr(ls, "name").unwrap_or("").to_string();
@@ -1971,10 +2011,14 @@ fn odt_inline(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Sp
         match n.tag_name().name() {
             "span" => {
                 let mut s = style.clone();
-                if let Some(&(b, i, c)) = attr(n, "style-name").and_then(|name| cx.text_styles.get(name)) {
+                if let Some(&(b, i, c, x, level)) = attr(n, "style-name").and_then(|name| cx.text_styles.get(name)) {
                     s.bold |= b;
                     s.italic |= i;
                     s.code |= c;
+                    s.strike |= x;
+                    if level != Level::Line {
+                        s.level = level;
+                    }
                 }
                 odt_inline(n, &s, spans, images, cx);
             }
@@ -2022,6 +2066,30 @@ mod tests {
         write!(z, "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>{}</w:body></w:document>", "<w:p><w:r><w:t>shown</w:t></w:r><w:r><w:rPr><w:vanish/></w:rPr><w:t> secret</w:t><w:tab/></w:r><w:r><w:rPr><w:vanish w:val=\"0\"/></w:rPr><w:t> too</w:t></w:r></w:p>").unwrap();
         let d = docx(&z.finish().unwrap().into_inner()).unwrap();
         assert!(matches!(&d.blocks[..], [Block::Para(s)] if spans_text(s) == "shown too"), "{:?}", d.blocks);
+    }
+
+    #[test]
+    fn the_equations_of_a_word_file_are_read_where_they_stand() {
+        use std::io::Write as _;
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        z.start_file("word/document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        let run = |t: &str| format!("<w:r><w:t xml:space=\"preserve\">{t}</w:t></w:r>");
+        let math = "<m:oMath><m:r><m:t>E=m</m:t></m:r><m:sSup><m:e><m:r><m:t>c</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:oMath>";
+        let body = format!(
+            "<w:p>{}{math}{}</w:p><w:p><m:oMathPara>{math}{math}</m:oMathPara></w:p><w:p>{}<m:oMathPara>{math}</m:oMathPara>{}</w:p><w:p>{}<w:r><w:br/></w:r><m:oMathPara>{}</m:oMathPara>{}</w:p><w:tbl><w:tr><w:tc><w:p>{math}</w:p></w:tc></w:tr></w:tbl>",
+            run("so "),
+            run(" holds"),
+            run("over"),
+            run("under"),
+            run("a"),
+            math.replace("</m:oMath>", "<m:r><w:br/></m:r></m:oMath>"),
+            run("b")
+        );
+        write!(z, "<w:document xmlns:w=\"w\" xmlns:m=\"m\"><w:body>{body}</w:body></w:document>").unwrap();
+        let d = docx(&z.finish().unwrap().into_inner()).unwrap();
+        let text = crate::doc_write::txt(&d, &mut Vec::new());
+        assert_eq!(text, "so E=mc² holds\n\nE=mc²\nE=mc²\n\nover\nE=mc²\nunder\n\na\nE=mc²\nb\n\nE=mc²\n");
+        assert!(matches!(&d.blocks[0], Block::Para(s) if s[1].text == "2" && s[1].level == Level::Above), "{:?}", d.blocks);
     }
 
     #[test]

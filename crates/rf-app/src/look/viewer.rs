@@ -139,6 +139,11 @@ pub trait Viewer: 'static {
     /// How far down the window its open "More" menu reaches (0 when closed), told before each `render`. For a viewer that shows its
     /// content in a window of its own, which would cover the menu.
     fn menu_reaches(&mut self, _bottom: Pixels, _cx: &mut App) {}
+    /// The plain keys (no Ctrl, Alt, Shift) this viewer does something with now, by GPUI's names: [`Viewer::on_key`] gets them, also from
+    /// the list the preview was opened from when that is switched on (`look_keys_from_list`). Asked at every draw: keep it cheap.
+    fn keys(&self, _cx: &App) -> Vec<&'static str> {
+        Vec::new()
+    }
     /// Pencerenin işlemediği (değiştiricili) tuşlar; işlendiyse true.
     fn on_key(&mut self, _key: &str, _mods: &Modifiers, _window: &mut Window, _cx: &mut App) -> bool {
         false

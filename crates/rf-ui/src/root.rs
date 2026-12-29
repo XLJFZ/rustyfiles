@@ -5,7 +5,7 @@ use gpui::{
     AnyView, AnyWindowHandle, App, AppContext, Bounds, Context, Div, Entity, InteractiveElement, IntoElement,
     KeyBinding, KeyContext, Keystroke, ParentElement, Pixels, Point, Render, Styled, Window, WindowOptions, div,
 };
-use crate::Theme;
+use crate::{Theme, wheel_pan};
 
 #[cfg(any(target_os = "linux", test))]
 mod frame;
@@ -39,6 +39,8 @@ fn is_tab(key: &Keystroke) -> bool {
 
 struct Root {
     view: AnyView,
+    /// The wheel held to move what is under the pointer.
+    hand: wheel_pan::Hand,
     /// The part of the surface that takes the pointer, as last given to the compositor (`None`: all of it).
     #[cfg(any(target_os = "linux", test))]
     input: Option<Bounds<Pixels>>,
@@ -57,6 +59,7 @@ pub fn open<V: Render>(
         content = Some(view.clone());
         cx.new(|_| Root {
             view: view.into(),
+            hand: Default::default(),
             #[cfg(any(target_os = "linux", test))]
             input: None,
         })
@@ -114,7 +117,7 @@ impl Root {
 impl Render for Root {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<Theme>();
-        let surface = surface(theme).child(self.view.clone());
+        let surface = surface(theme).children(wheel_pan::layer(&self.hand)).child(self.view.clone());
         #[cfg(any(target_os = "linux", test))]
         if let gpui::Decorations::Client { tiling } = _window.window_decorations() {
             // The outer edge has no window fill under its translucent stroke.

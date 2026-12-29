@@ -144,6 +144,16 @@ impl Mods {
     pub fn ctrl(&self) -> bool {
         self.lctrl || self.rctrl
     }
+
+    pub fn clear_shift(&mut self) {
+        self.lshift = false;
+        self.rshift = false;
+    }
+
+    pub fn clear_ctrl(&mut self) {
+        self.lctrl = false;
+        self.rctrl = false;
+    }
 }
 
 /// A hook event as the chord wants it: `vk`, `scan` and `flags` from the `KBDLLHOOKSTRUCT`, `down` from the message
@@ -278,6 +288,13 @@ pub(crate) fn is_tracked_late(vk: u32, flags: u32) -> bool {
     !own_mask && matches!(vk, VK_LMENU | VK_RMENU | VK_MENU | 0x5B | 0x5C)
 }
 
+/// Whether an event arriving while the callback is busy (re-entered during `SendInput` of the mask key) must be deferred and
+/// replayed to the layer afterwards: all tracked keys (`is_tracked_late`), plus any physical key release so a quick shortcut key-up
+/// (such as `D` up on a fast `Win+D`) is not dropped and left stuck in the layer's swallowed-key tracking.
+pub(crate) fn is_deferred_late(vk: u32, flags: u32, down: bool) -> bool {
+    is_tracked_late(vk, flags) || (!down && flags & LLKHF_INJECTED == 0)
+}
+
 unsafe extern "system" fn hook_proc(code: i32, wp: windows::Win32::Foundation::WPARAM, lp: windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::Foundation::LRESULT;
     use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, KBDLLHOOKSTRUCT, WM_KEYDOWN, WM_SYSKEYDOWN};
@@ -321,7 +338,7 @@ unsafe extern "system" fn hook_proc(code: i32, wp: windows::Win32::Foundation::W
                 // the watchdog read that as a lost hook and installed it again, five times in a minute, and the layer was off for five
                 // minutes (Discord, 1.3.0-beta.1). Our own mask key still passes untouched; a Windows key or Alt event is kept and
                 // told to the layer when the callback is done.
-                if is_tracked_late(raw.vk, raw.flags) {
+                if is_deferred_late(raw.vk, raw.flags, raw.down) {
                     DEFERRED.with(|d| d.borrow_mut().push(raw));
                 }
                 false
@@ -630,6 +647,27 @@ mod tests {
         }
         assert!(!is_tracked_late(0xE8, LLKHF_INJECTED), "the mask key is ours");
         assert!(!is_tracked_late(VK_TAB, 0));
+    }
+
+    #[test]
+    fn physical_key_releases_during_send_input_reentry_are_deferred_but_presses_and_mask_keys_are_not() {
+        // Physical release of a shortcut key (for example D up during Win+D mask SendInput) is deferred so combo_down clears.
+        assert!(is_deferred_late(0x44 /* D */, 0, false));
+        assert!(is_deferred_late(VK_TAB, 0, false));
+        // Physical press of a non-tracked key is not deferred (it already passed to the system).
+        assert!(!is_deferred_late(0x44 /* D */, 0, true));
+        // Synthetic non-tracked releases (IME / remote input) are not deferred so they cannot clear physical tracking.
+        assert!(!is_deferred_late(0x44 /* D */, LLKHF_INJECTED, false));
+        // Our own mask key is never deferred, press or release.
+        assert!(!is_deferred_late(0xE8, LLKHF_INJECTED, true));
+        assert!(!is_deferred_late(0xE8, LLKHF_INJECTED, false));
+        // Tracked keys (Win / Alt) are still deferred on both press and release, physical or injected.
+        for vk in [VK_LMENU, VK_RMENU, VK_MENU, 0x5B, 0x5C] {
+            assert!(is_deferred_late(vk, 0, true), "{vk:#x} down");
+            assert!(is_deferred_late(vk, 0, false), "{vk:#x} up");
+            assert!(is_deferred_late(vk, LLKHF_INJECTED, true), "{vk:#x} inj down");
+            assert!(is_deferred_late(vk, LLKHF_INJECTED, false), "{vk:#x} inj up");
+        }
     }
 
     #[test]

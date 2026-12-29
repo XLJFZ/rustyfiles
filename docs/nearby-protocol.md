@@ -35,8 +35,9 @@ QUIC (RFC 9000) with TLS 1.3, ALPN `rustyfiles-nearby/1`. Mutual TLS: both sides
 signatures are verified normally; the certificates themselves are not chained to any root. What a certificate is worth is decided by
 its fingerprint (trusted list) or by the user (an offer, a pairing code).
 
-One connection per transfer or pairing. The connecting side opens one bidirectional **control stream** and speaks first. Messages
+One connection per transfer, pairing or speed test. The connecting side opens one bidirectional **control stream** and speaks first. Messages
 on the control stream are **frames**: a 4-byte big-endian length, then that many bytes of UTF-8 JSON (at most 64 MiB).
+For an untrusted peer the first frame (Hello) has a smaller limit of 8 MiB.
 
 ### Hello (client → server, first frame)
 
@@ -47,7 +48,7 @@ on the control stream are **frames**: a 4-byte big-endian length, then that many
     { "path": "App.app/Contents/Frameworks/Lib", "size": 0, "dir": false, "link": "Versions/Current/Lib" } ] } }
 ```
 
-`purpose.kind` is `send` (with `items`) or `pair`. The server closes the connection when `proto` differs or when `id` does not
+`purpose.kind` is `send` (with `items`), `pair` or `speed`. The server closes the connection when `proto` differs or when `id` does not
 match the client certificate.
 
 `items` lists every regular file, every **empty** folder (`dir: true`, `size: 0`) and every symbolic link (`link`: its target as

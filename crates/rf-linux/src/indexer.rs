@@ -36,6 +36,7 @@ pub fn network_roots() -> Vec<PathBuf> { Vec::new() }
 pub fn roots_for_letters(_letters: &[String]) -> Vec<PathBuf> { Vec::new() }
 pub fn entries_so_far() -> Vec<(PathBuf, usize)> { Vec::new() }
 pub fn release_drive(_letter: char) -> usize { 0 }
+pub fn wake() {}
 
 // Pass one literal word to Baloo. Its query operators and glob syntax differ
 // from RustyFiles, so check the full expression again using the normal matcher.

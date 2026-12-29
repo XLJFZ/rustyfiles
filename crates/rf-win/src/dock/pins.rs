@@ -498,7 +498,9 @@ fn pinned_from_link(path: &Path, name: &str, f: &LinkFacts, fate: &Fate) -> Pinn
     };
     // an icon of its own: another file, or another icon of the same program than its first (a file the shortcut names that does
     // not exist is not one: the program's own icon is the best left)
-    let icon_there = !f.icon_file.is_empty() && Path::new(&f.icon_file).exists();
+    // (nor is one on another computer looked for: `folder_custom::icon_on_another_computer`)
+    let icon_file = Path::new(&f.icon_file);
+    let icon_there = !f.icon_file.is_empty() && !crate::folder_custom::icon_on_another_computer(icon_file, None) && icon_file.exists();
     let own_icon = icon_there && (f.icon_index != 0 || !f.icon_file.eq_ignore_ascii_case(&f.target.to_string_lossy()));
     let icon = if let Some(id) = packaged_id {
         IconSource::Packaged(id.to_string())
@@ -914,6 +916,19 @@ mod tests {
         // Task Manager's expanded location exists
         let tm = LinkFacts { target: PathBuf::from(r"C:\WINDOWS\system32\taskmgr.exe"), icon_file: r"C:\WINDOWS\system32\Taskmgr.exe".into(), icon_index: -30651, ..Default::default() };
         assert_eq!(fate_of(&tm, &FakeDisk::with(&[r"C:\WINDOWS\system32\taskmgr.exe"])), Fate::Alive);
+    }
+
+    #[test]
+    fn an_icon_file_on_another_computer_is_not_looked_for() {
+        // `\\.\C:\...` is there on this disk and is refused by the same rule as a share, so the test needs no network
+        let target = r"C:\Windows\System32\notepad.exe";
+        for (icon, taken) in [(r"C:\Windows\System32\shell32.dll", true), (r"\\.\C:\Windows\System32\shell32.dll", false)] {
+            assert!(Path::new(icon).exists(), "{icon}");
+            let f = LinkFacts { target: PathBuf::from(target), icon_file: icon.into(), icon_index: 3, ..Default::default() };
+            let p = pinned_from_link(Path::new(r"C:\pins\n.lnk"), "N", &f, &Fate::Alive);
+            let own = IconSource::Resource { file: PathBuf::from(icon), index: 3 };
+            assert_eq!(p.icon, if taken { own } else { IconSource::File(PathBuf::from(target)) });
+        }
     }
 
     #[test]

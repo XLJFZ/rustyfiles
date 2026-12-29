@@ -104,7 +104,7 @@ impl DevicePreview {
 
 impl Workspace {
     fn device_key(&self, cx: &App) -> Option<(Key, rf_core::Entry)> {
-        let view = self.active_tab();
+        let view = self.bars_pane(cx);
         let (parsing, size, entry) = view.read(cx).device_file()?;
         Some((Key { view: view.entity_id().as_u64(), parsing, size, modified: entry.modified_ms }, entry))
     }

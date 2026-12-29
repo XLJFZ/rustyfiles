@@ -117,6 +117,8 @@ pub enum Row {
     /// The dock's quick switches, ticked while on: hide it until the pointer comes, keep the icons where they are (no drag moves
     /// them), the apps' names under their icons.
     AutoHide,
+    /// This screen's dock stays shown while auto-hide is on.
+    ShownHere,
     LockIcons,
     Labels,
     /// How much the icons grow under the pointer: the one chosen is ticked.
@@ -336,6 +338,16 @@ pub fn ime_items(modes: bool, tools: usize, switch: bool) -> Vec<Item> {
 
 // ---------------------------------------------------------------- opening and closing
 
+/// For a folder opened from the menu: the screen of the dock the menu stands on (`open_here`).
+fn here(cx: &App) -> Option<super::open_here::Wish> {
+    super::open_here::wish_place(cx.try_global::<MenuHost>()?.mon?, cx)
+}
+
+/// The settings key of the screen the menu was opened on.
+fn here_key(cx: &App) -> Option<String> {
+    host::screen_key(cx.try_global::<MenuHost>()?.mon?, cx)
+}
+
 /// What a right click asks for.
 pub struct MenuRequest {
     /// The island that was clicked (the menu stands above its glass).
@@ -490,6 +502,12 @@ fn open_now(req: MenuRequest, cx: &mut App) {
     // (the tip of what was clicked would lie over the menu)
     super::tray_tip::dismiss(cx);
     let mut items = items(req.spot, req.kind == host::Kind::Right, req.mon.is_home(), &req.offered, req.tray);
+    // (the per-screen choice means something only while auto-hide is on)
+    if cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_autohide)
+        && let Some(at) = items.iter().position(|i| *i == Item::Row(Row::AutoHide))
+    {
+        items.insert(at + 1, Item::Row(Row::ShownHere));
+    }
     if req.spot == Spot::Glass && rf_win::engine_guard::shell_present() {
         items.push(Item::Row(Row::Quit));
     }
@@ -754,6 +772,19 @@ impl MenuView {
             Row::TrayTwoRows => crate::settings::update(cx, |st| st.dock_tray_two_rows = !st.dock_tray_two_rows),
             Row::TrayAllIcons => crate::settings::update(cx, |st| st.dock_tray_all_icons = !st.dock_tray_all_icons),
             Row::AutoHide => crate::settings::update(cx, |st| st.dock_autohide = !st.dock_autohide),
+            Row::ShownHere => {
+                if let Some(key) = here_key(cx) {
+                    crate::settings::update(cx, move |st| {
+                        let list = &mut st.dock_autohide_shown_on;
+                        match list.iter().position(|n| *n == key) {
+                            Some(i) => {
+                                list.remove(i);
+                            }
+                            None => list.push(key),
+                        }
+                    });
+                }
+            }
             Row::LockIcons => crate::settings::update(cx, |st| st.dock_lock_icons = !st.dock_lock_icons),
             Row::Labels => crate::settings::update(cx, |st| st.dock_labels = !st.dock_labels),
             Row::Magnify(m) => crate::settings::update(cx, move |st| st.dock_magnify = m),
@@ -765,7 +796,7 @@ impl MenuView {
             Row::MoreKeyboard => super::panel_parts::open_uri(Page::Language.uri()),
             Row::OpenBin => {
                 rf_win::look::win::allow_any_foreground();
-                super::actions::open_place(rf_win::dock::Place::RecycleBin);
+                super::actions::open_place(rf_win::dock::Place::RecycleBin, here(cx));
             }
             Row::RestoreLastDeleted => super::actions::restore_last_deleted(),
             Row::EmptyBin => {
@@ -775,7 +806,7 @@ impl MenuView {
             }
             Row::OpenDownloads => {
                 rf_win::look::win::allow_any_foreground();
-                super::actions::open_place(rf_win::dock::Place::Downloads);
+                super::actions::open_place(rf_win::dock::Place::Downloads, here(cx));
             }
             Row::HidePlace(p) => {
                 crate::settings::update(cx, move |st| match p {
@@ -889,6 +920,7 @@ fn ticked(row: Row, cx: &App) -> Option<bool> {
         Row::TrayTwoRows => Some(st.is_some_and(|s| s.dock_tray_two_rows)),
         Row::TrayAllIcons => Some(st.is_some_and(|s| s.dock_tray_all_icons)),
         Row::AutoHide => Some(st.is_some_and(|s| s.dock_autohide)),
+        Row::ShownHere => Some(here_key(cx).is_some_and(|k| st.is_some_and(|s| s.dock_autohide_shown_on.contains(&k)))),
         Row::LockIcons => Some(st.is_some_and(|s| s.dock_lock_icons)),
         Row::Labels => Some(st.is_some_and(|s| s.dock_labels)),
         Row::Magnify(m) => Some(st.is_some_and(|s| s.dock_magnify == m)),
@@ -907,6 +939,7 @@ fn label(row: Row) -> (Option<L>, String, Option<&'static str>) {
         Row::TrayTwoRows => (None, t!("Tepsi iki satırda").to_string(), None),
         Row::TrayAllIcons => (None, t!("Tüm tepsi simgeleri adada (^ paneli olmadan)").to_string(), None),
         Row::AutoHide => (None, t!("Dock'u otomatik gizle").to_string(), None),
+        Row::ShownHere => (None, t!("Bu ekranda hep görünsün").to_string(), None),
         Row::LockIcons => (None, t!("Simgeleri kilitle").to_string(), None),
         Row::Labels => (None, t!("İkonların altında adlar").to_string(), None),
         Row::Magnify(DockMagnify::Off) => (None, t!("Kapalı").to_string(), None),

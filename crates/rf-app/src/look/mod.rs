@@ -104,6 +104,10 @@ impl LookManager {
         if m.active.is_some_and(|h| !alive.contains(&h)) {
             m.active = None;
         }
+        // no preview is left to take keys from the list (closed, or pinned)
+        if m.active.is_none() {
+            app::tell_keys(Vec::new());
+        }
         rf_win::look::hook::set_own_windows(hwnds);
     }
 
@@ -267,6 +271,11 @@ impl LookManager {
 
     pub fn reload(cx: &mut App) {
         Self::with_active(cx, |v, w, cx| v.reload(w, cx));
+    }
+
+    /// A key the list passed on (`Msg::Key`).
+    pub fn key(key: &str, cx: &mut App) {
+        Self::with_active(cx, |v, w, cx| v.viewer_key(key, w, cx));
     }
 
     pub fn fullscreen(cx: &mut App) {
