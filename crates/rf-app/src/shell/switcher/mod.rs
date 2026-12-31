@@ -107,6 +107,9 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
     if is_open(cx) {
         return true;
     }
+    // Hand off any active internal desktop file drag to Windows OLE drag while the desktop window
+    // still holds foreground and mouse capture, so switching windows via Alt+Tab keeps the drag alive.
+    super::cover::handoff_drag(cx);
     let started = Instant::now();
     let Some(mon) = rf_win::switcher::monitor_at_cursor() else {
         log::warn!("switcher: no monitor under the pointer");

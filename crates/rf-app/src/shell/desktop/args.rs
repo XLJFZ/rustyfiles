@@ -74,7 +74,7 @@ pub fn parse(args: &[String], env_dir: Option<&str>) -> PreviewArgs {
 }
 
 fn clean(s: &str) -> PathBuf {
-    PathBuf::from(s.trim().trim_matches('"'))
+    PathBuf::from(crate::trim_arg(s))
 }
 
 #[cfg(test)]

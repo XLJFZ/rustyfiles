@@ -2,6 +2,7 @@ use super::*;
 use crate::{Theme, tokens::input};
 use gpui::{Bounds, ClipboardItem, Context, EntityInputHandler, Point, UTF16Selection, Window};
 use std::borrow::Cow;
+use std::time::Duration;
 use unicode_segmentation::UnicodeSegmentation as _;
 
 pub(super) fn plain(text: &str, rows: Option<Rows>, paste: bool) -> Cow<'_, str> {
@@ -57,6 +58,23 @@ fn bytes(text: &str, range: Range<usize>) -> Range<usize> {
     start.unwrap_or(text.len())..text.len()
 }
 
+/// How long composed text stands still before a search box hears of it.
+const SETTLE: Duration = Duration::from_millis(250);
+
+/// Whether a search box should hear of this composed text: it ends with a whole Korean syllable, or it changed after one was told. The
+/// letters of Pinyin and kana on the way to a word are no text to search for, and neither is a single Korean letter.
+fn tells(marked: &str, told: bool) -> bool {
+    told || marked.chars().next_back().is_some_and(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c))
+}
+
+/// `text` without the single Korean letter that `marked` ends with, if it does. Backspace leaves one of a syllable: 티 becomes ㅌ.
+fn without_letter(text: &SharedString, marked: &Range<usize>) -> SharedString {
+    match text[marked.clone()].char_indices().next_back() {
+        Some((at, '\u{3131}'..='\u{318E}')) => format!("{}{}", &text[..marked.start + at], &text[marked.end..]).into(),
+        _ => text.clone(),
+    }
+}
+
 impl Value {
     pub(super) fn range(&self) -> Range<usize> {
         self.anchor.min(self.head)..self.anchor.max(self.head)
@@ -93,6 +111,33 @@ impl Value {
     }
 }
 
+/// Where an edit without an explicit platform range lands: the active preedit, or the selection.
+fn target_range(value: &Value, composition: Option<&Composition>, range: Option<Range<usize>>) -> Range<usize> {
+    range.map(|r| bytes(&value.text, r))
+        .or_else(|| composition.map(|c| c.marked.clone()))
+        .unwrap_or_else(|| value.range())
+}
+
+/// Applies an IME preedit update. Returns the pre-composition value when an empty preedit
+/// ends the composition, or `None` while marked text stays active.
+fn apply_preedit(
+    value: &mut Value,
+    composition: &mut Option<Composition>,
+    range: Option<Range<usize>>,
+    text: &str,
+    selection: Option<Range<usize>>,
+) -> Option<Value> {
+    let target = target_range(value, composition.as_ref(), range);
+    let before = composition.take().map_or_else(|| value.clone(), |c| c.before);
+    let marked = value.preedit(target, text, selection);
+    if marked.is_empty() {
+        Some(before)
+    } else {
+        *composition = Some(Composition { before, marked });
+        None
+    }
+}
+
 impl InputState {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle().tab_stop(true);
@@ -118,7 +163,7 @@ impl InputState {
         });
         Self {
             focus, _listeners: [enter, leave, activation], value: Value::default(), placeholder: SharedString::default(),
-            rows: None, masked: false, menu_enabled: true, composition: None,
+            rows: None, masked: false, menu_enabled: true, composition: None, settling: None, told: false,
             undo: Vec::new(), redo: Vec::new(), replaced: None, typing: None, layout: None, visual_path: Default::default(), scroll: Point::default(),
             reveal: false, goal_x: None, dragging: false, thumb_grab: None, blink: None, caret_visible: true,
         }
@@ -180,6 +225,14 @@ impl InputState {
     }
 
     pub fn value(&self) -> SharedString { self.value.text.clone() }
+    /// The text a search box searches for after `Change` or `Composing`. It is `value`, except when Backspace took a composed syllable
+    /// apart that was searched for already: 러스티 is then 러스ㅌ, which finds nothing, so the search goes back to 러스 (issue 7824).
+    pub fn search_text(&self) -> SharedString {
+        match &self.composition {
+            Some(c) if self.told => without_letter(&self.value.text, &c.marked),
+            _ => self.value(),
+        }
+    }
     pub fn selected_range(&self) -> Range<usize> { self.value.range() }
     pub fn cursor(&self) -> usize { self.value.head }
     /// The text the edit behind the last `Change` took out: the selection that was typed over, for one. A subscriber cannot tell it from
@@ -196,6 +249,8 @@ impl InputState {
         self.undo.clear();
         self.redo.clear();
         self.composition = None;
+        self.settling = None;
+        self.told = false;
         self.typing = None;
         self.scroll = Point::default();
         self.changed(window, cx);
@@ -235,7 +290,26 @@ impl InputState {
         cx.notify();
     }
 
+    /// Tells a search box about a syllable that is still being composed, once the typing rests.
+    ///
+    /// WHY (issue 7824): Korean ends a syllable only when the next one begins, so the last one was missing from the search until another
+    /// key was pressed. The wait is there because the text on the way is no word: before 러스티 it is 러슽, which finds nothing, and the
+    /// results would go and come back between two keys.
+    fn tell_composing(&mut self, cx: &mut Context<Self>) {
+        self.settling = None;
+        if !self.composition.as_ref().is_some_and(|c| tells(&self.value.text[c.marked.clone()], self.told)) { return; }
+        self.settling = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SETTLE).await;
+            let _ = this.update(cx, |s, cx| {
+                s.told = true;
+                cx.emit(InputEvent::Composing);
+            });
+        }));
+    }
+
     pub(super) fn commit(&mut self, before: Value, typing: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.settling = None;
+        let told = std::mem::take(&mut self.told);
         if before.text != self.value.text {
             let join = typing && self.typing.is_some_and(|t| t.elapsed().as_millis() < 1000);
             self.typing = typing.then(Instant::now);
@@ -247,6 +321,9 @@ impl InputState {
                 self.undo.push(before);
             }
             self.redo.clear();
+            cx.emit(InputEvent::Change);
+        } else if told {
+            // (the composed syllable was given up: a search box still has it)
             cx.emit(InputEvent::Change);
         }
         self.changed(window, cx);
@@ -283,9 +360,7 @@ impl InputState {
     }
 
     fn target(&self, range: Option<Range<usize>>) -> Range<usize> {
-        range.map(|r| bytes(&self.value.text, r))
-            .or_else(|| self.composition.as_ref().map(|c| c.marked.clone()))
-            .unwrap_or_else(|| self.selected_range())
+        target_range(&self.value, self.composition.as_ref(), range)
     }
 
     fn units(&self, r: Range<usize>) -> Range<usize> {
@@ -345,11 +420,18 @@ impl EntityInputHandler for InputState {
     }
 
     fn replace_and_mark_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, selection: Option<Range<usize>>, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self.target(range);
-        let before = self.composition.take().map_or_else(|| self.value.clone(), |c| c.before);
-        let marked = self.value.preedit(target, &plain(text, self.rows, false), selection);
-        self.composition = Some(Composition { before, marked });
-        self.changed(window, cx);
+        let text = plain(text, self.rows, false);
+        if let Some(before) = apply_preedit(&mut self.value, &mut self.composition, range, &text, selection) {
+            // An empty preedit (for example after backspacing all Pinyin letters) ends
+            // the composition instead of leaving an invisible mark behind.
+            if before.text != self.value.text {
+                self.replaced = Some(before.text[before.range()].to_owned().into());
+            }
+            self.commit(before, false, window, cx);
+        } else {
+            self.tell_composing(cx);
+            self.changed(window, cx);
+        }
     }
 
     fn bounds_for_range(&mut self, range: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
@@ -423,6 +505,33 @@ mod tests {
     }
 
     #[test]
+    fn a_search_box_hears_of_whole_korean_syllables_only() {
+        assert!(tells("티", false));
+        assert!(tells("러스티", false), "Some input methods compose a whole word");
+        assert!(!tells("ㅌ", false), "A single letter is no syllable yet");
+        assert!(!tells("zhang", false), "Pinyin before the characters are chosen");
+        assert!(!tells("ち", false), "Kana before the word is chosen");
+        assert!(tells("", true), "The syllable a search box has was deleted");
+        assert!(!tells("", false));
+    }
+
+    #[test]
+    fn deleting_part_of_a_searched_korean_syllable_searches_for_the_text_before_it() {
+        let mut v = Value { text: "러스.txt".into(), anchor: 6, head: 6, extra: None };
+        let mut composition = None;
+        assert!(apply_preedit(&mut v, &mut composition, None, "티", None).is_none());
+        let marked = composition.as_ref().unwrap().marked.clone();
+        assert_eq!(without_letter(&v.text, &marked).as_str(), "러스티.txt", "A whole syllable is searched for");
+
+        assert!(apply_preedit(&mut v, &mut composition, None, "ㅌ", None).is_none());
+        let marked = composition.as_ref().unwrap().marked.clone();
+        assert_eq!(v.text.as_str(), "러스ㅌ.txt", "The box still shows the letter");
+        assert!(tells(&v.text[marked.clone()], true), "The search box hears that the syllable is gone");
+        assert_eq!(without_letter(&v.text, &marked).as_str(), "러스.txt", "The search leaves the letter out");
+        assert_eq!(without_letter(&"러스ㅌ".into(), &(0..9)).as_str(), "러스", "Some input methods compose a whole word");
+    }
+
+    #[test]
     fn replacing_reversed_selection_preserves_the_original_for_undo() {
         let mut v = Value { text: "a😀b".into(), ..Value::default() };
         v.select(2..4, true);
@@ -432,5 +541,52 @@ mod tests {
         assert_eq!(v.text.as_str(), "a文b");
         assert_eq!(v.range(), 4..4);
         assert_eq!(original.range(), 1..5);
+    }
+
+    #[test]
+    fn clearing_preedit_ends_composition_and_inserts_at_the_moved_caret() {
+        let mut v = Value { text: "hello.txt".into(), anchor: 5, head: 5, extra: None };
+        let mut composition = None;
+        assert!(apply_preedit(&mut v, &mut composition, None, "a", None).is_none());
+        assert_eq!(v.text.as_str(), "helloa.txt");
+        assert!(composition.is_some());
+
+        let before = apply_preedit(&mut v, &mut composition, None, "", None)
+            .expect("An empty preedit ends the composition");
+        assert_eq!(before.text.as_str(), "hello.txt");
+        assert_eq!(v.text.as_str(), "hello.txt");
+        assert!(composition.is_none());
+
+        v.select(0..0, false);
+        let target = target_range(&v, composition.as_ref(), None);
+        assert_eq!(target, 0..0);
+        v.replace(target, "X");
+        assert_eq!(v.text.as_str(), "Xhello.txt");
+    }
+
+    #[test]
+    fn clearing_preedit_over_a_selection_returns_the_original_text_for_undo() {
+        let mut v = Value { text: "hello.txt".into(), anchor: 0, head: 5, extra: None };
+        let mut composition = None;
+        assert!(apply_preedit(&mut v, &mut composition, None, "a", None).is_none());
+        assert_eq!(v.text.as_str(), "a.txt");
+
+        let before = apply_preedit(&mut v, &mut composition, None, "", None)
+            .expect("An empty preedit ends the composition");
+        assert!(composition.is_none());
+        assert_eq!(v.text.as_str(), ".txt");
+        assert_eq!(before.text.as_str(), "hello.txt");
+        assert_eq!(before.range(), 0..5);
+    }
+
+    #[test]
+    fn filtered_empty_preedit_also_ends_composition() {
+        let mut v = Value { text: "hello".into(), anchor: 5, head: 5, extra: None };
+        let mut composition = None;
+        assert!(apply_preedit(&mut v, &mut composition, None, "ni", None).is_none());
+        let filtered = plain("\r\n", None, false);
+        assert!(apply_preedit(&mut v, &mut composition, None, &filtered, None).is_some());
+        assert!(composition.is_none());
+        assert_eq!(v.text.as_str(), "hello");
     }
 }

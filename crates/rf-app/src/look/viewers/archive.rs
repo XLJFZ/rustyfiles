@@ -334,8 +334,7 @@ impl Render for ArchiveView {
                         .map(|i| {
                             let (depth, key, name, is_dir, size, ms, open, icon) = list[i].clone();
                             let view = view.clone();
-                            h_flex()
-                                .id(i)
+                            rf_ui::a11y::tree_item(h_flex().id(i), name.clone(), false, is_dir.then_some(open))
                                 .w_full()
                                 .h(px(ROW_H))
                                 .px_3()

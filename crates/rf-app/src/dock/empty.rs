@@ -123,17 +123,35 @@ pub fn middle_is_empty(glass: Box4, icons: &[IconBox], point: (f32, f32)) -> boo
     empty_spot::is_empty(glass, radius(), &wholes, point)
 }
 
+/// How far the room of the icon at `i` reaches past its square on the left and on the right: half the gap to the next icon and, when the
+/// icon is drawn smaller than at rest, what it has shrunk by. In the thin Dock the icons get smaller and keep their centres, so the glass
+/// between two of them is much wider than the gap, and most of it was nobody's (issue 5796). Never past the middle to a neighbour: with
+/// "compact when thin" the icons stand closer together.
+fn room_sides(icons: &[IconBox], i: usize) -> (f32, f32) {
+    let (x, w) = (icons[i].icon[0], icons[i].icon[2]);
+    let want = rf_win::dock::layout::icon_gap() / 2.0 + shrunk_by(&icons[i]);
+    let left = i.checked_sub(1).map_or(want, |p| want.min((x - icons[p].icon[0] - icons[p].icon[2]) / 2.0));
+    let right = icons.get(i + 1).map_or(want, |n| want.min((n.icon[0] - x - w) / 2.0));
+    (left.max(0.0), right.max(0.0))
+}
+
+/// What an icon has lost on each side against its size at rest.
+fn shrunk_by(icon: &IconBox) -> f32 {
+    ((rf_win::dock::layout::ICON_REST - icon.icon[2]) / 2.0).max(0.0)
+}
+
 /// The part of each icon's hit area that reaches from the icon's bottom (including its running mark) to the window edge. As wide
 /// as its room ([`cell_owner`]): under the glass only these boxes are in the window's region, so half a gap left out on each side
 /// stayed dead at the screen's edge although the click would have been the icon's (issue 5796).
 pub fn edge_boxes(icons: &[IconBox], edge: f32) -> Vec<Box4> {
-    let side = rf_win::dock::layout::icon_gap() / 2.0;
     icons
         .iter()
-        .filter_map(|b| {
+        .enumerate()
+        .filter_map(|(i, b)| {
+            let (left, right) = room_sides(icons, i);
             let bottom = b.icon[1] + b.icon[3];
             let height = edge - bottom;
-            (height.is_finite() && height > 0.0).then_some([b.icon[0] - side, bottom, b.icon[2] + 2.0 * side, height])
+            (height.is_finite() && height > 0.0).then_some([b.icon[0] - left, bottom, b.icon[2] + left + right, height])
         })
         .collect()
 }
@@ -143,18 +161,33 @@ pub fn edge_boxes(icons: &[IconBox], edge: f32) -> Vec<Box4> {
 /// (issue 5796). The glass at the row's ends and round a separator is nobody's. In the gap between two icons the double click and the
 /// dock's menu come first ([`in_gap`]).
 pub fn cell_owner(icons: &[IconBox], point: (f32, f32), top: f32, edge: f32) -> Option<usize> {
-    let side = rf_win::dock::layout::icon_gap() / 2.0;
     icons
         .iter()
-        .find(|b| empty_spot::contains([b.icon[0] - side, top, b.icon[2] + 2.0 * side, edge - top], point))
+        .enumerate()
+        .find(|(i, b)| {
+            let (left, right) = room_sides(icons, *i);
+            empty_spot::contains([b.icon[0] - left, top, b.icon[2] + left + right, edge - top], point)
+        })
+        .map(|(_, b)| b)
         .filter(|b| !empty_spot::contains(b.icon, point))
         .map(|b| b.ix)
 }
 
 /// The empty glass beside the icons, not above or below one: a double click there shows the desktop and a right click opens the dock's
-/// menu, though a single click is the nearer icon's.
+/// menu, though a single click is the nearer icon's. Beside an icon that is drawn smaller than at rest, the place it has at rest is still
+/// the icon's: only what is a gap at rest is one here.
 pub fn in_gap(glass: Box4, icons: &[IconBox], point: (f32, f32)) -> bool {
-    middle_is_empty(glass, icons, point) && !icons.iter().any(|b| point.0 >= b.icon[0] && point.0 < b.icon[0] + b.icon[2])
+    middle_is_empty(glass, icons, point) && !icons.iter().any(|b| {
+        let more = shrunk_by(b);
+        point.0 >= b.icon[0] - more && point.0 < b.icon[0] + b.icon[2] + more
+    })
+}
+
+/// Where the icons' rooms begin above the glass `glass`. The window takes the pointer a little beyond the glass's outline
+/// (`rf_win::dock::hit::EDGE_SLACK`, after rounding outward: under 2 px), and a click in that line landed on the Dock and was nobody's:
+/// at the very top edge nothing opened (issue 5796). In the Dock's own units, for its smallest size too; the window's region ends it.
+pub fn rooms_top(glass: Box4) -> f32 {
+    glass[1] - 3.0
 }
 
 /// The item whose square or room is under the pointer; used to keep a press and release on the same item.
@@ -337,39 +370,70 @@ mod tests {
     #[test]
     fn an_icon_takes_clicks_in_the_whole_room_round_it() {
         // two icons a gap apart, a separator's room, a third; the glass from 20 to 60, the window edge at 100
-        let icon = |ix, x| IconBox { ix, icon: [x, 30.0, 20.0, 20.0], mark: [x, 50.0, 20.0, 4.0] };
-        let icons = [icon(0, 10.0), icon(1, 40.0), icon(3, 81.0)];
+        let icon = |ix, x| IconBox { ix, icon: [x, 30.0, 44.0, 20.0], mark: [x, 50.0, 44.0, 4.0] };
+        let icons = [icon(0, 10.0), icon(1, 64.0), icon(3, 129.0)];
         let owner = |x, y| cell_owner(&icons, (x, y), 20.0, 100.0);
         assert_eq!(owner(20.0, 21.0), Some(0), "above the icon");
         assert_eq!(owner(20.0, 99.0), Some(0), "below it, to the window edge");
-        assert_eq!((owner(34.9, 40.0), owner(35.0, 40.0)), (Some(0), Some(1)), "the gap is shared, with nothing left between");
+        assert_eq!((owner(58.9, 40.0), owner(59.0, 40.0)), (Some(0), Some(1)), "the gap is shared, with nothing left between");
         assert_eq!(owner(20.0, 40.0), None, "the icon's own square has its own click");
-        assert_eq!((owner(4.9, 40.0), owner(70.0, 40.0)), (None, None), "the row's end and the separator are the glass's");
+        assert_eq!((owner(4.9, 40.0), owner(118.0, 40.0)), (None, None), "the row's end and the separator are the glass's");
         assert_eq!((owner(20.0, 19.9), owner(20.0, 100.0)), (None, None), "off the glass and past the edge");
         // between two icons the double click and the dock's menu stay the glass's; above, on and below an icon they are not
-        let gap = |x, y| in_gap([0.0, 20.0, 120.0, 40.0], &icons, (x, y));
-        assert!(gap(32.0, 40.0) && gap(38.0, 40.0) && gap(70.0, 40.0), "between the icons and round the separator");
+        let gap = |x, y| in_gap([0.0, 20.0, 190.0, 40.0], &icons, (x, y));
+        assert!(gap(56.0, 40.0) && gap(62.0, 40.0) && gap(118.0, 40.0), "between the icons and round the separator");
         assert!(!gap(20.0, 22.0) && !gap(20.0, 40.0) && !gap(20.0, 58.0), "above, on and below an icon");
-        assert!(!gap(35.0, 70.0), "under the glass");
+        assert!(!gap(59.0, 70.0), "under the glass");
         // a press on the icon that is let go beside it stays on the same item
         assert_eq!(item_at(&icons, (20.0, 40.0), 20.0, 100.0), Some(0));
-        assert_eq!(item_at(&icons, (32.0, 40.0), 20.0, 100.0), Some(0));
+        assert_eq!(item_at(&icons, (56.0, 40.0), 20.0, 100.0), Some(0));
+    }
+
+    /// Issue 5796: the thin Dock draws its icons smaller round the same centres. Each keeps the room it has at rest.
+    #[test]
+    fn a_small_icon_of_the_thin_dock_keeps_its_whole_room() {
+        // the icons of the test above at half their size
+        let icon = |ix, x: f32| IconBox { ix, icon: [x + 11.0, 30.0, 22.0, 20.0], mark: [x + 11.0, 50.0, 22.0, 4.0] };
+        let icons = [icon(0, 10.0), icon(1, 64.0), icon(3, 129.0)];
+        let owner = |x| cell_owner(&icons, (x, 40.0), 20.0, 100.0);
+        assert_eq!((owner(5.0), owner(44.0), owner(58.9), owner(59.0), owner(74.0)), (Some(0), Some(0), Some(0), Some(1), Some(1)));
+        assert_eq!((owner(4.9), owner(118.0)), (None, None), "the row's end and the separator are still the glass's");
+        assert_eq!(edge_boxes(&icons, 100.0)[0], [5.0, 50.0, 54.0, 50.0], "and so down to the edge of the screen");
+        let gap = |x| in_gap([0.0, 20.0, 190.0, 40.0], &icons, (x, 40.0));
+        assert!(!gap(44.0) && gap(56.0) && gap(118.0), "a click beside a small icon does not wait for a second one");
+        // closer together, the rooms meet in the middle and do not lie over each other
+        let close = [icon(0, 10.0), icon(1, 40.0)];
+        let owner = |x| cell_owner(&close, (x, 40.0), 20.0, 100.0);
+        assert_eq!((owner(46.9), owner(47.0)), (Some(0), Some(1)));
+    }
+
+    /// Issue 5796: the line of pixels the Dock's window takes above its glass opens the icon under it.
+    #[test]
+    fn a_click_on_the_docks_top_edge_is_the_icons_below_it() {
+        let glass = [44.0, 12.4, 600.0, 48.0];
+        let icons = [IconBox { ix: 4, icon: [100.0, 20.0, 32.0, 32.0], mark: [100.0, 52.0, 32.0, 4.0] }];
+        let region = rf_win::dock::hit::parts(glass, 20.0, &[], 700, 100);
+        let top = (0..100).find(|&y| rf_win::dock::hit::takes_pointer(&region, 116, y)).unwrap();
+        assert!((top as f32) < glass[1], "the window takes the pointer above the glass");
+        let point = (116.0, top as f32);
+        assert_eq!(cell_owner(&icons, point, rooms_top(glass), 100.0), Some(4));
+        assert_eq!(item_at(&icons, point, rooms_top(glass), 100.0), Some(4));
     }
 
     #[test]
     fn the_screen_edge_strip_belongs_only_to_the_item_above_it() {
         let icons = [
-            IconBox { ix: 2, icon: [10.0, 30.0, 20.0, 20.0], mark: [10.0, 50.0, 20.0, 4.0] },
-            IconBox { ix: 5, icon: [80.0, 30.0, 20.0, 20.0], mark: [80.0, 50.0, 20.0, 4.0] },
+            IconBox { ix: 2, icon: [10.0, 30.0, 44.0, 20.0], mark: [10.0, 50.0, 44.0, 4.0] },
+            IconBox { ix: 5, icon: [104.0, 30.0, 44.0, 20.0], mark: [104.0, 50.0, 44.0, 4.0] },
         ];
         assert_eq!(cell_owner(&icons, (15.0, 52.0), 20.0, 100.0), Some(2), "the running-mark strip belongs to its item");
         let side = rf_win::dock::layout::icon_gap() / 2.0;
         let edge = edge_boxes(&icons, 100.0);
-        assert_eq!(edge, [[10.0 - side, 50.0, 20.0 + 2.0 * side, 50.0], [80.0 - side, 50.0, 20.0 + 2.0 * side, 50.0]]);
-        let region = rf_win::dock::hit::parts([0.0; 4], 0.0, &edge, 120, 100);
+        assert_eq!(edge, [[10.0 - side, 50.0, 44.0 + 2.0 * side, 50.0], [104.0 - side, 50.0, 44.0 + 2.0 * side, 50.0]]);
+        let region = rf_win::dock::hit::parts([0.0; 4], 0.0, &edge, 160, 100);
         assert!(rf_win::dock::hit::takes_pointer(&region, 15, 80));
-        assert!(rf_win::dock::hit::takes_pointer(&region, 31, 80), "half the gap beside an icon is its room down to the edge");
-        assert!(!rf_win::dock::hit::takes_pointer(&region, 55, 80), "farther from any icon it stays click-through");
+        assert!(rf_win::dock::hit::takes_pointer(&region, 55, 80), "half the gap beside an icon is its room down to the edge");
+        assert!(!rf_win::dock::hit::takes_pointer(&region, 79, 80), "farther from any icon it stays click-through");
     }
 
     #[test]

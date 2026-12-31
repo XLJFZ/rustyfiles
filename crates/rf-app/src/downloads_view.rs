@@ -430,8 +430,7 @@ impl DownloadsView {
 /// A small square button with an icon and a tooltip.
 fn icon_button(id: impl Into<ElementId>, icon: L, tip: &'static str, p: &Palette) -> Stateful<Div> {
     let hover = p.hover;
-    div()
-        .id(id.into())
+    rf_ui::a11y::button(div().id(id.into()), tip)
         .size(px(28.))
         .flex()
         .items_center()
@@ -557,8 +556,7 @@ impl Render for DownloadsView {
         let nothing_finished = self.history.is_empty() && seeding.is_empty();
         let free = self.free.map(|f| format!("{} {}", format::size(f), t!("boş (İndirilenler)")));
         let clear = (!self.history.is_empty()).then(|| {
-            div()
-                .id("dl-clear")
+            rf_ui::a11y::button(div().id("dl-clear"), t!("Listeyi temizle"))
                 .px_2()
                 .py_1()
                 .rounded(theme::RADIUS_SM)
@@ -836,8 +834,7 @@ fn done_row(i: usize, e: &Entry, there: bool, selected: bool, p: &Palette, me: W
     let (select, open, show, forget, menu_path) = (e.path.clone(), e.path.clone(), e.path.clone(), e.path.clone(), e.path.clone());
     let (me_click, me_menu, me_forget) = (me.clone(), me.clone(), me);
     let when = format::datetime(e.finished_ms);
-    h_flex()
-        .id(("dl-done", i))
+    rf_ui::a11y::list_item(h_flex().id(("dl-done", i)), e.name.clone(), selected)
         .relative()
         .px_2()
         .py_1p5()
@@ -970,6 +967,7 @@ pub fn open_window(cx: &mut App) {
         window.set_window_title("hyperdownload");
         // it often lies over a main window: with glass behind it, the glass must not bend its picture
         crate::glass::keep_out_of_capture(crate::look::window::hwnd_of(window));
+        rf_win::menu_theme::follow(crate::look::window::hwnd_of(window));
         let view = cx.new(|cx| DownloadsView::new(true, cx));
         cx.new(|_| DownloadsWindow { view, glass: Default::default() })
     });

@@ -900,6 +900,15 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         switch key {
         case "sortKey", "descending":
             sort(by: AppSettings.sortKey, ascending: !AppSettings.descending)
+        case "rememberedSort":
+            // a sort chosen in another pane or window: this list follows when its folder opens with it too
+            guard let url, url.isFileURL, archive == nil else { return }
+            let was = (sortKey, ascending)
+            prepareLayout(for: url)
+            guard was != (sortKey, ascending) else { return }
+            header.sortKey = sortKey
+            header.ascending = ascending
+            rearrange()
         case "foldersFirst":
             foldersFirst = AppSettings.foldersFirst
             rearrange()
@@ -1180,6 +1189,8 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             UserDefaults.standard.set(sortKey.rawValue, forKey: "sortKey")
             UserDefaults.standard.set(!ascending, forKey: "descending")
         }
+        // the lists already open took the sort when they opened: the other pane and the other windows follow now
+        NotificationCenter.default.post(name: .rfSettingsChanged, object: nil, userInfo: ["key": "rememberedSort"])
     }
 
     /// Group by, from the Sort button or the folder's menu (ctx_menu.rs `group_items`): this

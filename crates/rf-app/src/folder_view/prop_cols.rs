@@ -321,8 +321,7 @@ impl FolderView {
             let arrow = if sorted == Some(SortDir::Desc) { L::ChevronDown } else { L::ChevronUp };
             let n2 = name.clone();
             out.push(
-                h_flex()
-                    .id(("h-prop", ix))
+                rf_ui::a11y::toggle_button(h_flex().id(("h-prop", ix)), label_of(&col.name), sorted.is_some())
                     .relative()
                     .h_full()
                     .px_2()

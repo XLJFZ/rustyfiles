@@ -23,6 +23,17 @@ pub fn server_root(path: &Path) -> Option<String> {
     (!rest.is_empty() && !rest.contains('\\')).then(|| rest.to_string())
 }
 
+/// `\\server\share` or `\\server\share\` (nothing under the share) → `Some("\\server\share")`.
+pub fn share_root(path: &Path) -> Option<String> {
+    let s = path.to_str()?;
+    let rest = s.strip_prefix(r"\\")?.trim_end_matches('\\');
+    if rest.starts_with('?') || rest.starts_with('.') {
+        return None;
+    }
+    let (server, share) = rest.split_once('\\')?;
+    (!server.is_empty() && !share.is_empty() && !share.contains('\\')).then(|| format!(r"\\{rest}"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Share {
     pub name: String,
@@ -309,6 +320,15 @@ mod tests {
     }
 
     #[test]
+    fn a_share_is_told_from_its_server_and_from_a_folder_in_it() {
+        assert_eq!(share_root(Path::new(r"\\nas\media")).as_deref(), Some(r"\\nas\media"));
+        assert_eq!(share_root(Path::new(r"\\192.0.2.7\my files\")).as_deref(), Some(r"\\192.0.2.7\my files"));
+        for other in [r"\\nas", r"\\nas\", r"\\nas\media\films", r"\\?\C:\x", r"\\.\pipe\x", r"C:\", r"C:\x"] {
+            assert_eq!(share_root(Path::new(other)), None, "{other}");
+        }
+    }
+
+    #[test]
     fn an_ftp_site_added_in_windows_is_listed() {
         use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
         use windows::Win32::UI::Shell::{ILFree, IShellLinkW, SHParseDisplayName, ShellLink};
@@ -353,6 +373,26 @@ pub fn map_drive_dialog(owner: isize) {
     // SAFETY: plain Win32 dialog call on a valid (or null) owner window
     unsafe {
         let _ = WNetConnectionDialog(HWND(owner as *mut _), RESOURCETYPE_DISK.0);
+    }
+}
+
+/// The same dialog with `share` (`\\server\share`) already in its folder box: only the drive letter is left to choose (issue 1666,
+/// where the address of a NAS had to be typed again for every drive).
+pub fn map_share_dialog(owner: isize, share: &str) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::NetworkManagement::WNet::{CONNECTDLGSTRUCTW, NETRESOURCEW, RESOURCETYPE_DISK, WNetConnectionDialog1W};
+    use windows::core::PWSTR;
+    let mut remote = wide(share);
+    let mut resource = NETRESOURCEW { dwType: RESOURCETYPE_DISK, lpRemoteName: PWSTR(remote.as_mut_ptr()), ..Default::default() };
+    let mut dialog = CONNECTDLGSTRUCTW {
+        cbStructure: size_of::<CONNECTDLGSTRUCTW>() as u32,
+        hwndOwner: HWND(owner as *mut _),
+        lpConnRes: &mut resource,
+        ..Default::default()
+    };
+    // SAFETY: the structures and the name they point to outlive the call, which returns when the dialog closes
+    unsafe {
+        let _ = WNetConnectionDialog1W(&mut dialog);
     }
 }
 

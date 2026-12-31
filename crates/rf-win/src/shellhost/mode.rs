@@ -38,6 +38,17 @@ impl ShellMode {
     }
 }
 
+/// Where the shell host stands when Windows ends the session's programs, one after the other from the highest number down: after the
+/// ordinary ones (0x280), before the guard (0x100, `rf_shellguard::win::session`), which would start it again.
+const SHUTDOWN_LEVEL: u32 = 0x101;
+
+/// Lets Windows end this process after the ordinary programs, as Explorer does as the shell. One of them may refuse the shutdown: then
+/// the session goes on, and its desktop was gone already (issue 8231). The programs started from here keep the ordinary place.
+pub fn end_last() -> bool {
+    // SAFETY: sets two numbers of this process.
+    unsafe { windows::Win32::System::Threading::SetProcessShutdownParameters(SHUTDOWN_LEVEL, 0) }.is_ok()
+}
+
 /// What is known of the process that owns a window. Program names only: this goes into a report that is read out loud.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Owner {

@@ -287,8 +287,7 @@ impl Workspace {
 
     /// The » button at the bar's end, when bookmarks from `from` on do not fit: a click lists them (their folders as submenus).
     fn bookmarks_overflow_button(&mut self, from: usize, m: Measures, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        h_flex()
-            .id("bookmarks-overflow")
+        rf_ui::a11y::menu_button(h_flex().id("bookmarks-overflow"), t!("Daha fazla yer imi"), true)
             .absolute()
             // (an absolute element with a side of its own is not mirrored: it would lie on the first bookmark)
             .map(|d| if gpui::layout_rtl() { d.left(px(4.)) } else { d.right(px(4.)) })
@@ -450,10 +449,9 @@ impl Workspace {
                 }))
                 .child(RenameSize::label(m.text).single(crate::text_menu::input(input).appearance(false)))
                 .into_any_element(),
-            _ => div().max_w(px(180.)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(name).into_any_element(),
+            _ => div().max_w(px(180.)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(name.clone()).into_any_element(),
         };
-        let mut button = h_flex()
-            .id(("bookmark", i))
+        let mut button = rf_ui::a11y::button(h_flex().id(("bookmark", i)), name.clone())
             .h(m.button)
             .px(if renaming { px(4.) } else { px(8.) })
             .gap_1p5()

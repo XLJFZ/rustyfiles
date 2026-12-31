@@ -18,7 +18,7 @@ use windows::Win32::Security::WinTrust::{
 };
 use windows::core::{PCSTR, PCWSTR};
 
-use crate::wide::wide;
+use crate::wide::long_path;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Signature {
@@ -313,7 +313,8 @@ fn verify(path: &[u16]) -> Result<(), String> {
 /// None when the file carries no embedded signature (catalog-signed system files included:
 /// Explorer shows no tab for those either).
 pub fn read(path: &Path) -> Option<Signatures> {
-    let w = wide(path);
+    // (the `\\?\` form: past 260 characters a plain path is not found, and a signed file showed no signature)
+    let w = long_path(path);
     let (first, nested) = unsafe { with_message(Some(&w), None, |msg, store| parse_signer(msg, store)) }?;
     let mut list = vec![first];
     for n in nested {
@@ -380,5 +381,22 @@ mod tests {
         if !checked {
             eprintln!("no embedded-signed candidate on this machine, skipped");
         }
+    }
+
+    #[test]
+    fn a_signed_program_past_260_characters_reads_as_it_does_where_it_was() {
+        let candidates = [r"C:\Windows\explorer.exe", r"C:\Windows\System32\ntoskrnl.exe", r"C:\Program Files\Windows Defender\MsMpEng.exe"];
+        let Some((source, there)) = candidates.iter().find_map(|c| read(Path::new(c)).map(|s| (*c, s))) else {
+            eprintln!("no embedded-signed candidate on this machine, skipped");
+            return;
+        };
+        let base = std::env::temp_dir().join(format!("rf-sig-long-{}", std::process::id()));
+        let deep = base.join("a".repeat(120)).join("b".repeat(120));
+        std::fs::create_dir_all(&deep).unwrap();
+        let copy = deep.join("signed.exe");
+        std::fs::copy(source, &copy).unwrap();
+        let got = read(&copy);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(got, Some(there), "{source}");
     }
 }

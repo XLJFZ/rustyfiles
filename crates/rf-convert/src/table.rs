@@ -341,7 +341,8 @@ fn read_workbook(source: &Path) -> Result<Workbook> {
                         Data::Float(f) => Cell::Text(f.to_string()),
                         Data::Bool(b) => Cell::Bool(*b),
                         Data::DateTime(dt) => excel_date(dt),
-                        Data::DateTimeIso(s) => Stamp::parse(s.trim_end_matches('Z')).map(Cell::Date).unwrap_or_else(|| Cell::Text(s.clone())),
+                        // (`=NOW()` in LibreOffice has the parts of a second too, `2024-05-01T13:30:15.26`: left out, as for Excel: issue #8667)
+                        Data::DateTimeIso(s) => Stamp::parse(s.split('.').next().unwrap_or(s).trim_end_matches('Z')).map(Cell::Date).unwrap_or_else(|| Cell::Text(s.clone())),
                         Data::DurationIso(s) => Cell::Text(iso_duration(s).unwrap_or_else(|| s.clone())),
                         Data::Error(e) => Cell::Text(e.to_string()),
                     })
@@ -394,10 +395,13 @@ fn iso_duration(s: &str) -> Option<String> {
 /// An Excel date or time as a cell: a date (with its time when it has one), a time of day alone or a duration as text.
 fn excel_date(dt: &calamine::ExcelDateTime) -> Cell {
     let v = dt.as_f64();
-    if dt.is_duration() || (0.0..1.0).contains(&v) {
+    // (below zero there are no dates, and calamine gives its first one for all of it)
+    if dt.is_duration() || v < 1.0 {
         // (a time of day or a length of time: `hh:mm:ss`, hours past 24 counted)
         let secs = (v * 86400.0).round() as i64;
-        return Cell::Text(format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60));
+        // (one minus in front, not one in each part: `-01:30:00`, not `-1:-30:00`)
+        let (sign, secs) = (if secs < 0 { "-" } else { "" }, secs.unsigned_abs());
+        return Cell::Text(format!("{sign}{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60));
     }
     let (year, month, day, hour, minute, second, _) = dt.to_ymd_hms_milli();
     let time = v.fract() != 0.0 && (hour, minute, second) != (0, 0, 0);
@@ -813,6 +817,27 @@ mod tests {
         assert_eq!(book.unwrap()[0].rows, [[Cell::Text("13:30:00".into())]]);
     }
 
+    #[test]
+    fn a_time_below_zero_in_an_excel_file_keeps_one_minus() {
+        use rust_xlsxwriter::{Format, Workbook as Book};
+        let dir = tmp("minus");
+        let times = [(-0.0625, "-01:30:00"), (-1.25, "-30:00:00"), (-1.0 / 86400.0, "-00:00:01"), (-1e-9, "00:00:00"), (0.0625, "01:30:00")];
+        for shown_as in ["[h]:mm:ss", "h:mm"] {
+            let mut book = Book::new();
+            let format = Format::new().set_num_format(shown_as);
+            let sheet = book.add_worksheet();
+            for (row, (days, _)) in times.iter().enumerate() {
+                sheet.write_number_with_format(row as u32, 0, *days, &format).unwrap();
+            }
+            let path = dir.join("times.xlsx");
+            book.save(&path).unwrap();
+            let read = read_table(&path).unwrap();
+            let read: Vec<String> = read[0].rows.iter().map(|r| r[0].text()).collect();
+            assert_eq!(read, times.map(|(_, text)| text), "{shown_as}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("rf-table-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -851,6 +876,29 @@ mod tests {
         assert_eq!(parse_csv(b"1,5;2,5\n3,5;-4,25\n", None).unwrap(), [[Cell::Number(1.5), Cell::Number(2.5)], [Cell::Number(3.5), Cell::Number(-4.25)]]);
         assert_eq!(guess_separator("a,b\n1,x;y\n"), ',');
         assert_eq!(guess_separator("1,2\n3,4\n"), ',');
+    }
+
+    /// The dates are as LibreOffice writes them, the first and the last from `=NOW()`.
+    #[test]
+    fn a_date_of_an_ods_file_with_parts_of_a_second_stays_a_date() {
+        use std::io::Write as _;
+        let cells = ["2026-12-31T16:06:26.26065", "2026-05-01T13:30:15", "2026-05-01", "2026-12-31T00:00:00.5"].map(|d| format!("<table:table-cell office:value-type=\"date\" office:date-value=\"{d}\"><text:p>x</text:p></table:table-cell>")).concat();
+        let ns = ["office", "text", "table"].map(|n| format!("xmlns:{n}=\"urn:oasis:names:tc:opendocument:xmlns:{n}:1.0\"")).join(" ");
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, text) in [
+            ("mimetype", "application/vnd.oasis.opendocument.spreadsheet".to_string()),
+            ("META-INF/manifest.xml", "<m:manifest xmlns:m=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\"/>".to_string()),
+            ("content.xml", format!("<office:document-content {ns}><office:body><office:spreadsheet><table:table table:name=\"S\"><table:table-row>{cells}</table:table-row></table:table></office:spreadsheet></office:body></office:document-content>")),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        let dir = tmp("odsnow");
+        std::fs::write(dir.join("a.ods"), zip.finish().unwrap().into_inner()).unwrap();
+        let read = read_table(&dir.join("a.ods")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(read[0].rows[0].iter().all(|c| matches!(c, Cell::Date(_))), "{:?}", read[0].rows);
+        assert_eq!(text_rows(&read[0].rows), [["2026-12-31 16:06:26", "2026-05-01 13:30:15", "2026-05-01", "2026-12-31 00:00:00"]]);
     }
 
     #[test]

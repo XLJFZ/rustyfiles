@@ -19,6 +19,8 @@ pub enum Matcher {
         chars: Vec<char>,
         ascii: Option<Vec<u8>>,
     },
+    /// Two or more patterns separated by `;` ("*.pdf;*.docx"): any of them finds the name.
+    Any(Vec<Matcher>),
     /// `ext:pdf` words in the text: the extension is one of those, and the name matches what the other words ask.
     Ext(Box<Matcher>, rf_core::namefilter::NameFilter),
 }
@@ -29,6 +31,28 @@ impl Matcher {
             let f = rf_core::namefilter::parse(pattern);
             return Matcher::Ext(Box::new(Matcher::new(&f.name)), f);
         }
+        // The folder filter reads "*.pdf;*.docx" as two patterns. This search read it as one
+        // pattern with a `;` in it and found nothing, so the same text emptied on Enter. A `;`
+        // without a `*` or `?` beside it stays part of the text, as it does there.
+        if pattern.contains(';') && pattern.contains(['*', '?']) {
+            let parts: Vec<Matcher> = pattern
+                .split(';')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(|p| Matcher::one(p, true))
+                .collect();
+            return match parts.len() {
+                0 => Matcher::All,
+                1 => parts.into_iter().next().unwrap(),
+                _ => Matcher::Any(parts),
+            };
+        }
+        Matcher::one(pattern, false)
+    }
+
+    /// One pattern. `pattern_only`: it came from a `;` list, so it is a pattern even when it
+    /// holds no `*` or `?`, the way the folder filter reads the parts of such a list.
+    fn one(pattern: &str, pattern_only: bool) -> Self {
         let chars = fold(pattern.trim());
         // Like the folder filter, keep names without a dot when Enter searches subfolders.
         if chars.is_empty() || chars == ['*', '.', '*'] {
@@ -37,7 +61,7 @@ impl Matcher {
             // Every ASCII char produced by `fold` is already lowercase, so an ASCII filename can
             // be matched directly against raw bytes without allocating a `Vec<char>`.
             let ascii = chars.iter().all(|c| c.is_ascii()).then(|| chars.iter().map(|&c| c as u8).collect());
-            if chars.iter().any(|&c| c == '*' || c == '?') {
+            if pattern_only || chars.iter().any(|&c| c == '*' || c == '?') {
                 Matcher::Glob { chars, ascii }
             } else {
                 Matcher::Substr { chars, ascii }
@@ -67,6 +91,7 @@ impl Matcher {
                 }
                 glob_match(chars, &fold(name))
             }
+            Matcher::Any(parts) => parts.iter().any(|p| p.is_match(name)),
             Matcher::Ext(m, f) => f.ext_ok(name) && m.is_match(name),
         }
     }
@@ -175,6 +200,17 @@ mod tests {
         let without_txt = Matcher::new("*.* -ext:txt");
         assert!(without_txt.is_match("README"));
         assert!(!without_txt.is_match("notes.txt"));
+    }
+
+    #[test]
+    fn two_patterns_separated_by_a_semicolon_find_either() {
+        let m = Matcher::new("*.pdf;*.docx");
+        assert!(m.is_match("a.pdf") && m.is_match("a.docx") && !m.is_match("a.txt"));
+        assert!(Matcher::new("*.pdf; *.docx").is_match("a.docx"));
+        assert!(Matcher::new("*;*.txt").is_match("README"));
+        assert!(Matcher::new("*.pdf;").is_match("a.pdf"));
+        // a `;` with no pattern beside it is still text to find, as in the folder filter
+        assert!(Matcher::new("a;b").is_match("a;b.txt") && !Matcher::new("a;b").is_match("a.txt"));
     }
 
     #[test]

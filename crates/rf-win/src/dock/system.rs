@@ -984,7 +984,7 @@ unsafe fn apply_reservation(hwnd: windows::Win32::Foundation::HWND, ctx: &mut Ct
     if want.is_none() {
         ctx.register_tries = 0;
     }
-    ctx.band_deferred = waits_for_fullscreen(ctx.band.registered(), want.is_some(), super::fullscreen::on_primary());
+    ctx.band_deferred = waits_for_fullscreen(ctx.band.registered(), want.is_some(), super::fullscreen::on_primary() || super::fullscreen::game_is_starting());
     if ctx.band_deferred {
         return;
     }
@@ -1442,6 +1442,7 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
                 LRESULT(0)
             }
             WM_DISPLAYCHANGE => {
+                let _ = check_fullscreen(ctx);
                 ctx.wake_pending = true;
                 schedule_layout(ctx);
                 LRESULT(0)
@@ -1510,15 +1511,19 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
 
                     TIMER_POLL => {
                         let _ = check_fullscreen(ctx);
+                        crate::workfit::front_window();
                         if ctx.band_deferred && !ctx.fullscreen.load(Ordering::Relaxed) {
                             apply_reservation(hwnd, ctx);
-                            schedule_layout(ctx);
+                            if !ctx.band_deferred {
+                                schedule_layout(ctx);
+                            }
                         }
                         ctx.ticks = ctx.ticks.wrapping_add(1);
                         // every 2 s: a DPI change does not always come with a message to a window that is not shown
                         if ctx.ticks.is_multiple_of(4) {
                             // (one GetShellWindow call; see shellhost/watch.rs)
                             watch_shell(ctx, Cause::Tick);
+                            crate::workfit::windows_behind();
                             let now = primary_monitor();
                             if now != ctx.last_monitor && !ctx.layout_pending {
                                 ctx.last_monitor = now;
@@ -1571,6 +1576,11 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
 fn check_fullscreen(ctx: &mut Ctx) -> bool {
     let now = super::fullscreen::on_primary();
     super::fullscreen::log_front(now);
+    if now {
+        // Suppress topmost re-assertion immediately on the system thread so no queued UI layout pass
+        // can re-assert HWND_TOPMOST before the UI thread drains SystemEvent::Fullscreen(true).
+        super::island::set_topmost_suppressed(true);
+    }
     if ctx.fullscreen.swap(now, Ordering::Relaxed) != now {
         ctx.emit(SystemEvent::Fullscreen(now));
         return true;

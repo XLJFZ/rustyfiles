@@ -91,7 +91,15 @@ impl State {
     /// Minimizes. `z`: the top-level windows from the top of the z-order to the bottom. Called again while windows are remembered,
     /// the new ones are added (a window that was brought back and is in the way again, or one that appeared).
     pub fn minimize(&mut self, kind: Kind, z: &[Win]) -> Action {
-        let fresh: Vec<Hwnd> = z.iter().filter(|w| is_candidate(w, kind)).map(|w| w.hwnd).collect();
+        self.minimize_inner(kind, z, kind == Kind::ShowDesktop)
+    }
+
+    fn minimize_inner(&mut self, kind: Kind, z: &[Win], take_without_minimize_box: bool) -> Action {
+        let fresh: Vec<Hwnd> = z
+            .iter()
+            .filter(|w| w.visible && !w.cloaked && !w.tool_window && (w.minimizable || take_without_minimize_box) && !w.minimized && !w.ours && !w.shell && !w.speck)
+            .map(|w| w.hwnd)
+            .collect();
         let raise_desktop = kind == Kind::ShowDesktop;
         match &mut self.current {
             Some(r) => {
@@ -140,9 +148,40 @@ impl State {
         Action::Restore { windows, lower_desktop: r.kind == Kind::ShowDesktop }
     }
 
-    /// Win+D: shows the desktop, or brings the windows back when it is shown. When the user has brought every window back by hand,
-    /// the next press shows the desktop again rather than "undoing" nothing.
+    /// Win+D and the dock's Show desktop strip: a toggle, but decided from what is on the screen at the click, not from the
+    /// remembered flag. The flag goes stale when windows are minimized or restored by other means, and then the first click
+    /// brought every window back instead of showing the desktop (a user report, 2026-12-18). So: any window up that this
+    /// command would take means minimize, whatever is remembered. Restore only when nothing is up and the desktop is showing
+    /// because of our own last click, with the remembered windows still minimized; one brought back by hand starts a fresh cycle instead.
     pub fn toggle_show_desktop(&mut self, z: &[Win], now: &[Now]) -> Action {
+        self.toggle(z, now, true)
+    }
+
+    /// The same toggle over Explorer's desktop, where the minimizing is Explorer's Minimize All: a window without a minimize
+    /// box stays up through it, so it must not count as "a window is up" here, or the second click would minimize again
+    /// instead of bringing the rest back.
+    pub fn toggle_show_desktop_minimizable_only(&mut self, z: &[Win], now: &[Now]) -> Action {
+        self.toggle(z, now, false)
+    }
+
+    fn toggle(&mut self, z: &[Win], now: &[Now], take_without_minimize_box: bool) -> Action {
+        // a remembered window brought back by hand ends the old cycle (main, issue 1956): the click starts a fresh one
+        // with what is up now, it does not merge the stale batch into it
+        // (a window that stayed, issue 7448, is not one brought back by hand, and does not count as a window up either:
+        // the next click still brings the others back)
+        let mut stayed: Vec<Hwnd> = self.current.as_ref().map_or_else(Vec::new, |r| r.stayed.clone());
+        if self.current.as_ref().is_some_and(|r| {
+            r.kind == Kind::ShowDesktop && r.windows.iter().any(|h| !r.stayed.contains(h) && now.iter().any(|n| n.hwnd == *h && n.exists && !n.minimized))
+        }) {
+            self.current = None;
+            stayed.clear();
+        }
+        let any_up = z.iter().any(|w| {
+            w.visible && !w.cloaked && !w.tool_window && (w.minimizable || take_without_minimize_box) && !w.minimized && !w.ours && !w.shell && !w.speck && !stayed.contains(&w.hwnd)
+        });
+        if any_up {
+            return self.minimize_inner(Kind::ShowDesktop, z, take_without_minimize_box);
+        }
         match &self.current {
             Some(r) if r.kind == Kind::ShowDesktop => {
                 let restored = r.windows.iter().any(|h| !r.stayed.contains(h) && now.iter().any(|n| n.hwnd == *h && n.exists && !n.minimized));
@@ -157,9 +196,9 @@ impl State {
                     return self.undo(now);
                 }
                 self.current = None;
-                self.minimize(Kind::ShowDesktop, z)
+                self.minimize_inner(Kind::ShowDesktop, z, take_without_minimize_box)
             }
-            _ => self.minimize(Kind::ShowDesktop, z),
+            _ => self.minimize_inner(Kind::ShowDesktop, z, take_without_minimize_box),
         }
     }
 
@@ -291,6 +330,51 @@ mod tests {
         assert!(s.showing());
         assert_eq!(s.toggle_show_desktop(&[], &[]), Action::Restore { windows: vec![], lower_desktop: true });
         assert!(!s.showing());
+    }
+
+    #[test]
+    fn the_toggle_decides_from_the_screen_not_the_remembered_flag() {
+        // windows up means minimize, even when the remembered flag says the desktop is showing: the user brought one back
+        // by hand, and the click must put it away, not restore the rest
+        let mut s = State::default();
+        s.toggle_show_desktop(&[win(10), win(20)], &[]);
+        let n = now(&[(10, true, false), (20, true, true)]);
+        assert_eq!(s.toggle_show_desktop(&[win(10)], &n), Action::Minimize { windows: vec![10], raise_desktop: true });
+        assert_eq!(s.remembered(), [10], "a hand-restored window starts a fresh cycle");
+        // a new window appeared while the desktop was showing: minimize it, do not restore everything under it
+        let mut s = State::default();
+        s.toggle_show_desktop(&[win(10), win(20)], &[]);
+        let n = now(&[(10, true, true), (20, true, true)]);
+        assert_eq!(s.toggle_show_desktop(&[win(30)], &n), Action::Minimize { windows: vec![30], raise_desktop: true });
+        assert_eq!(s.remembered(), [30, 10, 20]);
+        // and the click after that, nothing up and the batch unchanged, brings them all back
+        let n = now(&[(30, true, true), (10, true, true), (20, true, true)]);
+        assert_eq!(s.toggle_show_desktop(&[], &n), Action::Restore { windows: vec![20, 10, 30], lower_desktop: true });
+    }
+
+    #[test]
+    fn a_changed_batch_restores_only_what_is_still_there() {
+        // one remembered window was closed meanwhile and nothing is up: the rest still come back (main), the closed one
+        // is simply not among them
+        let mut s = State::default();
+        s.toggle_show_desktop(&[win(10), win(20)], &[]);
+        let n = now(&[(10, true, true), (20, false, false)]);
+        assert_eq!(s.toggle_show_desktop(&[], &n), Action::Restore { windows: vec![10], lower_desktop: true });
+        assert!(!s.showing());
+    }
+
+    #[test]
+    fn over_explorer_a_window_without_a_minimize_box_does_not_block_the_restore() {
+        // Explorer's Minimize All leaves such a window up; it is not "a window is up" for the toggle there
+        let mut game = win(99);
+        game.minimizable = false;
+        let mut s = State::default();
+        assert_eq!(
+            s.toggle_show_desktop_minimizable_only(&[win(10), game.clone()], &[]),
+            Action::Minimize { windows: vec![10], raise_desktop: true }
+        );
+        let n = now(&[(10, true, true)]);
+        assert_eq!(s.toggle_show_desktop_minimizable_only(&[game], &n), Action::Restore { windows: vec![10], lower_desktop: true });
     }
 
     #[test]

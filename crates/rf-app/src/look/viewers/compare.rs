@@ -607,8 +607,7 @@ fn shown_line(line: &str, span: Option<Range<usize>>) -> (String, Option<Range<u
 }
 
 fn tool_button(id: &'static str, icon: L, tip: SharedString, enabled: bool, p: &Palette) -> Stateful<Div> {
-    div()
-        .id(id)
+    rf_ui::a11y::menu_button(div().id(id), tip.clone(), enabled)
         .size(px(28.))
         .flex()
         .items_center()
@@ -896,7 +895,7 @@ impl Render for CompareView {
                                 bar.child(div().mr_auto().min_w_0().truncate().child(t!("%100 (önizleme pikselleri)")))
                             })
                             .child(
-                            div().id("cmp-bytes").rounded(theme::RADIUS_SM).px_2().py_1().hover(|s| s.bg(p.hover))
+                            rf_ui::a11y::button(div().id("cmp-bytes"), t!("Baytları karşılaştır")).rounded(theme::RADIUS_SM).px_2().py_1().hover(|s| s.bg(p.hover))
                                 .child(t!("Baytları karşılaştır"))
                                 .on_click(cx.listener(|v, _, _, cx| v.compare_bytes(cx))),
                         ),

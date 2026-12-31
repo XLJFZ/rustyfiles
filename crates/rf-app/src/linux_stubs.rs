@@ -594,6 +594,7 @@ pub mod cursor_blur {
     pub fn params(_s: &crate::settings::Settings) -> rf_win::cursor_blur::Params {
         rf_win::cursor_blur::Params::default()
     }
+    pub fn take_over(_s: &crate::settings::Settings) {}
     pub fn sync(_s: &crate::settings::Settings) {}
 }
 

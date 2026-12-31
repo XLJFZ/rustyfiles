@@ -395,6 +395,24 @@ impl PinFile {
         true
     }
 
+    /// The pins (of both lists) that start the shortcut `link` take `icon`: its icon was changed in its Properties, and the list keeps
+    /// the icon a pin was made with (issue 8301). Returns whether something changed.
+    pub fn set_link_icon(&mut self, link: &Path, icon: &IconSource) -> bool {
+        let mut changed = false;
+        for pin in self.pins.iter_mut().chain(self.left.iter_mut()) {
+            let LaunchRec::Link { path } = &pin.launch else { continue };
+            if !same_path(path, link) {
+                continue;
+            }
+            let rec = OwnPin::from_pinned(&PinnedApp { icon: icon.clone(), ..pin.to_pinned() }).icon;
+            if pin.icon != rec {
+                pin.icon = rec;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Pins a custom launcher entry (such as This PC, a folder, or a desktop shortcut) at the end of the list.
     /// Returns `false` if an equivalent pin is already present.
     pub fn pin_custom(&mut self, pin: OwnPin) -> bool {
@@ -668,6 +686,11 @@ fn version_key(program: &Path) -> Vec<u64> {
 /// A Firefox pin saved before issue 2003 was fixed can keep a site picture from the taskbartabs icons folder.
 /// That picture belongs to a web app shortcut and not to Firefox itself. Point such a pin back at the program. Pure.
 fn repair_taskbar_tab_icon(pin: &mut OwnPin) -> bool {
+    // A site pinned from its Start menu shortcut carries the site's own id (a plain UUID, or the packaged `:taskbartab` id): the
+    // picture in the taskbartabs folder is the site's icon and stays, not Firefox's (issue 2678).
+    if pin.aumid.as_deref().is_some_and(|id| is_uuid(id) || is_web_app(&id.to_lowercase())) {
+        return false;
+    }
     let program = match &pin.launch {
         LaunchRec::Exe { path, .. } => Some(path.clone()),
         _ => pin.exe.as_ref().map(PathBuf::from),
@@ -909,6 +932,21 @@ pub fn change(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shortcuts_new_icon_goes_to_the_pins_that_start_it_and_to_no_other() {
+        let mut f = PinFile { seeded: true, ..PinFile::default() };
+        f.pins = vec![OwnPin::from_pinned(&pinned("A", None, Some(r"C:\a.exe"))), OwnPin::from_pinned(&pinned("B", None, Some(r"C:\b.exe")))];
+        f.left = vec![OwnPin::from_pinned(&pinned("C", None, Some(r"C:\c.exe")))];
+        let before = f.clone();
+        let new = IconSource::Resource { file: PathBuf::from(r"C:\icons\new.ico"), index: 0 };
+        assert!(f.set_link_icon(Path::new(r"c:\PINS\a.lnk"), &new));
+        assert_eq!(f.pins[0].to_pinned().icon, new);
+        assert_eq!((&f.pins[1], &f.left), (&before.pins[1], &before.left));
+        assert!(!f.set_link_icon(Path::new(r"C:\pins\A.lnk"), &new), "the same icon again changes nothing");
+        assert!(f.set_link_icon(Path::new(r"C:\pins\C.lnk"), &new) && f.left[0].to_pinned().icon == new);
+        assert!(!f.set_link_icon(Path::new(r"C:\pins\other.lnk"), &new));
+    }
 
     fn own(e: Effective) -> Vec<PinnedApp> {
         match e {
@@ -1726,6 +1764,35 @@ mod relocate_tests {
         assert_eq!(f.pins[1].icon, IconRec::File { path: custom }, "a chosen picture stays");
         assert!(matches!(&f.pins[2].icon, IconRec::File { path } if path.to_string_lossy().ends_with("site.ico")), "another program is left alone");
         assert_eq!(heal(&file_path), 0, "nothing more to repair");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn heal_keeps_the_site_icon_of_a_firefox_web_app_pinned_from_start() {
+        // issue 2678: pinning a Firefox web app from its Start menu shortcut keeps the shortcut's program in `exe`, which is
+        // firefox.exe; the pin is the site's own, so its taskbartabs icon must not be taken for one on the browser's pin
+        use super::{IconRec, LaunchRec, Loaded, OwnPin, PinFile, heal, load_checked, save};
+        let root = std::env::temp_dir().join(format!("rf-heal-firefox-site-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let firefox = PathBuf::from(r"C:\Program Files\Mozilla Firefox\firefox.exe");
+        let site_ico = PathBuf::from(r"C:\Users\u\AppData\Roaming\Mozilla\Firefox\Profiles\abc\taskbartabs\icons\site.ico");
+        let site = |name: &str, aumid: &str| OwnPin {
+            name: name.into(),
+            aumid: Some(aumid.into()),
+            exe: Some(firefox.to_string_lossy().to_lowercase()),
+            launch: LaunchRec::Link { path: PathBuf::from(format!(r"C:\cfg\dock-pins\{name}.lnk")) },
+            icon: IconRec::Resource { file: site_ico.clone(), index: 0 },
+            screen: None,
+        };
+        let plain_uuid = "123e4567-e89b-12d3-a456-426614174000";
+        let packaged_site = "mozilla.firefox_n80bbvh6b1yt2!app:taskbartab-123e4567-e89b-12d3-a456-426614174000";
+        let pins = vec![site("YouTube Music", plain_uuid), site("Gmail", packaged_site)];
+        let file_path = root.join("dock-pins.json");
+        save(&file_path, &PinFile { version: 1, seeded: true, pins: pins.clone(), left: Vec::new() }).unwrap();
+        assert_eq!(heal(&file_path), 0, "the site pins keep their own icon");
+        let Loaded::Found(f) = load_checked(&file_path) else { panic!("the file is gone") };
+        assert_eq!(f.pins, pins);
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -227,6 +227,8 @@ const CODE_TASK_MANAGER: u32 = 26;
 const CODE_VOLUME_MUTE: u32 = 27;
 const CODE_VOLUME_DOWN: u32 = 28;
 const CODE_VOLUME_UP: u32 = 29;
+/// Win+H: voice typing with no Explorer (issue 8314).
+const CODE_COMBO_DICTATION: u32 = 30;
 
 fn effect_code(e: Effect) -> u32 {
     match e {
@@ -269,6 +271,7 @@ impl Posted {
             Posted::WinCombo(Combo::Snip) => CODE_COMBO_SNIP,
             Posted::WinCombo(Combo::InputPanel(View::Emoji)) => CODE_COMBO_EMOJI,
             Posted::WinCombo(Combo::InputPanel(View::Clipboard)) => CODE_COMBO_CLIPBOARD,
+            Posted::WinCombo(Combo::InputPanel(View::Dictation)) => CODE_COMBO_DICTATION,
             Posted::WinCombo(Combo::App(n)) if n >= 9 => CODE_COMBO_APP_TEN,
             Posted::WinCombo(Combo::App(n)) => CODE_COMBO_APP + u32::from(n),
             Posted::WinCombo(Combo::NextLayout) => CODE_COMBO_LAYOUT,
@@ -317,6 +320,7 @@ impl Posted {
             CODE_COMBO_SNIP => Some(Posted::WinCombo(Combo::Snip)),
             CODE_COMBO_EMOJI => Some(Posted::WinCombo(Combo::InputPanel(View::Emoji))),
             CODE_COMBO_CLIPBOARD => Some(Posted::WinCombo(Combo::InputPanel(View::Clipboard))),
+            CODE_COMBO_DICTATION => Some(Posted::WinCombo(Combo::InputPanel(View::Dictation))),
             CODE_COMBO_SEARCH => Some(Posted::WinCombo(Combo::Search)),
             CODE_COMBO_APP_TEN => Some(Posted::WinCombo(Combo::App(9))),
             CODE_COMBO_TASK_VIEW => Some(Posted::WinCombo(Combo::TaskView)),
@@ -490,7 +494,7 @@ mod tests {
         assert!(Posted::WinCombo(Combo::NextLayout).encode() < u64::from(CODE_CHORD), "the layout key stays below the chords' codes");
         assert_eq!(Posted::decode(Posted::WinCombo(Combo::Settings).encode()), Some(Posted::WinCombo(Combo::Settings)));
         assert!(Posted::WinCombo(Combo::Settings).encode() < u64::from(CODE_CHORD), "Win+I stays below the chords' codes");
-        for view in [View::Emoji, View::Clipboard] {
+        for view in [View::Emoji, View::Dictation, View::Clipboard] {
             let p = Posted::WinCombo(Combo::InputPanel(view));
             assert_eq!(Posted::decode(p.encode()), Some(p));
         }

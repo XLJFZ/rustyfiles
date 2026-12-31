@@ -15,6 +15,7 @@ pub mod appcmd;
 pub mod input_panel;
 pub mod minimized;
 pub mod mode;
+mod player;
 pub mod probe;
 pub mod ready;
 pub mod shellhook;

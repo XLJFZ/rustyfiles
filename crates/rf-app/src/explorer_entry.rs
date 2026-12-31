@@ -60,4 +60,6 @@ fn write(on: bool) {
     if let Err(e) = default_fm::add_menu_entry(&exe.display().to_string(), t!("rustyfiles'ta aç"), CLASSES) {
         log::warn!("Explorer's menu entry: {e:#}");
     }
+    // (a new entry starts with the program's own icon: the chosen one goes on it, issue 3416)
+    default_fm::set_menu_icon(crate::settings::Settings::load_readonly().and_then(|s| s.app_icon).as_deref(), CLASSES);
 }

@@ -15,7 +15,7 @@ use windows::Win32::Security::{
 };
 use windows::core::{PCWSTR, PWSTR};
 
-use crate::wide::{from_wide, wide};
+use crate::wide::{from_wide, long_path, wide};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
@@ -134,7 +134,8 @@ pub fn owner_sid(path: &Path) -> Option<String> {
 
 /// Reads the owner and DACL of a file or folder.
 pub fn read(path: &Path) -> Result<Security> {
-    let name = wide(path);
+    // (the `\\?\` form: past 260 characters a plain path gives error 123 here)
+    let name = long_path(path);
     let mut owner = PSID::default();
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut sd = PSECURITY_DESCRIPTOR::default();
@@ -337,5 +338,18 @@ mod tests {
     #[test]
     fn missing_file_is_an_error() {
         assert!(read(Path::new(r"C:\definitely\not\here.txt")).is_err());
+    }
+
+    #[test]
+    fn reads_a_file_past_260_characters() {
+        let base = std::env::temp_dir().join(format!("rf-sec-long-{}", std::process::id()));
+        let deep = base.join("a".repeat(120)).join("b".repeat(120));
+        std::fs::create_dir_all(&deep).unwrap();
+        let f = deep.join("x.txt");
+        std::fs::write(&f, b"hi").unwrap();
+        let s = read(&f).map_err(|e| e.to_string());
+        let _ = std::fs::remove_dir_all(&base);
+        let s = s.expect("the Security tab can read it");
+        assert!(s.owner.is_some() && !s.entries.is_empty(), "{s:?}");
     }
 }

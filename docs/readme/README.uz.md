@@ -23,21 +23,21 @@
   <a href="README.vi.md">Tiếng Việt</a> ·
   <a href="README.nl.md">Nederlands</a>
 </p>
-<p align="center"><sub>Bu tarjima; asosiy matn inglizcha <a href="../../README.md">README</a> hisoblanadi. Dastur interfeysi hali oʻzbek tilida emas, shuning uchun menyu va sozlama nomlari inglizcha qoldirildi.</sub></p>
+<p align="center"><sub>Bu tarjima. Asosiy matn ingliz tilida <a href="../../README.md">README</a> hisoblanadi. Dastur interfeysi hali oʻzbek tilida emas, shu sababli menyu va sozlamalar inglizcha qoldirildi.</sub></p>
 
-<img alt="rustyfiles: Windows va macOS uchun hech qachon qotib qolmaydigan fayl menejeri. Rust tilida yozilgan. 100 000 ta faylli papka ochilgan rustyfiles oynasi koʻrinishida chizilgan, papka 105 ms ichida ochilgan" src="cover.png" width="100%">
+<img alt="rustyfiles: Windows va macOS uchun qotib qolmaydigan fayl menejeri. Rust dasturlash tilida yozilgan. 100 000 ta faylli papka 105 ms da ochilgan rustyfiles oynasi tasvirlangan" src="cover.png" width="100%">
 
 <p align="center">
-  <b>Diskni kutib qotib qolmaydigan fayl menejeri.</b><br>
+  <b>Qotib qolmaydigan fayl menejeri.</b><br>
   Varaqlar, ikki panel, papkadek ochiladigan arxivlar va <kbd>Space</kbd> bosganda tezkor koʻrish.<br>
-  Windows hamda endilikda macOS uchun ham Rust tilida noldan yozilgan.
+  Windows va endilikda macOS uchun Rust dasturlash tilida noldan yozilgan.
 </p>
 
 <table align="center">
   <tr>
     <td align="center" width="25%"><h3>0,1 s</h3>100 000 ta faylli papkani ochish<br><sub>File Explorer: 1,15 s</sub></td>
     <td align="center" width="25%"><h3>17×</h3>10 000 ta kichik faylni tezroq nusxalash<br><sub>1,0 s, File Explorer: 17 s</sub></td>
-    <td align="center" width="25%"><h3>0,02 s</h3>20 000 ta faylni Savatga tashlash<br><sub>Windowsning oʻz mexanizmi: 2,3 s</sub></td>
+    <td align="center" width="25%"><h3>0,02 s</h3>20 000 ta faylni Savatga tashlash<br><sub>Windowsniki: 2,3 s</sub></td>
     <td align="center" width="25%"><h3>10×</h3>RAR bilan rasmiy UnRARdan tezroq ishlash<br><sub>oʻzimiz yaratgan rarchive mexanizmi</sub></td>
   </tr>
 </table>
@@ -64,7 +64,7 @@
   <a href="https://github.com/sponsors/gelenmedya"><img alt="GitHub orqali homiylik" src="https://img.shields.io/badge/Sponsor-EA4AAA?style=flat-square&logo=githubsponsors&logoColor=white"></a>
   <a href="https://www.buymeacoffee.com/ozerguzel"><img alt="Menga qahva olib bering" src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?style=flat-square&logo=buymeacoffee&logoColor=black"></a>
   <br>
-  <sub>Bu dasturni bir kishi yaratgan. Uni har kuni ishlatadigan boʻlsangiz, muallifga yordam berishni ham oʻylab koʻring.</sub>
+  <sub>Bu dasturni bir kishi yaratgan. Uni har kuni ishlatadigan boʻlsangiz, muallifga yordam bering.</sub>
 </p>
 
 <table align="center">
@@ -82,6 +82,7 @@
 > [!IMPORTANT]
 > **rustyfiles dasturini faqat shu repozitoriyning [Releases](https://github.com/gelenmedya/rustyfiles/releases) sahifasidan, [rustyfiles.com](https://rustyfiles.com) saytidan (u ham shu yerga yoʻnaltiradi), uning [Scoop bucketidan](https://github.com/gelenmedya/scoop-rustyfiles) yoki [SourceForge saytidagi zaxira sahifasidan](https://sourceforge.net/projects/rustyfiles/) oling.**
 > Oʻrnatilgan nusxalar Releases sahifasidan oʻzi yangilanadi. rustyfiles.org kabi saytlar va bu repozitoriyning boshqa akkauntlardagi nusxalari menga tegishli emas, rustyfiles.org taklif qilgan yuklama ham bizning faylimiz emas edi. rustyfiles jamoasidan hech kim sizdan dasturni oʻrnatish yoki tuzatish uchun PowerShell yoki Run oynasiga buyruq yozishni soʻramaydi. Shunday izoh yoki xabar kelsa, ishonmang: uni zararli dastur oʻrnatmoqchi boʻlgan firibgarlar yuborgan. GitHub har bir reliz faylining yonida uning SHA-256 qiymatini koʻrsatadi, har bir relizning izohlari esa VirusTotal tekshiruvlari bilan tugaydi.
+> rustyfiles dasturining Telegramda guruhi ham, kanali ham yoʻq: u yerda "beta" taklif qilayotgan guruh bizniki emas. GitHubdan tashqari bizni [Discord](https://discord.gg/rustyfiles), [X](https://x.com/rustyfilesapp), [Reddit](https://www.reddit.com/r/rustyfilesapp/) va [YouTube](https://www.youtube.com/@rustyfilesapp) orqali topasiz.
 
 <p align="center">
   <a href="https://trendshift.io/repositories/346358?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-346358"><img alt="rustyfiles Trendshiftda: kun repozitoriysi" src="https://trendshift.io/api/badge/trendshift/repositories/346358/daily" width="250" height="55"></a>
@@ -119,7 +120,7 @@
 
 <img alt="Papkalarni ochish: rustyfiles va File Explorer, Files, Arke, Sigma taqqoslanishi" src="compare-speed.png" width="100%">
 
-rustyfiles fonda ishlab turgan boʻlsa (Settings › rustyfiles and Windows), 100 000 ta faylli papka 101 ms ichida ochiladi, dastur endi ishga tushirilsa, 237 ms ichida. File Explorerga esa 1,15 s kerak. Biz sinagan barcha fayl menejerlari ichida, Arkeni ham qoʻshganda, har bir papkani eng tez ochgani rustyfiles boʻldi: endi ishga tushganda ham, fonda ishlab turganda ham. Raqamlar dasturning oʻzidagi tezlik testidan olingan (Settings › System › Diagnostics), ularni oʻz kompyuteringizda ham tekshirib koʻrishingiz mumkin.
+rustyfiles fonda ishlab turgan boʻlsa (Settings › rustyfiles and Windows), 100 000 ta faylli papka 101 ms ichida ochiladi, dastur endi ishga tushirilsa, 237 ms ichida. File Explorerga 1,15 s kerak. Biz sinagan barcha fayl menejerlari ichida, Arkeni ham qoʻshganda, har bir papkani eng tez ochgani rustyfiles boʻldi: endi ishga tushganda ham, fonda ishlab turganda ham. Raqamlar dasturning oʻzidagi tezlik testidan olingan (Settings › System › Diagnostics), ularni oʻz kompyuteringizda ham tekshirib koʻrishingiz mumkin.
 
 <details>
 <summary><b>Barcha oʻlchov natijalari va oʻlchash usuli</b></summary>
@@ -145,7 +146,7 @@ Papka ochiq, bitta fayl tanlangan. Soʻng 5 soniya davomida orqa fonda har soniy
 
 | | |
 |---|--:|
-| Ishga tushishdan papka roʻyxati chiqquncha (100 001 ta fayl) | 315 ms |
+| Ishga tushirilgandan papka roʻyxati chiqquncha (100 001 ta fayl) | 315 ms |
 | Roʻyxat oʻzgarishlarni kuzatib boradi | har ~750 ms da |
 | Papkani qayta oʻqish (fondagi oqim) | ~70 ms |
 | Har yangilanishda interfeys oqimidagi ish | 7–8 ms |
@@ -261,7 +262,7 @@ Barcha raqamlar bitta kompyuterda (Ryzen 7 9800X3D, 32 GB, NVMe SSD, Windows 11)
 
 **Formatni oʻzgartirish.** Fayl ustida sichqonchaning oʻng tugmasini bosib, Convert ni tanlang. Yangi fayl asl fayl yonida paydo boʻladi. Nimalarni oʻtkazish mumkin: rasmlar (JPEG, PNG, WebP, AVIF, GIF, ICO; JPEG XL, SVG va kameraning RAW formatlarini faqat ochib, boshqasiga oʻtkazadi), ovoz (MP3, AAC, FLAC, WAV, AIFF, OGG; Opus ham faqat oʻqiladi), video (MP4, faqat ovozini olish, harakatli GIF, bitta kadrni rasm qilish), hujjatlar (Markdown, HTML va matndan PDF va DOCX ga; DOCX, ODT va EPUB dan PDF, matn, Markdown va HTML ga; rasmlardan bitta PDF ga, PDF sahifalaridan rasmlarga), jadvallar (CSV, TSV, XLSX, ODS, JSON, HTML, Markdown) va arxivlar (ZIP, 7z yoki tar.zst ga). Kodi oʻzimizniki; AAC va video uchun Windowsning oʻz kodlovchilari ishlatiladi. Fayl ustida sichqonchaning oʻrta tugmasini bossangiz, uni qaysi formatlarga oʻtkazish mumkinligi aylana shaklida chiqadi. <kbd>Shift</kbd> tugmasini ushlab turib bossangiz, dastur sifat, bitreyt kabi sozlamalarni soʻraydi va ularni keyingi safarlar uchun eslab qolishi mumkin. Terminalda xuddi shu ishni `rustyfiles convert <files> --to <format>` bajaradi.
 
-**Windows bilan birga ishlash.** Xohlasangiz, rustyfiles asosiy fayl menejeri boʻladi: papkalar, <kbd>Win</kbd>+<kbd>E</kbd>, This PC va Savat shu dasturda ochiladi. Xohlasangiz, boshqa dasturlarning Open, Save va Select folder oynalari ham rustyfilesda ochiladi (Settings › rustyfiles and Windows); u yerdagi qadash tugmasi har bir dastur uchun boshlangʻich papkani belgilab qoʻyadi. Photos yoki boshqa Store dasturida ochilgan rasm va videolar oʻz papkasi bilan ochiladi, shuning uchun u yerda oldingi va keyingi faylga oʻtish tugmalari ishlaydi. Explorerning `/select,` va `shell:` buyruqli yoʻllari ham ishlaydi. Mica foni, tungi rejim va tizimning asosiy rangi qoʻllab-quvvatlanadi. Oʻyin yoki ogʻir grafik dastur videokartani (GPU) toʻliq band qilsa, oynani chizish protsessorga (CPU) oʻtadi va keyin yana qaytadi, ekran miltillamaydi. Settings oʻn uch boʻlimdan iborat. Home sahifasidagi Quick setup esa eng foydali imkoniyatlarni koʻrsatadi, har birini bir marta bosib yoqasiz. Koʻzi ojizlar uchun ekranni oʻqib beruvchi dasturlar fayllar roʻyxati, varaqlar, yon panel, asboblar paneli hamda Open va Save oynasini oʻqiy oladi.
+**Windows bilan birga ishlash.** Xohlasangiz, rustyfiles asosiy fayl menejeri boʻladi: papkalar, <kbd>Win</kbd>+<kbd>E</kbd>, This PC va Savat shu dasturda ochiladi. Xohlasangiz, boshqa dasturlarning Open, Save va Select folder oynalari ham rustyfiles orqali ishlaydi (Settings › rustyfiles and Windows); u yerdagi qadash tugmasi har bir dastur uchun boshlangʻich papkani belgilab qoʻyadi. Photos yoki boshqa Store dasturida ochilgan rasm va videolar oʻz papkasi bilan ochiladi, shuning uchun u yerda oldingi va keyingi faylga oʻtish tugmalari ishlaydi. Explorerning `/select,` va `shell:` buyruqli yoʻllari ham ishlaydi. Mica foni, tungi rejim va tizimning asosiy rangi qoʻllab-quvvatlanadi. Oʻyin yoki ogʻir grafik dastur videokartani (GPU) toʻliq band qilsa, oynani chizish protsessorga (CPU) oʻtadi va keyin yana qaytadi, ekran miltillamaydi. Settings oʻn uch boʻlimdan iborat. Home sahifasidagi Quick setup esa eng foydali imkoniyatlarni koʻrsatadi, har birini bir marta bosib yoqasiz. Koʻzi ojizlar uchun ekranni oʻqib beruvchi dasturlar fayllar roʻyxati, varaqlar, yon panel, asboblar paneli hamda Open va Save oynasini oʻqiy oladi.
 
 **Manzil satridagi buyruqlar.** Xuddi Explorerdagidek: <kbd>Ctrl</kbd>+<kbd>L</kbd> ni bosing, `cmd`, `powershell`, `wt` yoki `code .` deb yozing va <kbd>Enter</kbd> ni bosing. Dastur yozganingizni avval manzil deb tekshiradi (yoʻl, disk, `%VAR%`, `shell:`). Ochiq papkada shunday nomli papka yoki fayl boʻlsa, doim oʻshani ochadi. Faqat bunday manzil topilmasa, birinchi soʻzni Run oynasidagi kabi dastur nomi deb qidiradi va uni ochiq papkada ishga tushiradi. Yozayotganda chiqadigan takliflarning oʻzi hech narsani ishga tushirmaydi va administrator huquqi soʻralmaydi. Bu imkoniyatni Settings › Appearance › Toolbar and address bar boʻlimida oʻchirib qoʻyish mumkin.
 
@@ -334,6 +335,7 @@ Bular boshida oʻchiq turadi va har biri alohida yoqiladi. Dock va ish stoli end
 - **Emoji paneli va almashuv buferi tarixi.** <kbd>Win</kbd>+<kbd>.</kbd> emoji, kaomoji va belgilar bor oʻz panelimizni ochadi. Unda oʻz tilingizda qidirish mumkin, koʻrinishi esa siz tanlagan mavzu va oyna foniga mos boʻladi. Shell rejimida <kbd>Win</kbd>+<kbd>V</kbd> avval nusxa olgan narsalaringizni koʻrsatadi, rasmlar kichik koʻrinishda chiqadi. Ularni Settings › Keyboard and mouse › Shortcuts everywhere orqali yoqing.
 - **Qobiq (shell) sifatida ishlaganda.** Explorer boʻlmasa ham <kbd>Win</kbd>+<kbd>R</kbd>, <kbd>Win</kbd>+<kbd>I</kbd> va <kbd>Win</kbd>+<kbd>Space</kbd> ishlaydi, Windows sozlamalari ochiladi. Ekran rasmini <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, boshqaruv markazidagi tugma yoki `rustyfiles --snip` bilan olasiz. Shundan keyin chiqadigan bildirishnoma orqali rasmdagi matndan nusxa olish mumkin, matnni Windowsning oʻz OCR xizmati taniydi.
 - **HyperMouse** (boshida oʻchiq turadi): sichqoncha koʻrsatkichi harakatlanganda ortidan xira iz qoldiradi, sichqonchani silkitsangiz, koʻrsatkich kattalashadi.
+  Harakat xiraligi [zox](https://github.com/Tcpzox) gʻoyasidan ilhomlangan.
 - **Har bir monitor yorqinligini sozlash.** Windows faqat noutbukning oʻz ekrani yorqinligini sozlay oladi, Dockning boshqaruv markazida esa har bir monitor uchun alohida surgich bor. Tashqi monitorlar DDC/CI orqali boshqariladi: soʻnggi oʻn besh yilda chiqqan deyarli hamma stol monitorlari uni DisplayPort, HDMI va DVI orqali qoʻllab-quvvatlaydi. Monitoringiz uchun surgich chiqmasa, monitorning oʻz menyusida DDC/CI yoqilganini tekshiring. Ayrim dok-stansiyalar, KVM qurilmalari va adapterlar uni oʻtkazmaydi.
 
 </details>
@@ -507,6 +509,7 @@ rustyfiles hali yangi dastur, muallifi uni har kuni Explorer oʻrnida ishlatadi.
 ## Kataloglarda
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/), File Explorerga muqobil sifatida
+- [TechSpot Downloads](https://www.techspot.com/downloads/7958-rustyfiles.html)
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity), Productivity boʻlimida
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager), File manager boʻlimida
 - [Scoop](https://scoop.sh), oʻz bucketidan ([Oʻrnatish](#install) boʻlimiga qarang)

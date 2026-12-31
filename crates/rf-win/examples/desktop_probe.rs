@@ -93,7 +93,7 @@ fn main() {
                 drop(dec);
                 let t = Instant::now();
                 let out = render_all(&wp, &RenderOptions { anchor: TileAnchor::VirtualScreen, cache: None }, &ImageDecoder, &DiskStamper);
-                println!("  decode + one bitmap per monitor, no cache: {:?} -> {}", t.elapsed(), out.iter().map(|b| format!("{}x{}{}", b.bitmap.width, b.bitmap.height, b.note.as_ref().map(|n| format!(" [{n}]")).unwrap_or_default())).collect::<Vec<_>>().join(", "));
+                println!("  decode + one bitmap per monitor, no cache: {:?} -> {}", t.elapsed(), out.iter().map(|b| format!("{}{}", b.bitmap.as_ref().map_or_else(|| "solid".into(), |bmp| format!("{}x{}", bmp.width, bmp.height)), b.note.as_ref().map(|n| format!(" [{n}]")).unwrap_or_default())).collect::<Vec<_>>().join(", "));
             }
             None => println!("  --render: no picture to decode"),
         }

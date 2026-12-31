@@ -8,15 +8,12 @@
 //! * [`content_rect`]: where the panel's own content stands inside the grown glass.
 //! * [`took_effect`]: whether a press did anything (the Windows-key tap needs to know), [`hands_keyboard_on`], [`CloseSeqs`].
 //!
-//! WHY A HAND-OVER IS "CLOSE, THEN OPEN" AND NOT ONE GLASS GOING FROM PANEL TO PANEL. Every panel is a window of its own with a glass
-//! of its own (the window is made when the panel is first opened and kept), and a glass is a shape inside ITS window. Going straight
-//! from one panel's size to the other's would need the second window's glass to be on the screen at the first one's rectangle while the
-//! first still stands (two glasses over each other, the tint twice), and then the first one taken off in the very frame the second one
-//! starts to move: the one hand-over `grow::Run` makes (from the island's glass to the panel's) happens where the two are the same
-//! rectangle with nothing else on them, and `Spec` has the island's rectangle as its one starting place. Nothing of that could be seen
-//! here, and a mistake would show as a flash on the user's screen. So the first panel shrinks into the island (its content first, then
-//! the glass: 160 ms, the same motion as any closing) and the second grows out of it when the first has gone (220 ms). Each of the two
-//! is a motion that already exists and that the user has seen.
+//! HOW ONE PANEL TAKES THE PLACE OF ANOTHER. Every panel is a window of its own with a glass of its own, so until 2026-12-30 the first
+//! one shrank into the island and the second grew out of it. The user asked for one movement instead. Now the second window opens over
+//! the first with its glass at the first one's rectangle, held off the screen until it is drawn. Then the two glasses change places in
+//! one frame (`rf_glass::take_over`), the glass goes to its own size on the spring of `grow::Resize`, and the first one's content,
+//! kept in front, fades over the second one's as that comes in
+//! (`PressState::glides`). Where that is not possible (animations off, a panel that is still on its way) it is close, then open.
 
 use super::grow::{Corner, grown_rect, reaches_other_island};
 use super::layout::Rect;
@@ -29,6 +26,8 @@ pub struct PressState {
     pub open: Option<PanelId>,
     /// The open panel is grown out of its island (so it can shrink back into it; else it is put away at once).
     pub open_grown: bool,
+    /// The open panel's glass can become the asked panel's (`grow_host::can_glide`).
+    pub glides: bool,
     /// A panel that is shrinking back into its island, or is home and whose window has not gone yet.
     pub leaving: Option<PanelId>,
     /// The panel that is waiting for the one leaving to be gone.
@@ -42,7 +41,7 @@ pub enum Press {
     OpenNow,
     /// It is the open panel: put it away.
     Close,
-    /// Another panel is open and it is not grown: it is put away at once and this one opens, as it always did.
+    /// Another panel is open and this one takes its place: in one movement when the glass can glide, at once when it is not grown.
     SwitchNow,
     /// Another panel is open and grown: it shrinks into the island, and this one grows out of it when it has gone.
     CloseThenOpen,
@@ -59,7 +58,7 @@ pub fn press(s: &PressState, asked: PanelId) -> Press {
     }
     match s.open {
         Some(o) if o == asked => Press::Close,
-        Some(_) if s.open_grown => Press::CloseThenOpen,
+        Some(_) if s.open_grown && !s.glides => Press::CloseThenOpen,
         Some(_) => Press::SwitchNow,
         None => match s.leaving {
             Some(l) if l != asked => Press::OpenWhenHome,
@@ -215,7 +214,7 @@ mod tests {
     const OVF: PanelId = PanelId("tray-overflow");
 
     fn st(open: Option<PanelId>, open_grown: bool, leaving: Option<PanelId>, waiting: Option<PanelId>) -> PressState {
-        PressState { open, open_grown, leaving, waiting }
+        PressState { open, open_grown, glides: false, leaving, waiting }
     }
 
     #[test]
@@ -229,6 +228,10 @@ mod tests {
         // grown: the open one shrinks into the island first, then the pressed one grows out of it
         assert_eq!(press(&st(Some(CC), true, None, None), CAL), Press::CloseThenOpen);
         assert_eq!(press(&st(Some(OVF), true, None, None), NOTIF), Press::CloseThenOpen);
+        // one glass going from panel to panel; the open panel's own button still closes it
+        let gliding = PressState { glides: true, ..st(Some(NOTIF), true, None, None) };
+        assert_eq!(press(&gliding, CC), Press::SwitchNow);
+        assert_eq!(press(&gliding, NOTIF), Press::Close);
         // not grown (the setting is off, or the screen has no room for it): the old way, the first goes at once
         assert_eq!(press(&st(Some(CC), false, None, None), CAL), Press::SwitchNow);
     }

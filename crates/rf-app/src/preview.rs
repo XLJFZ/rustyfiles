@@ -44,9 +44,43 @@ fn png_bounds(e: &Entry, width: f32, height: f32, scale: f32) -> Option<(u32, u3
     Some((pixels(width), pixels(height)))
 }
 
+// A held arrow key moves on before the 110 ms timer fires (#7991). Only skip
+// the wait for a step through small PNGs. A jump gives no direction.
+#[cfg(windows)]
+fn next_picture(old: Option<&Path>, path: &Path, current: &Entry, [before, after]: [Option<Entry>; 2]) -> Option<(Entry, bool)> {
+    let was = |e: &Entry| old.is_some_and(|p| p.parent() == path.parent() && p.file_name() == Some(std::ffi::OsStr::new(&*e.name)));
+    let (from, next) = if after.as_ref().is_some_and(was) { (after, before?) } else { (before, after?) };
+    let small_png = |e: &Entry| e.ext.eq_ignore_ascii_case("png") && (1..=8 << 20).contains(&e.size);
+    let early = from.as_ref().is_some_and(|e| was(e) && small_png(e)) && small_png(current) && small_png(&next);
+    Some((next, early))
+}
+
 #[cfg(test)]
 mod pane_picture_tests {
     use super::{PREVIEW_PX, pane_picture_px};
+
+    #[cfg(windows)]
+    #[test]
+    fn only_single_steps_through_small_pngs_skip_the_wait() {
+        use std::path::Path;
+        let file = |name: &str, size| rf_core::Entry::new(name, rf_core::EntryKind::File, size, 0, 0, 0);
+        let step = |old: Option<&str>, current, next| {
+            super::next_picture(old.map(Path::new), Path::new("dir/b.png"), &current, [Some(file("a.PNG", 1)), next])
+                .map(|(e, early)| (e.name.to_string(), early))
+        };
+        let go = |old| step(old, file("b.png", 1), Some(file("c.png", 8 << 20)));
+        assert_eq!(go(Some("dir/a.PNG")), Some(("c.png".into(), true)));
+        assert_eq!(go(Some("dir/c.png")), Some(("a.PNG".into(), true)));
+        for old in [None, Some("dir/x.png"), Some("other/a.PNG")] {
+            assert_eq!(go(old), Some(("c.png".into(), false)));
+        }
+        let old = Some("dir/a.PNG");
+        assert!(step(old, file("b.png", 1), None).is_none());
+        for other in [file("x.jpeg", 1), file("x.png", (8 << 20) + 1)] {
+            assert!(!step(old, other.clone(), Some(file("c.png", 1))).unwrap().1);
+            assert!(!step(old, file("b.png", 1), Some(other)).unwrap().1);
+        }
+    }
 
     #[cfg(windows)]
     #[test]
@@ -155,7 +189,10 @@ pub struct Preview {
     #[cfg(windows)]
     settle_jpeg: Option<Task<()>>,
     #[cfg(windows)]
-    adjacent: Option<Entry>,
+    adjacent: Option<(Entry, bool)>,
+    /// The box `adjacent` will be fitted to, when it is a PNG: its picture is kept under it, and made for another box is never found.
+    #[cfg(windows)]
+    adjacent_bounds: Option<(u32, u32)>,
     #[cfg(windows)]
     warm: Option<Task<()>>,
     #[cfg(windows)]
@@ -260,7 +297,10 @@ struct PlayerUi {
     /// Play was pressed at least once: a video now shows in the host window.
     started: bool,
     video: Option<RdVideo>,
+    /// The sound our own player plays now (see `own_sound`); let go while it is paused.
+    sound: Option<crate::sound_helper::Playing>,
     /// rustdecoder cannot play this video (the graphics card does not decode it, say): Windows' own player does, as in DirectLook.
+    /// The same for a sound our own player could not begin.
     mf: bool,
     failed: bool,
     /// The video's screen rect last sent to the host.
@@ -276,7 +316,7 @@ struct PlayerUi {
 impl PlayerUi {
     /// Whether this plays in the preview host (audio, and a video of Windows' player), not in a window of its own.
     fn in_host(&self) -> bool {
-        self.started && (self.rect.is_none() || self.mf)
+        self.started && (self.mf || (self.rect.is_none() && !own_sound(&self.path)))
     }
 
     /// Leaves the file to Windows' player: the next frame starts it in the same place.
@@ -299,6 +339,23 @@ impl PlayerUi {
         self._poll = None;
     }
 }
+
+/// Whether a sound is played by our own player (in its helper process) and not by Windows'.
+///
+/// WHY (issue 8090): Windows plays OGG only with the Web Media Extensions, which Windows LTSC comes without. Play did nothing there,
+/// while the same file played in DirectLook, which has always used our player.
+fn own_sound(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ogg") || e.eq_ignore_ascii_case("opus"))
+}
+
+/// Where (0 to 1) a sound of our own player goes on from: not from the end, there it starts over.
+fn sound_from(position: f64, duration: f64) -> Option<f32> {
+    let place = position / duration;
+    (duration > 0.0 && place > 0.0 && place < SOUND_END).then_some(place as f32)
+}
+
+/// From here on a sound has played to its end.
+const SOUND_END: f64 = 0.999;
 
 /// A screen rectangle as the preview host takes it.
 #[cfg(windows)]
@@ -586,8 +643,7 @@ fn sheet_view(id: &'static str, text: &str, p: &Palette, window: &mut Window, cx
         let name = if sheet.name.is_empty() { format!("{}", i + 1) } else { sheet.name.clone() };
         let (chosen, scroll) = (chosen.clone(), scroll.clone());
         tabs = tabs.child(
-            div()
-                .id((id, 100 + i))
+            rf_ui::a11y::tab(div().id((id, 100 + i)), name.clone(), on)
                 .px_3()
                 .py_1()
                 .rounded(theme::RADIUS_SM)
@@ -761,6 +817,9 @@ fn is_text_like(e: &Entry) -> bool {
         lower.as_str(),
         "makefile"
             | "gnumakefile"
+            | "go.mod"
+            | "go.sum"
+            | "go.work"
             | "dockerfile"
             | "license"
             | "copying"
@@ -933,6 +992,8 @@ impl Preview {
             #[cfg(windows)]
             adjacent: None,
             #[cfg(windows)]
+            adjacent_bounds: None,
+            #[cfg(windows)]
             warm: None,
             #[cfg(windows)]
             power_watch: None,
@@ -1020,6 +1081,34 @@ impl Preview {
         } else {
             self.histogram = None;
         }
+        // Ask for the selected picture first. A change of selection drops the task.
+        #[cfg(windows)]
+        if want <= 1024 && copy_dir.is_none() && (thumb.is_some() || (wants && self.adjacent.as_ref().is_some_and(|(_, early)| *early)))
+            && let Some((next, early)) = self.adjacent.take()
+        {
+            self.power_watch.get_or_insert_with(rf_win::sysstatus::power::watch_energy_saver);
+            let directory = dir.to_path_buf();
+            let bounds = self.adjacent_bounds;
+            self.warm = Some(cx.spawn(async move |this, cx| {
+                if !early {
+                    cx.background_executor().timer(std::time::Duration::from_millis(110)).await;
+                }
+                let drive = directory.clone();
+                if !cx.background_executor().spawn(async move {
+                    rf_win::sysstatus::power::can_prefetch() && rf_win::organize::on_fixed_drive(&drive)
+                }).await {
+                    return;
+                }
+                let _ = this.update(cx, |pv, cx| {
+                    if cx.global::<crate::settings::Settings>().preview_prefetch_jpeg
+                        && (!early || !pv.images.read(cx).picture_waiting())
+                        && (bounds.is_some() || !pv.images.read(cx).pane_photo_cached(&directory, &next, want))
+                    {
+                        pv.images.update(cx, |cache, cx| { let _ = cache.pane_picture(&directory, &next, want, bounds, cx); });
+                    }
+                });
+            }));
+        }
         match thumb {
             Some(im) => {
                 #[cfg(windows)]
@@ -1028,27 +1117,6 @@ impl Preview {
                     self.free_draft(cx);
                 }
                 self.trace.shown();
-                // Only warm one adjacent JPEG after the selected photo has settled.
-                // A selection change drops the timer before it submits more work.
-                #[cfg(windows)]
-                if want <= 1024 && copy_dir.is_none() && let Some(next) = self.adjacent.take() {
-                    self.power_watch.get_or_insert_with(rf_win::sysstatus::power::watch_energy_saver);
-                    let directory = dir.to_path_buf();
-                    self.warm = Some(cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(std::time::Duration::from_millis(110)).await;
-                        let drive = directory.clone();
-                        if !cx.background_executor().spawn(async move {
-                            rf_win::sysstatus::power::can_prefetch() && rf_win::organize::on_fixed_drive(&drive)
-                        }).await {
-                            return;
-                        }
-                        let _ = this.update(cx, |pv, cx| {
-                            if cx.global::<crate::settings::Settings>().preview_prefetch_jpeg && !pv.images.read(cx).pane_photo_cached(&directory, &next, want) {
-                                pv.images.update(cx, |cache, cx| { let _ = cache.pane_picture(&directory, &next, want, None, cx); });
-                            }
-                        });
-                    }));
-                }
                 self.last_thumb = Some((im.clone(), hold_generation(dir, e)));
                 Some(im)
             }
@@ -1483,7 +1551,7 @@ impl Preview {
         let Some((path, _)) = self.target.clone() else { return };
         let Some(media) = self.real_of(&path) else { return };
         let resume_at = self.resume.as_ref().filter(|r| r.0 == path).map(|r| r.1);
-        let pl = self.player.get_or_insert_with(|| PlayerUi { path: path.clone(), started: false, video: None, mf: false, failed: false, rect: None, state: None, bar: Default::default(), resume_at, _poll: None });
+        let pl = self.player.get_or_insert_with(|| PlayerUi { path: path.clone(), started: false, video: None, sound: None, mf: false, failed: false, rect: None, state: None, bar: Default::default(), resume_at, _poll: None });
         if video && !pl.mf {
             if let Some(player) = &pl.video {
                 player.toggle();
@@ -1492,6 +1560,27 @@ impl Preview {
                 pl.started = true;
                 pl.failed = false;
             }
+            cx.notify();
+            return;
+        }
+        if !video && !pl.mf && own_sound(&path) {
+            if pl.sound.take().is_some() {
+                // (the helper lets the file go; Play opens it again at this place)
+                if let Some(st) = pl.state.as_mut() {
+                    st.playing = false;
+                }
+                pl._poll = None;
+                cx.notify();
+                return;
+            }
+            let left = self.resume.as_ref().filter(|r| r.0 == path).map(|r| (r.1, r.2));
+            let from = pl.state.map(|s| (s.position, s.duration)).or(left).and_then(|(at, len)| sound_from(at, len));
+            pl.started = true;
+            pl.sound = crate::sound_helper::play(media.clone(), 1.0);
+            if let (Some(sound), Some(place)) = (&pl.sound, from) {
+                sound.seek(place);
+            }
+            self.poll_sound(media, owner, cx);
             cx.notify();
             return;
         }
@@ -1507,6 +1596,70 @@ impl Preview {
             rf_win::preview_host::begin_show(owner);
             rf_win::sta::run_preview(move |_| rf_win::preview_host::media_play_from(owner, &media, None, from));
         }
+        self.poll_host(cx);
+        cx.notify();
+    }
+
+    /// Follows our own player's sound for the bar and the time, until it stops.
+    fn poll_sound(&mut self, media: PathBuf, owner: isize, cx: &mut Context<Self>) {
+        const EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+        /// A file that has not begun after this many looks (5 s) is left to Windows' player.
+        const LOOKS: u32 = 50;
+        let Some(pl) = self.player.as_mut() else { return };
+        pl._poll = Some(cx.spawn(async move |this, cx| {
+            let mut waited = 0u32;
+            loop {
+                cx.background_executor().timer(EVERY).await;
+                let media = media.clone();
+                let alive = this.update(cx, |pv, cx| {
+                    let Some(pl) = pv.player.as_mut() else { return false };
+                    let Some(sound) = &pl.sound else {
+                        // (the helper's thread could not be started)
+                        pl._poll = None;
+                        pv.sound_to_windows(media, owner, cx);
+                        return false;
+                    };
+                    let begun = sound.place().map(|place| (f64::from(place), f64::from(sound.seconds())));
+                    let over = sound.over();
+                    let before = pl.state;
+                    let mut goes_on = !over;
+                    match begun {
+                        Some((place, seconds)) => {
+                            goes_on &= place < SOUND_END;
+                            pl.state = Some(rf_win::preview_host::MediaState { playing: goes_on, position: place * seconds, duration: seconds });
+                        }
+                        None => {
+                            waited += 1;
+                            goes_on &= waited < LOOKS;
+                        }
+                    }
+                    if !goes_on {
+                        pl.sound = None;
+                        pl._poll = None; // drops this task after the update
+                    }
+                    if pl.state != before || !goes_on {
+                        cx.notify();
+                    }
+                    if !goes_on && begun.is_none() {
+                        pv.sound_to_windows(media, owner, cx);
+                    }
+                    goes_on
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Our own player could not begin this sound: Windows' player gets it, as it did before there was a choice.
+    fn sound_to_windows(&mut self, media: PathBuf, owner: isize, cx: &mut Context<Self>) {
+        let Some(pl) = self.player.as_mut() else { return };
+        log::info!("preview: our own player did not begin this sound; Windows' player is asked");
+        pl.mf = true;
+        let from = pl.resume_at.take();
+        rf_win::preview_host::begin_show(owner);
+        rf_win::sta::run_preview(move |_| rf_win::preview_host::media_play_from(owner, &media, None, from));
         self.poll_host(cx);
         cx.notify();
     }
@@ -1720,8 +1873,7 @@ impl Preview {
             .gap_2()
             .items_center()
             .child(
-                div()
-                    .id("pl-toggle")
+                rf_ui::a11y::button(div().id("pl-toggle"), if playing { t!("Duraklat") } else { t!("Oynat") })
                     .size(px(32.))
                     .flex_shrink_0()
                     .flex()
@@ -1761,6 +1913,10 @@ impl Preview {
                             if let Some(pl) = this.player.as_mut().filter(|pl| pl.started) {
                                 if let Some(player) = &pl.video {
                                     player.seek_fraction(f);
+                                } else if let Some(sound) = &pl.sound {
+                                    sound.seek(f as f32);
+                                } else if own_sound(&pl.path) && !pl.mf {
+                                    // (paused: Play goes on from the place set below)
                                 } else if !video || pl.mf {
                                     rf_win::sta::run_preview(move |_| rf_win::preview_host::media_seek(f));
                                 }
@@ -1958,14 +2114,10 @@ impl Preview {
         #[cfg(windows)]
         let next = if enabled && matches!(target_decision(&self.target, &target), TargetDecision::New) {
             target.as_ref().and_then(|(path, entry)| {
-                if !(entry.ext.eq_ignore_ascii_case("jpg") || entry.ext.eq_ignore_ascii_case("jpeg"))
+                if !crate::folder_view::is_photo(&entry.ext)
                     || path.starts_with(r"\") || crate::nav_touch::may_hold_archive(path)
                     || rf_win::ftp::is_remote(path) || rf_win::sftp::is_sftp(path) || entry.is_cloud_placeholder() { return None; }
-                let [before, after] = folder.read(cx).photo_neighbours(path)?;
-                let backward = after.as_ref().is_some_and(|e| self.target.as_ref().is_some_and(|(old, _)| {
-                    old.parent() == path.parent() && old.file_name() == Some(std::ffi::OsStr::new(&*e.name))
-                }));
-                if backward { before } else { after }
+                next_picture(self.target.as_ref().map(|(old, _)| old.as_path()), path, entry, folder.read(cx).photo_neighbours(path)?)
             })
         } else { None };
         self.set_target(target, cx);
@@ -2701,8 +2853,10 @@ fn prop_row(p: &Palette, k: &'static str, v: String) -> impl IntoElement {
         .child(div().flex_1().min_w_0().overflow_hidden().child(v))
 }
 
-/// The height of the bar over the pane while two files are selected (issue 1915).
-const PAIR_BAR_H: f32 = 36.;
+/// The height of the bar over the pane while two files are selected (issue 1915): the column header's, which it stands beside.
+fn pair_bar_height(cx: &App) -> f32 {
+    crate::folder_view::header_height(cx.global::<crate::settings::Settings>())
+}
 
 impl Render for Preview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2729,8 +2883,8 @@ impl Render for Preview {
             }
             None => {
                 // the bottom pane lays its parts out from its height (`render_wide`): the bar takes its share of it
-                let wide = self.wide;
-                self.wide = wide.map(|(w, h)| (w, (h - PAIR_BAR_H).max(0.)));
+                let (wide, bar_h) = (self.wide, pair_bar_height(cx));
+                self.wide = wide.map(|(w, h)| (w, (h - bar_h).max(0.)));
                 let body = self.render_pane(window, cx);
                 self.wide = wide;
                 body
@@ -2753,7 +2907,7 @@ impl Preview {
         h_flex()
             .w_full()
             .flex_shrink_0()
-            .h(px(PAIR_BAR_H))
+            .h(px(pair_bar_height(cx)))
             .px_3()
             .gap_2()
             .items_center()
@@ -2761,11 +2915,10 @@ impl Preview {
             .border_color(p.divider)
             .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_sm().text_color(p.text_secondary).child(label))
             .child(
-                div()
-                    .id("pair-compare")
+                rf_ui::a11y::button(div().id("pair-compare"), words)
                     .flex_shrink_0()
                     .px_3()
-                    .py_1()
+                    .py(px(2.))
                     .rounded(theme::RADIUS_SM)
                     .bg(p.hover)
                     .hover(|s| s.bg(p.pressed))
@@ -2917,13 +3070,19 @@ impl Preview {
                 }
             } else {
                 let st = cx.global::<crate::settings::Settings>();
-                let bounds = if !fill && st.preview_position.is_right() {
+                let bounds = |e: &Entry| {
+                    if fill || !st.preview_position.is_right() {
+                        return None;
+                    }
                     // The column's left border and p_3 padding, and the picture's vertical inset below.
                     let width = st.preview_width - 1. - 1.5 * f32::from(window.rem_size());
-                    png_bounds(&e, width, picture_h - 12., window.scale_factor())
-                } else {
-                    None
+                    png_bounds(e, width, picture_h - 12., window.scale_factor())
                 };
+                #[cfg(windows)]
+                {
+                    self.adjacent_bounds = self.adjacent.as_ref().and_then(|(next, _)| bounds(next));
+                }
+                let bounds = bounds(&e);
                 self.thumb_or_hold(&dir, &e, want, bounds, cx)
             };
             // Settings › "Windows' icons while pictures load" › "Preview pane": what has no picture shows Windows' own big icon for its
@@ -2977,8 +3136,7 @@ impl Preview {
                     .child(div().max_w(px(150.)).overflow_hidden().whitespace_nowrap().text_xs().text_color(p.text_secondary).child(crate::rtl::display_text(&name)))
                     .when(self.peek_click.is_some(), |d| {
                         d.child(
-                            div()
-                                .id("pv-peek-close")
+                            rf_ui::a11y::button(div().id("pv-peek-close"), t!("Kapat"))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(p.pressed))
                                 .child(Icon::new(L::X).size(icon::XS).text_color(p.text_secondary))
@@ -3115,8 +3273,7 @@ impl Preview {
             let asked = self.folder_size.as_ref().is_some_and(|(fp, _)| *fp == path);
             (cx.global::<crate::settings::Settings>().preview_folder_size_on_request && !asked && crate::archive_view::folder_has_size(&path)).then(|| {
                 let path2 = path.clone();
-                div()
-                    .id("folder-size-btn")
+                rf_ui::a11y::button(div().id("folder-size-btn"), t!("Boyutu hesapla"))
                     .px_3()
                     .py_1p5()
                     .rounded(theme::RADIUS_SM)
@@ -3134,8 +3291,7 @@ impl Preview {
         } else {
             let path2 = path.clone();
             Some(
-                div()
-                    .id("hash-btn")
+                rf_ui::a11y::button(div().id("hash-btn"), t!("Hash hesapla (MD5, SHA…)"))
                     .px_3()
                     .py_1p5()
                     .rounded(theme::RADIUS_SM)
@@ -3422,7 +3578,7 @@ mod tests {
     #[test]
     fn common_extensionless_text_files_are_text_like() {
         let entry = |name: &str| rf_core::Entry::new(name, rf_core::EntryKind::File, 256, 0, 0, 0);
-        for name in ["Makefile", "Dockerfile", "LICENSE", "README", ".bashrc", ".gitconfig", "hosts"] {
+        for name in ["Makefile", "go.mod", "Dockerfile", "LICENSE", "README", ".bashrc", ".gitconfig", "hosts"] {
             assert!(super::is_text_like(&entry(name)), "expected {name} to preview as text");
         }
         assert!(!super::is_text_like(&entry("archive.zip")));
@@ -3551,6 +3707,13 @@ mod tests {
     #[test]
     fn a_file_stopped_part_way_goes_on_from_there_and_one_at_either_end_starts_over() {
         assert_eq!(left_at(95.5, 240.0), Some(95.5));
+        // a sound of our own player goes on from its place, and starts over at its end
+        assert_eq!(super::sound_from(60.0, 240.0), Some(0.25));
+        assert_eq!(super::sound_from(240.0, 240.0), None);
+        assert_eq!(super::sound_from(0.0, 240.0), None);
+        assert_eq!(super::sound_from(0.0, 0.0), None);
+        assert!(super::own_sound(std::path::Path::new("a.OGG")) && super::own_sound(std::path::Path::new("a.opus")));
+        assert!(!super::own_sound(std::path::Path::new("a.mp3")) && !super::own_sound(std::path::Path::new("ogg")));
         assert_eq!(left_at(1.0, 240.0), None, "it had hardly begun");
         assert_eq!(left_at(239.0, 240.0), None, "it was at its end");
         assert_eq!(left_at(240.0, 240.0), None);

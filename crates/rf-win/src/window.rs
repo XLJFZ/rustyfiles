@@ -12,6 +12,8 @@ pub fn set_topmost(hwnd: isize, on: bool) -> windows::core::Result<()> {
     unsafe { SetWindowPos(HWND(hwnd as *mut _), Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) }
 }
 
+pub fn set_title(hwnd: isize, title: &str) { use windows::Win32::UI::WindowsAndMessaging::SetWindowTextW; let wide: Vec<u16> = title.encode_utf16().chain([0]).collect(); unsafe { let _ = SetWindowTextW(HWND(hwnd as *mut _), windows::core::PCWSTR(wide.as_ptr())); } }
+
 pub fn is_topmost(hwnd: isize) -> bool {
     let ex = unsafe { GetWindowLongPtrW(HWND(hwnd as *mut _), GWL_EXSTYLE) };
     ex as u32 & WS_EX_TOPMOST.0 != 0
@@ -398,6 +400,35 @@ pub fn set_owner(hwnd: isize, owner: isize) {
     unsafe {
         SetWindowLongPtrW(HWND(hwnd as *mut _), GWLP_HWNDPARENT, owner);
     }
+}
+
+/// Whether the program behind `hwnd` hides it by cloaking it. (The shell's own cloaking, a window on another virtual desktop, is not
+/// this.)
+fn cloaked_by_app(hwnd: isize) -> bool {
+    use windows::Win32::Graphics::Dwm::{DWM_CLOAKED_APP, DWMWA_CLOAKED, DwmGetWindowAttribute};
+    let mut state = 0u32;
+    // SAFETY: a plain query into a local; a window that is gone gives an error and leaves it 0.
+    let _ = unsafe { DwmGetWindowAttribute(HWND(hwnd as *mut _), DWMWA_CLOAKED, &mut state as *mut u32 as *mut _, size_of::<u32>() as u32) };
+    state & DWM_CLOAKED_APP != 0
+}
+
+/// Shows a window of ours that its cloaked owner keeps out of sight, and says whether it had to.
+///
+/// WHY (issue 8237): Dia asks for the Save dialog from its about:blank download window. Its log had the picker in front and above that
+/// owner, and nobody saw it. MEASURED (2026-12-30, Windows 11 26300): a window is cloaked together with its owner, also when it gets
+/// that owner afterwards; taking the owner off does not bring it back, uncloaking it after that does. So the picker lets go of the
+/// owner here and stands on its own.
+pub fn show_without_cloaked_owner(hwnd: isize) -> bool {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    let owner = owner_of(hwnd);
+    if owner == 0 || !cloaked_by_app(owner) || !cloaked_by_app(hwnd) {
+        return false;
+    }
+    set_owner(hwnd, 0);
+    let off = windows::core::BOOL(0);
+    // SAFETY: `hwnd` is a window of this process and the value is a BOOL, as the attribute asks.
+    let _ = unsafe { DwmSetWindowAttribute(HWND(hwnd as *mut _), DWMWA_CLOAK, &off as *const _ as _, size_of_val(&off) as u32) };
+    true
 }
 
 /// Puts `hwnd` above the window that owns it, without activating anything.
@@ -1095,6 +1126,34 @@ mod window_at_point_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue 8237: a window goes out of sight with its cloaked owner and stands on its own afterwards; one whose owner is seen keeps it.
+    #[test]
+    fn a_window_hidden_by_its_cloaked_owner_is_shown_without_it() {
+        use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, SW_SHOWNOACTIVATE, ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP};
+        let make = || {
+            let ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            let h = unsafe { CreateWindowExW(ex, windows::core::w!("STATIC"), None, WS_POPUP, -30000, -30000, 10, 10, None, None, None, None) }.unwrap();
+            let _ = unsafe { ShowWindow(h, SW_SHOWNOACTIVATE) };
+            h
+        };
+        let (owner, ours) = (make(), make());
+        let (o, w) = (owner.0 as isize, ours.0 as isize);
+        set_owner(w, o);
+        assert!(!show_without_cloaked_owner(w), "the owner is there to see");
+        assert_eq!(owner_of(w), o);
+        let on = windows::core::BOOL(1);
+        unsafe { DwmSetWindowAttribute(owner, DWMWA_CLOAK, &on as *const _ as _, size_of_val(&on) as u32) }.unwrap();
+        assert!(cloaked_by_app(w), "Windows hides it with its owner");
+        assert!(show_without_cloaked_owner(w));
+        assert!(!cloaked_by_app(w) && owner_of(w) == 0);
+        assert!(!show_without_cloaked_owner(w), "nothing left to do");
+        unsafe {
+            let _ = DestroyWindow(ours);
+            let _ = DestroyWindow(owner);
+        }
+    }
     use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEACTIVATE;
 
     #[test]

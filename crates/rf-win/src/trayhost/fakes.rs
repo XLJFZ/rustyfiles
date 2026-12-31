@@ -303,6 +303,7 @@ impl TrayWindow for FakeWindow {
     }
 }
 
+#[derive(Clone)]
 pub struct FakeBroadcast {
     pub log: CallLog,
 }

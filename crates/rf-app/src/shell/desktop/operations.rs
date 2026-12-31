@@ -367,6 +367,8 @@ impl DesktopView {
     // ---------- delete ----------
 
     pub(super) fn delete_selection(&mut self, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // (a second click still waiting to become a rename would open its box under the delete question, issue 8703)
+        self.slow_click = None;
         let ids = self.selection_ids();
         if ids.is_empty() || self.renaming.is_some() {
             return;

@@ -116,6 +116,8 @@ pub struct Shared {
     /// Win+A (bit 0) and Win+N (bit 1) are ours: they open the dock's control centre and notifications instead of Windows' Quick
     /// Settings and notification panel, which Explorer answers beside the dock.
     panels_on: AtomicU8,
+    /// Win+X is ours beside Explorer too: with its taskbar hidden, Explorer's own menu does not come up (issue 8067).
+    system_menu_on: AtomicBool,
     /// The low 48 bits hold the panel deadline in ms (zero when closed). The high 16 bits
     /// distinguish an emoji session from the clipboard list, whose lease the heartbeat renews.
     clip_until: AtomicU64,
@@ -174,6 +176,7 @@ impl Shared {
             delivery_failed: AtomicBool::new(false),
             digits_on: AtomicBool::new(false),
             search_on: AtomicBool::new(false),
+            system_menu_on: AtomicBool::new(false),
             panels_on: AtomicU8::new(0),
             task_manager_on: AtomicBool::new(false),
             volume_on: AtomicBool::new(false),
@@ -333,6 +336,15 @@ impl Shared {
     /// Win+S and Win+Q are to be taken ([`Shared::search_on`]).
     pub fn set_search(&self, on: bool) {
         self.search_on.store(on, Ordering::Relaxed);
+    }
+
+    pub fn system_menu_on(&self) -> bool {
+        self.system_menu_on.load(Ordering::Relaxed)
+    }
+
+    /// Win+X is to be taken ([`Shared::system_menu_on`]).
+    pub fn set_system_menu(&self, on: bool) {
+        self.system_menu_on.store(on, Ordering::Relaxed);
     }
 
     /// Whether the chord `c` of the dock's panels (Win+A, Win+N) is to be taken.

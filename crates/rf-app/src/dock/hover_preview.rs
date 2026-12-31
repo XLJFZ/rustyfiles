@@ -920,6 +920,8 @@ impl Render for PreviewView {
             let live = matches!(self.pictures.get(i), Some(Picture::Live(_)));
             let hot = self.hover == Some(i);
             let title: SharedString = if card.title.trim().is_empty() { crate::t!("(adsız)").into() } else { card.title.clone().into() };
+            let close_label = format!("{}: {}", crate::t!("Pencereyi kapat"), title);
+            let card_label = title.clone();
             let win = card.win;
             // the picture box: DWM draws the live window in it, on the glass; a window with no live picture shows the app's large icon
             // on a tile of its own
@@ -951,8 +953,7 @@ impl Render for PreviewView {
                 .child(div().size(px(16.)).flex_shrink_0().when_some(self.icon_small.clone(), |d, img| d.child(gpui::img(img).size(px(16.)))))
                 .child(div().flex_1().min_w_0().truncate().child(title))
                 .child(
-                    div()
-                        .id(("pv-close", i))
+                    rf_ui::a11y::button(div().id(("pv-close", i)), close_label)
                         .size(px(preview::CLOSE_SIZE))
                         .flex_shrink_0()
                         .flex()
@@ -996,7 +997,9 @@ impl Render for PreviewView {
                     }
                 };
                 let width = (b.picture_in_card[2] / actions.len() as f32).min(if self.images[i][j].is_none() { 56. } else { 36. });
-                bar = bar.child(div().id(("preview-action", i * 8 + j)).w(px(width)).h(px((bar_h - 2.).max(0.)))
+                let action_base = div().id(("preview-action", i * 8 + j));
+                let action_base = if tip.is_empty() { action_base } else { rf_ui::a11y::menu_button(action_base, tip.clone(), enabled) };
+                bar = bar.child(action_base.w(px(width)).h(px((bar_h - 2.).max(0.)))
                     .flex().items_center().justify_center().rounded(px(6.)).overflow_hidden()
                     .when(!tip.is_empty(), |d| d.tooltip(move |_, cx| rf_ui::tooltip::text(tip.clone(), cx)))
                     .when(!enabled, |d| d.opacity(0.42))
@@ -1007,8 +1010,7 @@ impl Render for PreviewView {
                         })).child(content));
             }
             root = root.child(
-                div()
-                    .id(("pv-card", i))
+                rf_ui::a11y::button(div().id(("pv-card", i)), card_label)
                     .absolute()
                     .left(px(x))
                     .top(px(y))

@@ -83,6 +83,7 @@
 > [!IMPORTANT]
 > **請只從本儲存庫的 [Releases](https://github.com/gelenmedya/rustyfiles/releases)、[rustyfiles.com](https://rustyfiles.com)（其中連結到此處）、其 [Scoop bucket](https://github.com/gelenmedya/scoop-rustyfiles) 或 [SourceForge 鏡像](https://sourceforge.net/projects/rustyfiles/) 取得 rustyfiles。**
 > 已安裝的版本會從 Releases 自動更新。rustyfiles.org 等網站，以及在其他帳號下的本儲存庫副本，都不是我們的；rustyfiles.org 提供的下載檔也不是我們的檔案。rustyfiles 的任何人都不會要求你把指令貼到 PowerShell 或「執行」方塊來安裝或修復：任何留言或訊息如此要求，就是惡意軟體。GitHub 會在每個發行檔旁顯示其 SHA-256，而每個版本的發行說明結尾都附有其 VirusTotal 掃描結果。
+> rustyfiles 沒有 Telegram 群組或頻道：在那裡提供「測試版」的群組不是我們的。除 GitHub 外，我們在 [Discord](https://discord.gg/rustyfiles), [X](https://x.com/rustyfilesapp), [Reddit](https://www.reddit.com/r/rustyfilesapp/) 和 [YouTube](https://www.youtube.com/@rustyfilesapp)。
 
 <p align="center">
   <a href="https://trendshift.io/repositories/346358?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-346358"><img alt="rustyfiles on Trendshift: repository of the day" src="https://trendshift.io/api/badge/trendshift/repositories/346358/daily" width="250" height="55"></a>
@@ -343,7 +344,7 @@ rustyfiles 自己的下載管理員，是一個附加元件：設定 › 增益�
 - **HyperIsland**（設定 › Dock 與桌面 › 應用程式，預設關閉）：中間的島上方會浮現一個膠囊，顯示剛剛發生的變化：音量、亮度、剛開始播放的歌曲（附進度拖曳列）、耳機、充電器、鍵盤語言、可安全移除的 USB 隨身碟，以及耗時較久的複製、移動與下載及其進度。
 - **表情符號面板與剪貼簿記錄。** <kbd>Win</kbd>+<kbd>.</kbd> 開啟我們自己的表情符號、顏文字與符號面板，可用你的語言搜尋，並沿用你的主題與視窗材質。在殼層模式下，<kbd>Win</kbd>+<kbd>V</kbd> 顯示剪貼簿記錄，每張複製的圖片都附一個小縮圖。可在 設定 › 鍵盤與滑鼠 › 各處的快捷鍵 中開啟它們。
 - **作為殼層。** 沒有 Explorer 時，<kbd>Win</kbd>+<kbd>R</kbd>、<kbd>Win</kbd>+<kbd>I</kbd> 與 <kbd>Win</kbd>+<kbd>Space</kbd> 仍可使用，Windows 設定可以開啟，螢幕擷取可用 <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>、控制中心的按鈕或 `rustyfiles --snip` 進行；它的通知可以複製圖片中的文字，由 Windows 內建的 OCR 辨識。
-- **HyperMouse**（預設關閉）：指標移動時會產生模糊殘影，搖動滑鼠時指標會變大。
+- **HyperMouse**（預設關閉）：指標移動時會產生模糊殘影，搖動滑鼠時指標會變大。動態模糊的靈感來自 [zox](https://github.com/Tcpzox) 的想法。
 - **每個螢幕各自的亮度。** Windows 只有筆電自身螢幕的滑桿；Dock 的控制中心則為每個螢幕都提供一個。外接螢幕透過 DDC/CI 設定，過去十五年來幾乎所有桌上型螢幕都能透過 DisplayPort、HDMI 與 DVI 支援它。若某螢幕沒有滑桿，請在螢幕自己的選單中確認 DDC/CI 已開啟；有些擴充座、KVM 切換器與轉接器不會傳遞它。
 
 </details>
@@ -526,6 +527,7 @@ rustyfiles 還很年輕，它的作者每天都用它取代 Explorer。macOS 應
 ## 收錄於
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/)，作為 File Explorer 的替代品
+- [TechSpot Downloads](https://www.techspot.com/downloads/7958-rustyfiles.html)
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity)，列於 Productivity 類別
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager)，列於 File manager 類別
 - [Scoop](https://scoop.sh)，來自其自己的 bucket（見 [安裝](#安裝)）

@@ -84,6 +84,7 @@
 > [!IMPORTANT]
 > **rustyfiles は、このリポジトリの [Releases](https://github.com/gelenmedya/rustyfiles/releases)、[rustyfiles.com](https://rustyfiles.com)（ここにリンクしています）、[Scoop バケット](https://github.com/gelenmedya/scoop-rustyfiles)、または [SourceForge のミラー](https://sourceforge.net/projects/rustyfiles/) からだけ入手してください。**
 > インストール済みのものは Releases から自動で更新されます。rustyfiles.org などのサイトや、別のアカウントにあるこのリポジトリのコピーは私のものではなく、rustyfiles.org が提供したダウンロードは私たちのファイルではありませんでした。rustyfiles の誰も、インストールや修正のためにコマンドを PowerShell や「ファイル名を指定して実行」に貼り付けるよう求めることはありません。そうするコメントやメッセージはマルウェアです。GitHub は各リリースファイルの SHA-256 をファイルの横に表示し、すべてのリリースのノートは VirusTotal のスキャン結果で終わります。
+> rustyfiles の Telegram グループやチャンネルはありません。そこで「ベータ版」を配っているグループは私たちのものではありません。GitHub 以外では [Discord](https://discord.gg/rustyfiles), [X](https://x.com/rustyfilesapp), [Reddit](https://www.reddit.com/r/rustyfilesapp/)、[YouTube](https://www.youtube.com/@rustyfilesapp) にいます。
 
 <p align="center">
   <a href="https://trendshift.io/repositories/346358?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-346358"><img alt="rustyfiles on Trendshift: repository of the day" src="https://trendshift.io/api/badge/trendshift/repositories/346358/daily" width="250" height="55"></a>
@@ -336,7 +337,7 @@ rustyfiles 独自のダウンロードマネージャーで、アドオンです
 - **HyperIsland**（設定 › Dock とデスクトップ › アプリ、既定ではオフ）: 真ん中の島の上にカプセルが現れて、いま変わったことを見せます。音量、明るさ、始まった曲（シークバー付き）、ヘッドセット、充電器、キーボードの言語、安全に取り外せる USB ドライブ、そして時間のかかるコピー、移動、ダウンロードとその進み具合です。
 - **絵文字パネルとクリップボードの履歴。** <kbd>Win</kbd>+<kbd>.</kbd> で、絵文字、顔文字、記号の独自パネルが開きます。お使いの言語で検索でき、テーマとウィンドウの素材に合わせて表示されます。シェルモードでは <kbd>Win</kbd>+<kbd>V</kbd> でクリップボードの履歴が表示され、コピーした画像にはそれぞれ小さなサムネイルが付きます。設定 › キーボードとマウス › どこでも使えるショートカット でオンにします。
 - **シェルとして。** Explorer がなくても <kbd>Win</kbd>+<kbd>R</kbd>、<kbd>Win</kbd>+<kbd>I</kbd>、<kbd>Win</kbd>+<kbd>Space</kbd> が動き、Windows の設定が開き、スクリーンショットは <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>、コントロールセンターのボタン、または `rustyfiles --snip` で撮れます。その通知は、Windows 自身の OCR で読み取った画像内の文字をコピーできます。
-- **HyperMouse**（既定ではオフ）: ポインターの動きがぼやけ、マウスを振るとポインターが大きくなります。
+- **HyperMouse**（既定ではオフ）: ポインターの動きがぼやけ、マウスを振るとポインターが大きくなります。モーションブラーは [zox](https://github.com/Tcpzox) さんのアイデアから生まれました。
 - **すべてのモニターの明るさ。** Windows は、ノートPCの画面にしかスライダーを持っていません。Dock のコントロールセンターは、モニターごとにスライダーを持ちます。外部モニターは DDC/CI で設定します。過去15年のほとんどのデスクトップモニターは、DisplayPort、HDMI、DVI 上でこれを話します。モニターにスライダーがない場合は、そのモニター自身のメニューで DDC/CI がオンかを確認してください。一部のドックや KVM スイッチ、アダプターはこれを通しません。
 
 </details>
@@ -509,6 +510,7 @@ rustyfiles はまだ若く、作者は Explorer の代わりに毎日使って�
 ## 掲載先
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/)（File Explorer の代替として）
+- [TechSpot Downloads](https://www.techspot.com/downloads/7958-rustyfiles.html)
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity)（Productivity の項目）
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager)（File manager の項目）
 - [Scoop](https://scoop.sh)（独自のバケットから。[インストール](#インストール)を参照）

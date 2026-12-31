@@ -81,13 +81,15 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<Mail> {
         let ms = d.to_timestamp() * 1000;
         rf_core::format::datetime_full(ms)
     });
+    // (a picture in the middle of a plain mail splits its text into parts, and they are all the message)
+    let body = m.text_bodies().map(|b| b.trim().to_string()).filter(|b| !b.is_empty()).collect::<Vec<_>>().join("\n\n");
     Some(Mail {
         subject: m.subject().unwrap_or_default().into(),
         from: addresses(m.from()).into(),
         to: addresses(m.to()).into(),
         cc: addresses(m.cc()).into(),
         date: date.unwrap_or_default().into(),
-        body: m.body_text(0).map(|b| SharedString::new(b.trim())).unwrap_or_default(),
+        body: body.into(),
         attachments: m.attachments().map(|a| (a.attachment_name().unwrap_or("?").to_string(), a.decoded_len())).collect(),
     })
 }
@@ -249,6 +251,37 @@ JVBERi0xLjQK\r\n\
         assert!(m.body.starts_with("Merhaba, ekte rapor var."));
         assert_eq!(m.attachments, vec![("rapor.pdf".to_string(), 9)]);
         assert!(!m.date.is_empty());
+    }
+
+    /// A picture put in the middle of a plain mail (as Apple Mail sends it) splits the text into two parts.
+    #[test]
+    fn the_text_after_a_picture_in_the_mail_is_shown_too() {
+        let raw = "From: Ali <ali@example.com>\r\n\
+Subject: Photo\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"b1\"\r\n\
+\r\n\
+--b1\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+\r\n\
+Here is the photo.\r\n\
+--b1\r\n\
+Content-Type: image/jpeg; name=\"a.jpg\"\r\n\
+Content-Disposition: inline; filename=\"a.jpg\"\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+/9j/4AAQ\r\n\
+--b1\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+\r\n\
+The meeting moved to Friday.\r\n\
+--b1--\r\n";
+        let m = super::parse(raw.as_bytes()).expect("parses");
+        assert_eq!(&*m.body, "Here is the photo.\n\nThe meeting moved to Friday.");
+        // the plain and the HTML form of one text are one message, not two
+        let both = "Content-Type: multipart/alternative; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain\r\n\r\nHello\r\n\
+--b1\r\nContent-Type: text/html\r\n\r\n<p>Hello</p>\r\n--b1--\r\n";
+        assert_eq!(&*super::parse(both.as_bytes()).expect("parses").body, "Hello");
     }
 
     #[test]

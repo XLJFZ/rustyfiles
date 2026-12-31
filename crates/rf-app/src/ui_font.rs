@@ -38,6 +38,16 @@ pub fn register(cx: &App) {
     }
 }
 
+/// The same for text drawn off the window (`rf_win::text_mask`), which does not see GPUI's fonts. Only the face it draws with; not on
+/// the interface thread.
+#[cfg(windows)]
+pub fn for_gdi(family: &str) {
+    static ADDED: std::sync::Once = std::sync::Once::new();
+    if family.trim().eq_ignore_ascii_case(INAL_SANS) {
+        ADDED.call_once(|| rf_win::text_mask::add_fonts([FONTS[0], FONTS[2]]));
+    }
+}
+
 /// Registers Inal Sans when `family` names it, before the theme asks for it.
 pub fn prepare(family: &str, cx: &App) {
     if family.trim().eq_ignore_ascii_case(INAL_SANS) {

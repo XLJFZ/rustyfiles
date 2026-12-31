@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::OnceLock;
@@ -89,11 +90,8 @@ impl SortSpec {
         if by_name_only && !matches!(self.key, SortKey::Name | SortKey::Path) {
             return None;
         }
-        if self.dirs_first && a.is_dir() != b.is_dir() {
-            return Some(if a.is_dir() { Ordering::Less } else { Ordering::Greater });
-        }
-        if self.files_first && a.is_dir() != b.is_dir() {
-            return Some(if a.is_dir() { Ordering::Greater } else { Ordering::Less });
+        if (self.dirs_first || self.files_first) && a.is_dir() != b.is_dir() {
+            return Some(if a.is_dir() == self.dirs_first { Ordering::Less } else { Ordering::Greater });
         }
         None
     }
@@ -129,21 +127,7 @@ impl SortSpec {
     /// only where the name decides, and must give [`natural_cmp`]'s order (a sort gives it from
     /// [`NameKeys`]).
     fn compare_with(&self, a: &Entry, b: &Entry, names: impl FnOnce() -> Ordering) -> Ordering {
-        if let Some(o) = self.folder_order(a, b) {
-            return o;
-        }
-        if let Some(o) = self.sync_none_order(a, b) {
-            return o;
-        }
-        let primary = match self.key {
-            SortKey::Name | SortKey::Tag | SortKey::Path => Ordering::Equal,
-            SortKey::Modified => a.modified_ms.cmp(&b.modified_ms),
-            SortKey::Created => a.created_ms.cmp(&b.created_ms),
-            SortKey::Size => a.size.cmp(&b.size),
-            SortKey::Type => a.ext.cmp(&b.ext),
-            SortKey::Sync => crate::sortkeys::sync_rank(a).cmp(&crate::sortkeys::sync_rank(b)),
-        };
-        self.directed(primary.then_with(names))
+        self.compare_key_with(a, b, || Ordering::Equal).then_with(|| self.directed(names()))
     }
 
     /// [`compare`](Self::compare) by the key alone, without breaking ties by name: entries the
@@ -155,6 +139,7 @@ impl SortSpec {
 
     /// [`compare_key`](Self::compare_key) with the order of the two names handed in, for a
     /// caller that made it once (see [`NameKeys`]).
+    #[inline]
     fn compare_key_with(&self, a: &Entry, b: &Entry, names: impl FnOnce() -> Ordering) -> Ordering {
         if let Some(o) = self.folder_order(a, b) {
             return o;
@@ -329,9 +314,7 @@ impl NameKeys {
         if !spread(idx.len()) {
             for &i in idx {
                 if let Some(e) = entries.get(i as usize) {
-                    let start = keys.weights.len();
-                    keys.push_key(e.shown());
-                    keys.spans[i as usize] = (start as u32, (keys.weights.len() - start) as u32);
+                    keys.spans[i as usize] = keys.push_key(e.shown());
                 }
             }
             return keys;
@@ -345,9 +328,8 @@ impl NameKeys {
                 let mut spans = Vec::with_capacity(chunk.len());
                 for &i in chunk {
                     if let Some(e) = entries.get(i as usize) {
-                        let start = piece.weights.len();
-                        piece.push_key(e.shown());
-                        spans.push((i, start as u32, (piece.weights.len() - start) as u32));
+                        let (start, len) = piece.push_key(e.shown());
+                        spans.push((i, start, len));
                     }
                 }
                 (piece, spans)
@@ -369,35 +351,36 @@ impl NameKeys {
         keys
     }
 
-    fn push_key(&mut self, name: &str) {
+    fn push_key(&mut self, name: &str) -> (u32, u32) {
+        let start = self.weights.len();
         let (stem, extension) = split_name(name);
         self.push_part(stem);
         self.weights.push(STEM_END);
         self.push_part(extension);
+        (start as u32, (self.weights.len() - start) as u32)
     }
 
     fn push_part(&mut self, name: &str) {
-        let bytes = name.as_bytes();
-        let mut chars = name.char_indices().peekable();
-        while let Some((i, c)) = chars.next() {
+        let name = as_sorted(name);
+        let mut name = &*name;
+        while let Some(c) = name.chars().next() {
             if c.is_ascii_digit() {
-                let end = digit_end(bytes, i);
-                let run = &bytes[i..end];
+                let end = digit_end(name.as_bytes(), 1);
+                let run = &name.as_bytes()[..end];
                 let zeros = run.iter().take_while(|&&d| d == b'0').count();
                 self.weights.push(DIGIT_RUN);
                 self.weights.push((run.len() - zeros) as u32 + 1);
                 self.weights.extend(run[zeros..].iter().map(|&d| u32::from(d - b'0') + 1));
                 self.weights.push(run.len() as u32 + 1);
-                while chars.peek().is_some_and(|&(k, _)| k < end) {
-                    chars.next();
-                }
+                name = &name[end..];
             } else {
                 let w = rank(c);
                 self.weights.push(w);
-                if w >= OTHER {
+                if w >= OTHER && self.collate.is_some() {
                     self.others.resize(self.weights.len(), '\0');
                     self.others[self.weights.len() - 1] = c;
                 }
+                name = &name[c.len_utf8()..];
             }
         }
     }
@@ -522,6 +505,7 @@ impl SortSpec {
 
     /// [`compare_then`](Self::compare_then) with the order of the two names handed in, so a
     /// sort of several keys makes each name's key once too (see [`NameKeys`]).
+    #[inline]
     fn compare_then_with(&self, then: &SortThen, a: &Entry, b: &Entry, names: impl Fn() -> Ordering) -> Ordering {
         if then.is_empty() {
             return self.compare_with(a, b, &names);
@@ -535,7 +519,7 @@ impl SortSpec {
             let next = SortSpec { key: *key, dir: *dir, dirs_first: false, files_first: false };
             o = next.compare_key_with(a, b, &names);
         }
-        o.then_with(|| names())
+        if o == Ordering::Equal && self.key != SortKey::Name && then.position(SortKey::Name).is_none() { names() } else { o }
     }
 
     /// [`sort_indices`](Self::sort_indices) with `then`. For a key that needs ranks the chain is
@@ -544,10 +528,10 @@ impl SortSpec {
         if then.is_empty() || self.key.needs_ranks() {
             return self.sort_indices(entries, idx);
         }
-        // Names decide ties as often as the single-key path (`names_decide`), and are asked
-        // directly when they stand in the chain or only at the end of it.
-        let by_name = self.names_decide() || then.position(SortKey::Name).is_some();
-        if !by_name {
+        // A date usually settles the order before the name, even inside a type or sync group.
+        let by_date = matches!(self.key, SortKey::Modified | SortKey::Created)
+            || (self.key != SortKey::Name && matches!(then.keys[0], Some((SortKey::Modified | SortKey::Created, _))));
+        if by_date || (!self.names_decide() && then.position(SortKey::Name).is_none()) {
             sort_big(idx, |&x, &y| self.compare_then(then, &entries[x as usize], &entries[y as usize]));
             return;
         }
@@ -608,11 +592,7 @@ fn natural_cmp_inner(collate: Option<fn(char, char) -> Ordering>, a: &str, b: &s
 /// whole, or the stems "1" and "1.9" would put 1.10 before 1.9.1.
 fn split_name(name: &str) -> (&str, &str) {
     let Some(dot) = name.rfind('.') else { return (name, "") };
-    if name[dot + 1..].contains(['/', '\\']) {
-        return (name, "");
-    }
-    let part_start = name[..dot].rfind(['/', '\\']).map_or(0, |slash| slash + 1);
-    if part_start == dot || !is_extension(&name[dot + 1..]) {
+    if dot == 0 || matches!(name.as_bytes()[dot - 1], b'/' | b'\\') || !is_extension(&name[dot + 1..]) {
         return (name, "");
     }
     (&name[..dot], &name[dot + 1..])
@@ -625,12 +605,36 @@ fn is_extension(ext: &str) -> bool {
     (ext.starts_with(char::is_alphabetic) && ext.chars().all(char::is_alphanumeric)) || FROM_A_DIGIT.iter().any(|e| ext.eq_ignore_ascii_case(e))
 }
 
+/// `part` with every letter and the separate marks written after it as one character, which [`rank`] and the collation know. A Mac
+/// writes names the other way (é as e and U+0301), and the lone accent weighed more than any letter: "Résumé" copied from a Mac
+/// stood after "Rezept" (issue #8548).
+fn composed(part: &str) -> Cow<'_, str> {
+    use unicode_normalization::{IsNormalized, UnicodeNormalization as _, is_nfc_quick};
+    if part.is_ascii() || is_nfc_quick(part.chars()) == IsNormalized::Yes { Cow::Borrowed(part) } else { Cow::Owned(part.nfc().collect()) }
+}
+
+/// `part` with the German sharp s as the two letters it is sorted as: alone it stood after z, so "Fußball" came after "Futter"
+/// (issue #8549).
+fn sharp_s_as_two(part: &str) -> Cow<'_, str> {
+    const SHARP_S: [char; 2] = ['ß', 'ẞ'];
+    if part.is_ascii() || !part.contains(SHARP_S) { Cow::Borrowed(part) } else { Cow::Owned(part.replace(SHARP_S, "ss")) }
+}
+
+/// `part` in the spelling its order is taken from: see [`composed`] and [`sharp_s_as_two`].
+fn as_sorted(part: &str) -> Cow<'_, str> {
+    match composed(part) {
+        Cow::Borrowed(p) => sharp_s_as_two(p),
+        Cow::Owned(p) => Cow::Owned(sharp_s_as_two(&p).into_owned()),
+    }
+}
+
 /// One part of a name in [`natural_cmp`] order. Parts that weigh the same compare equal
 /// here. The whole name breaks that tie once both parts have had their say.
 fn natural_cmp_part(collate: Option<fn(char, char) -> Ordering>, a: &str, b: &str) -> Ordering {
     if a.is_ascii() && b.is_ascii() {
         return natural_ascii(a.as_bytes(), b.as_bytes());
     }
+    let (a, b) = (&*as_sorted(a), &*as_sorted(b));
     let mut ai = a.char_indices().peekable();
     let mut bi = b.char_indices().peekable();
     loop {
@@ -709,9 +713,11 @@ fn natural_ascii(a: &[u8], b: &[u8]) -> Ordering {
             i = ea;
             j = eb;
         } else {
-            let (la, lb) = (rank(ca as char), rank(cb as char));
-            if la != lb {
-                return la.cmp(&lb);
+            if ca != cb {
+                let order = rank(ca as char).cmp(&rank(cb as char));
+                if order != Ordering::Equal {
+                    return order;
+                }
             }
             i += 1;
             j += 1;
@@ -729,7 +735,8 @@ pub fn set_folders_first_by_name_only(on: bool) {
     FOLDERS_FIRST_BY_NAME_ONLY.store(on, AtomicOrdering::Relaxed);
 }
 
-pub(crate) fn folders_first_by_name_only() -> bool {
+/// Whether layouts should keep folders apart only when sorting by name or path.
+pub fn folders_first_by_name_only() -> bool {
     FOLDERS_FIRST_BY_NAME_ONLY.load(AtomicOrdering::Relaxed)
 }
 
@@ -919,7 +926,7 @@ fn rank(c: char) -> u32 {
 /// name sorts by its letters, as Explorer sorts it, where the weights above put every one of them after z (Vietnamese names,
 /// Discord, 2026-12-20; French and German names the same). The Turkish letters keep their own places above. `None` for anything
 /// else, which the collation orders.
-fn latin_base(l: char) -> Option<char> {
+pub(crate) fn latin_base(l: char) -> Option<char> {
     match l as u32 {
         // Vietnamese: the block of letters with a tone mark (Ạ U+1EA0 to ỹ U+1EF9) runs a, e, i, o, u, y in order
         0x1EA0..=0x1EB7 => Some('a'),
@@ -1020,6 +1027,38 @@ mod tests {
     }
 
     #[test]
+    fn a_name_from_a_mac_sorts_like_the_same_name_typed_on_windows() {
+        // a Mac writes é as e and a separate accent, a Korean syllable as its letters, が as か and its mark (#8548)
+        let mut v = vec!["Rezept", "Re\u{301}sume\u{301}", "Rest", "E\u{301}cole", "Zoo", "Edel", "U\u{308}ber", "Uhr", "Uwe"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, vec!["E\u{301}cole", "Edel", "Rest", "Re\u{301}sume\u{301}", "Rezept", "Uhr", "Uwe", "U\u{308}ber", "Zoo"]);
+        assert_eq!(natural_cmp("\u{1100}\u{1161}\u{1102}\u{1161}", "나비"), Ordering::Less, "가나 stands before 나비");
+        assert_eq!(natural_cmp("か\u{3099}くせい", "きもち"), Ordering::Less, "がくせい stands before きもち");
+        // the two spellings stand side by side and are still told apart
+        assert_eq!(natural_cmp("Re\u{301}sume\u{301} 2.docx", "Résumé 10.docx"), Ordering::Less);
+        assert_ne!(natural_cmp("Re\u{301}sume\u{301}.docx", "Résumé.docx"), Ordering::Equal);
+        // a sorted folder has the same order
+        let entries: Vec<Entry> = ["Zoo.txt", "Re\u{301}sume\u{301}.txt", "Rezept.txt", "Rest.txt"].iter().map(|n| e(n, EntryKind::File, 0, 0)).collect();
+        let mut idx: Vec<u32> = (0..4).collect();
+        SortSpec::default().sort_indices(&entries, &mut idx);
+        assert_eq!(idx, vec![3, 1, 2, 0]);
+    }
+
+    #[test]
+    fn a_german_sharp_s_sorts_as_two_s_not_after_z() {
+        // the order of the Unicode collation (#8549)
+        let mut v = vec!["Futter", "Fuzzy", "Fußball", "Fussel", "Fuchs", "Straße", "Strauch", "Strand", "Zug", "Masten", "Maße", "Masse"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, vec!["Fuchs", "Fußball", "Fussel", "Futter", "Fuzzy", "Masse", "Maße", "Masten", "Strand", "Straße", "Strauch", "Zug"]);
+        assert_eq!(natural_cmp("STRAẞE 2", "Straße 10"), Ordering::Less, "the capital one too");
+        // a sorted folder has the same order
+        let entries: Vec<Entry> = ["Futter.jpg", "Fußball.jpg", "Fussel.jpg"].iter().map(|n| e(n, EntryKind::File, 0, 0)).collect();
+        let mut idx: Vec<u32> = (0..3).collect();
+        SortSpec::default().sort_indices(&entries, &mut idx);
+        assert_eq!(idx, vec![1, 2, 0]);
+    }
+
+    #[test]
     fn natural_order() {
         let mut v = vec!["file10", "File2", "file1", "a", "B", "file02"];
         v.sort_by(|a, b| natural_cmp(a, b));
@@ -1091,7 +1130,7 @@ mod tests {
             "a", "A", "b", "z", "Z", "file", "File", "_", "-", " ", ".", "~", "(", "0", "00", "007", "1", "9", "10", "42",
             "ç", "Ç", "ı", "I", "i", "İ", "é", "ö", "白", "苹",
         ];
-        const MORE: [&str; 10] = ["大", "あ", "ア", "電", "Ö", "e", "É", "Ñ", "ñ", "à"];
+        const MORE: [&str; 15] = ["大", "あ", "ア", "電", "Ö", "e", "É", "Ñ", "ñ", "à", "e\u{301}", "o\u{308}", "ß", "ẞ", "s"];
         let mut s = seed;
         let mut next = move |n: usize| {
             s ^= s << 13;

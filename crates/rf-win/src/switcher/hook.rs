@@ -18,10 +18,11 @@
 //! * the "same app" key is found by its SCAN CODE (the key above Tab, 0x29, on any layout), not by `VK_OEM_3`, which sits on a
 //!   typing key of other layouts; and a key pressed with Ctrl down is not the chord's: AltGr is reported as a right Alt plus a
 //!   Ctrl that Windows makes up, so AltGr + a letter must never open the switcher or be swallowed;
-//! * `mask_alt` means "one harmless key must go in before this Alt release" (see `chord.rs`). The callback below hands the whole
-//!   [`Reaction`] to the host, which decides how (`SendInput` of `VK_E8` down and up is the usual way; it comes back to the hook as
-//!   an injected event, which the chord ignores). Whether such a key sent from inside the hook lands BEFORE the release being
-//!   processed is not known (UNV); the host's first live test settles it. Nothing here sends a key.
+//! * `mask_alt` means "one harmless key must go in now", before an Alt or a Shift comes up (see `chord.rs`). The callback below hands
+//!   the whole [`Reaction`] to the host, which decides how (`SendInput` of `VK_E8` down and up is the usual way; it comes back to the
+//!   hook as an injected event, which the chord ignores). Sent from inside the callback of a release it landed before that release
+//!   in a test with a hook and keys sent by a program; with a key of a real keyboard that is not known (UNV), so the chord asks
+//!   for it at an earlier press wherever there is one. Nothing here sends a key.
 //! * the thread, and with it the hook, is stopped by posting `WM_QUIT`, and a hook that was removed by Windows is noticed by a
 //!   heartbeat (an event the hook itself generates) and installed again: that part belongs to the host, not here.
 //!
@@ -103,6 +104,7 @@ pub fn key_of(vk: u32, scan: u32) -> Key {
         VK_ESCAPE => Key::Escape,
         VK_DELETE | VK_W => Key::Close,
         VK_MENU | VK_LMENU | VK_RMENU => Key::Alt,
+        VK_SHIFT | VK_LSHIFT | VK_RSHIFT => Key::Shift,
         _ => Key::Other,
     }
 }
@@ -693,7 +695,7 @@ mod tests {
         // and VK_OEM_3 on some other physical key (a typing key of another layout) is not it
         assert_eq!(key_of(0xC0, 0x27), Key::Other);
         // a modifier is never taken for it
-        assert_eq!(key_of(VK_LSHIFT, SCAN_ABOVE_TAB), Key::Other);
+        assert_eq!(key_of(VK_LSHIFT, SCAN_ABOVE_TAB), Key::Shift);
     }
 
     #[test]

@@ -211,6 +211,8 @@ pub struct KeyService<F: KeyFeed> {
     digits: bool,
     /// Win+S and Win+Q are wanted (see `set_search`).
     search: bool,
+    /// Win+X is wanted beside Explorer while Windows' taskbar is hidden (see `set_system_menu`).
+    system_menu: bool,
     /// Win+A and Win+N are wanted (see `set_panels`).
     panels: (bool, bool),
     /// Ctrl+Shift+Esc is wanted (see `set_task_manager`).
@@ -261,6 +263,7 @@ impl<F: KeyFeed> KeyService<F> {
             emoji: false,
             digits: false,
             search: false,
+            system_menu: false,
             panels: (false, false),
             task_manager: false,
             grave_left: false,
@@ -301,7 +304,7 @@ impl<F: KeyFeed> KeyService<F> {
     /// removes everything when both are off. An error is a hook that could not be installed; the service keeps trying at its beats
     /// (within the limits above) as long as a setting is on.
     pub fn set_wanted(&mut self, win_key: bool, own_switcher: bool) -> anyhow::Result<()> {
-        if !win_key && !own_switcher && !self.win_e && !self.emoji && !self.task_manager {
+        if !win_key && !own_switcher && !self.win_e && !self.system_menu && !self.emoji && !self.task_manager {
             self.stop_because("both settings are off");
             return Ok(());
         }
@@ -332,6 +335,7 @@ impl<F: KeyFeed> KeyService<F> {
             shared.set_emoji(self.emoji);
             shared.set_digits(self.digits);
             shared.set_search(self.search);
+            shared.set_system_menu(self.system_menu);
             shared.set_panels(self.panels.0, self.panels.1);
             shared.set_task_manager(self.task_manager);
             shared.set_grave_left(self.grave_left);
@@ -376,6 +380,14 @@ impl<F: KeyFeed> KeyService<F> {
         self.search = on;
         if let Some(r) = &self.running {
             r.shared.set_search(on);
+        }
+    }
+
+    /// Win+X opens the dock's system tools menu beside Explorer while Windows' taskbar is hidden (issue 8067).
+    pub fn set_system_menu(&mut self, on: bool) {
+        self.system_menu = on;
+        if let Some(r) = &self.running {
+            r.shared.set_system_menu(on);
         }
     }
 

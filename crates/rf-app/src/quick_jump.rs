@@ -509,8 +509,7 @@ impl QuickJump {
 
     fn render_row(&self, ix: usize, icon: L, label: String, tag: Option<&'static str>, detail: String, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let sel = ix == self.selected;
-        h_flex()
-            .id(("qj-row", ix))
+        rf_ui::a11y::option(h_flex().id(("qj-row", ix)), label.clone(), sel)
             .h(px(ROW_H))
             .flex_shrink_0()
             .px_3()

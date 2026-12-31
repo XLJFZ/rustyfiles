@@ -47,7 +47,7 @@ pub fn is_package_path(p: &Path) -> bool {
     p.components().any(|c| c.as_os_str().eq_ignore_ascii_case("WindowsApps"))
 }
 
-fn is_program(p: &Path) -> bool {
+pub(super) fn is_program(p: &Path) -> bool {
     p.extension().is_some_and(|e| PROGRAM_EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
@@ -207,7 +207,7 @@ fn prop_bool(store: &windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore
 }
 
 /// What a loaded shell link says.
-fn facts_of(link: &windows::Win32::UI::Shell::IShellLinkW) -> LinkFacts {
+pub(super) fn facts_of(link: &windows::Win32::UI::Shell::IShellLinkW) -> LinkFacts {
     use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_AppUserModel_IsDestListSeparator, PKEY_Title};
     use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
     use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
@@ -248,24 +248,26 @@ fn facts_of(link: &windows::Win32::UI::Shell::IShellLinkW) -> LinkFacts {
 
 /// Loads each blob as a shell link from memory and reads what it says. A blob that is not a link gives `None`. COM, on the shell thread.
 pub fn read_links(blobs: &[Vec<u8>]) -> Vec<Option<LinkFacts>> {
+    crate::shell::ensure_com();
+    blobs.iter().map(|b| load(b).map(|link| facts_of(&link))).collect()
+}
+
+/// One blob as a shell link; `None` when it is not one. COM, on the shell thread.
+pub(super) fn load(b: &[u8]) -> Option<windows::Win32::UI::Shell::IShellLinkW> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistStream};
     use windows::Win32::UI::Shell::{IShellLinkW, SHCreateMemStream, ShellLink};
     use windows::core::Interface;
-    crate::shell::ensure_com();
-    blobs
-        .iter()
-        .map(|b| unsafe {
-            // the shell would accept an empty stream as an empty link; only something with a link's header is one
-            if b.len() < 0x4C || b[..4] != [0x4C, 0, 0, 0] || b[4..20] != super::custom::LINK_CLSID {
-                return None;
-            }
-            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-            let persist: IPersistStream = link.cast().ok()?;
-            let stream = SHCreateMemStream(Some(b))?;
-            persist.Load(&stream).ok()?;
-            Some(facts_of(&link))
-        })
-        .collect()
+    // the shell would accept an empty stream as an empty link; only something with a link's header is one
+    if b.len() < 0x4C || b[..4] != [0x4C, 0, 0, 0] || b[4..20] != super::custom::LINK_CLSID {
+        return None;
+    }
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistStream = link.cast().ok()?;
+        let stream = SHCreateMemStream(Some(b))?;
+        persist.Load(&stream).ok()?;
+        Some(link)
+    }
 }
 
 /// Which of Windows' automatic lists to read.
@@ -280,19 +282,28 @@ pub enum AutoList {
 pub fn read_documents(app_id: &str, which: AutoList, wanted: u32) -> anyhow::Result<Vec<LinkFacts>> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
     use windows::Win32::UI::Shell::Common::IObjectArray;
-    use windows::Win32::UI::Shell::{ADLT_FREQUENT, ADLT_RECENT, ApplicationDocumentLists, IApplicationDocumentLists, IShellItem, IShellLinkW, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY};
+    use windows::Win32::UI::Shell::{ADLT_FREQUENT, ADLT_RECENT, ApplicationDocumentLists, IApplicationDocumentLists};
     use windows::core::PCWSTR;
     crate::shell::ensure_com();
-    let mut out = Vec::new();
     unsafe {
         let lists: IApplicationDocumentLists = CoCreateInstance(&ApplicationDocumentLists, None, CLSCTX_INPROC_SERVER)?;
         let id = crate::wide::wide(app_id);
         lists.SetAppID(PCWSTR(id.as_ptr()))?;
         let array: IObjectArray = lists.GetList(if which == AutoList::Recent { ADLT_RECENT } else { ADLT_FREQUENT }, wanted)?;
-        let n = array.GetCount()?;
+        Ok(entries_of(&array, wanted).into_iter().map(|(_, f)| f).collect())
+    }
+}
+
+/// The entries of a list the shell gave, each a link or a shell item, with what it says. COM, on the shell thread.
+pub(super) fn entries_of(array: &windows::Win32::UI::Shell::Common::IObjectArray, wanted: u32) -> Vec<(windows::core::IUnknown, LinkFacts)> {
+    use windows::Win32::UI::Shell::{IShellItem, IShellLinkW, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY};
+    let mut out = Vec::new();
+    unsafe {
+        let n = array.GetCount().unwrap_or(0);
         for i in 0..n.min(wanted) {
             if let Ok(link) = array.GetAt::<IShellLinkW>(i) {
-                out.push(facts_of(&link));
+                let facts = facts_of(&link);
+                out.push((link.into(), facts));
                 continue;
             }
             if let Ok(item) = array.GetAt::<IShellItem>(i) {
@@ -303,11 +314,12 @@ pub fn read_documents(app_id: &str, which: AutoList, wanted: u32) -> anyhow::Res
                         s
                     })
                 };
-                out.push(LinkFacts { target: name(SIGDN_FILESYSPATH).map(PathBuf::from), title: name(SIGDN_NORMALDISPLAY), ..Default::default() });
+                let facts = LinkFacts { target: name(SIGDN_FILESYSPATH).map(PathBuf::from), title: name(SIGDN_NORMALDISPLAY), ..Default::default() };
+                out.push((item.into(), facts));
             }
         }
     }
-    Ok(out)
+    out
 }
 
 #[cfg(test)]

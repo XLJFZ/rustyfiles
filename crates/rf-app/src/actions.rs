@@ -21,6 +21,7 @@ gpui::actions!(
         SelectFirst,
         SelectLast,
         SelectAll,
+        SelectSameType,
         ExtendNext,
         ExtendPrev,
         ExtendFirst,
@@ -49,6 +50,8 @@ gpui::actions!(
         FocusAddress,
         FocusSearch,
         ToggleHidden,
+        ToggleFileExtensions,
+        ToggleThumbnails,
         OpenTerminal,
         /// The selected files in the chosen text editor (Settings › Developer tools; Notepad when none), F4 as in Total Commander.
         EditFiles,
@@ -129,6 +132,10 @@ gpui::actions!(
         ToggleToolbar,
         Redo,
         DuplicateTab,
+        RenameTab,
+        ToggleTabPin,
+        MoveTabToNewWindow,
+        CloseDuplicateTabs,
         CloseOtherTabs,
         CopyPathQuoted,
         OpenInIde,
@@ -167,6 +174,8 @@ gpui::actions!(
 );
 
 pub const FOLDER_CTX: &str = "FolderView";
+/// Where a key the user gives to "Select the same type" works: not in a text field.
+const SAME_TYPE_CTX: &str = "FolderView && !Input";
 /// The folder tree's key context. Tab is bound in it (to [`LeaveTree`]) because rf-ui binds Tab at the window's
 /// root to "focus the next tab stop": a binding is matched before any key listener is asked, so the tree's own key handler never
 /// saw Tab, and the keyboard stayed in the tree (issue 38: "TAB seems to be buggy, mine is not going anywhere"). A binding in a
@@ -254,7 +263,7 @@ fn bind_user(cx: &mut App) {
 pub(crate) fn user_binding(keys: &str, action: Box<dyn Action>, cx: &App) -> Result<KeyBinding, InvalidKeystrokeError> {
     // ("Input" is the context for every text box; a rule with `!` is false when it is anywhere on the focus path)
     // (Backspace and Delete alone belong to the text box as well: it passes them on when there is nothing to delete)
-    let outside_text = if types_text(keys) || deletes(keys) { KeyBindingContextPredicate::parse("!Input").ok().map(std::rc::Rc::new) } else { None };
+    let outside_text = if action.name() == SelectSameType.name() { KeyBindingContextPredicate::parse(SAME_TYPE_CTX).ok().map(std::rc::Rc::new) } else if types_text(keys) || deletes(keys) { KeyBindingContextPredicate::parse("!Input").ok().map(std::rc::Rc::new) } else { None };
     KeyBinding::load(keys, action, outside_text, false, None, cx)
 }
 
@@ -299,8 +308,8 @@ fn own_deleting_keys(cx: &App) -> Vec<String> {
 }
 
 /// Whether the user gave Backspace alone to a command: it then goes neither back nor to the folder above.
-pub(crate) fn backspace_is_taken(cx: &App) -> bool {
-    own_deleting_keys(cx).iter().any(|k| k == "backspace")
+pub(crate) fn backspace_is_taken(s: &crate::settings::Settings) -> bool {
+    s.keybindings.pairs().any(|(keys, _)| keys == "backspace")
 }
 
 /// "rustyfiles::DuplicateItems" → "DuplicateItems" (settings.toml may hold either).
@@ -579,21 +588,14 @@ fn bind_layout_shifted(cx: &mut App) {
     let mut forms = Vec::new();
     for (vk, action) in wanted {
         let Some(ch) = rf_win::keys::shifted_char(vk) else { continue };
-        // AZERTY: Shift+& gives "1"; binding ctrl-1 would steal a plain ctrl+digit shortcut
-        if ch.chars().any(|c| c.is_alphanumeric()) {
-            continue;
-        }
-        // Turkish Q: Shift+4 is "+" — Ctrl++ stays zoom
-        if matches!(ch.as_str(), "+" | "-" | "=") {
-            continue;
-        }
-        let keys = format!("ctrl-{ch}");
-        match KeyBinding::load(&keys, action(), None, false, None, cx) {
-            Ok(b) => {
-                bindings.push(b);
-                forms.push(keys);
+        for keys in shifted_forms_for(&ch) {
+            match KeyBinding::load(&keys, action(), None, false, None, cx) {
+                Ok(b) => {
+                    bindings.push(b);
+                    forms.push(keys);
+                }
+                Err(e) => log::debug!("layout binding {keys:?}: {e}"),
             }
-            Err(e) => log::debug!("layout binding {keys:?}: {e}"),
         }
     }
     // (one line a layout: a report of "Ctrl+Shift+2 does nothing" can be read against it)
@@ -603,6 +605,24 @@ fn bind_layout_shifted(cx: &mut App) {
         log::info!(target: "rustyfiles::start", "shortcuts: Ctrl+Shift+1..6 and the terminal's keys arrive as [{forms}] on this keyboard layout");
     }
     bind_defaults(cx, bindings);
+}
+
+/// The `ctrl-...` binding keys for a shifted character from [`rf_win::keys::shifted_char`].
+///
+/// ASCII letters and digits are skipped (on AZERTY Shift+& gives `1`, which would steal `ctrl-1`).
+/// Non-ASCII letters (such as Russian/Ukrainian `ё` on `VK_OEM_3`) are kept: GPUI's Windows backend
+/// reports `ToUnicode` output without lowercasing it, so `Ctrl+Shift+VK_OEM_3` arrives as `ctrl-Ё`
+/// while `shifted_char` returns lowercase `ё`. Bind both so it matches either case.
+fn shifted_forms_for(ch: &str) -> Vec<String> {
+    if ch.is_empty() || ch.chars().any(|c| c.is_ascii_alphanumeric()) || matches!(ch, "+" | "-" | "=") {
+        return Vec::new();
+    }
+    let mut forms = vec![format!("ctrl-{ch}")];
+    let upper = ch.to_uppercase();
+    if upper != ch {
+        forms.push(format!("ctrl-{upper}"));
+    }
+    forms
 }
 
 /// Whether `key` (the name GPUI gives a top-row digit key pressed with Ctrl on this layout) should get its own Ctrl+1..9 binding: not
@@ -653,6 +673,19 @@ mod tests {
     use gpui::{Action, KeyBinding, Keymap, Keystroke, OperatingSystem};
 
     #[test]
+    fn non_ascii_shifted_keys_keep_both_cases_while_ascii_alnum_is_skipped() {
+        assert_eq!(super::shifted_forms_for("~"), ["ctrl-~"]);
+        assert_eq!(super::shifted_forms_for("₴"), ["ctrl-₴"]);
+        assert_eq!(super::shifted_forms_for("ё"), ["ctrl-ё", "ctrl-Ё"]);
+        assert!(super::shifted_forms_for("1").is_empty(), "AZERTY Shift+& must not steal ctrl-1");
+        assert!(super::shifted_forms_for("a").is_empty(), "ASCII letters must not steal ctrl-letter");
+        assert!(super::shifted_forms_for("+").is_empty(), "Ctrl++ stays zoom");
+        assert!(super::shifted_forms_for("-").is_empty(), "Ctrl+- stays zoom");
+        assert!(super::shifted_forms_for("=").is_empty(), "Ctrl+= stays zoom");
+        assert!(super::shifted_forms_for("").is_empty());
+    }
+
+    #[test]
     fn only_layout_digit_forms_that_take_nothing_else_are_bound() {
         // French AZERTY's top row: & é " ' ( - è _ ç
         for k in ["&", "é", "\"", "'", "(", "è", "_", "ç"] {
@@ -692,6 +725,21 @@ mod tests {
             assert!(runs("right", &[FOLDER_CTX]) && !runs("right", &[FOLDER_CTX, SLIDER_CTX]));
             assert!(runs("ctrl-a", &[FOLDER_CTX, SLIDER_CTX]));
         }
+    }
+
+    #[test]
+    fn a_key_given_to_select_the_same_type_works_in_the_file_list_only() {
+        use super::{SelectSameType, SAME_TYPE_CTX};
+        // (it has no key of its own: Ctrl+S is "save" everywhere else)
+        let map = Keymap::new(vec![KeyBinding::new("ctrl-s", SelectSameType, Some(SAME_TYPE_CTX))]);
+        let runs = |contexts: &[&str]| {
+            let contexts: Vec<_> = contexts.iter().map(|c| gpui::KeyContext::parse(c).unwrap()).collect();
+            !map.bindings_for_input(&[key("ctrl-s")], &contexts).0.is_empty()
+        };
+        assert!(runs(&[FOLDER_CTX]));
+        assert!(!runs(&["Workspace"]));
+        assert!(!runs(&[FOLDER_CTX, "Input"]));
+        assert_eq!(SelectSameType.name(), "rustyfiles::SelectSameType");
     }
 
     #[test]

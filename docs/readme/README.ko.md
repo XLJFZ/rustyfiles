@@ -90,6 +90,7 @@
 > 제 것이 아니며, rustyfiles.org가 제공한 다운로드 파일은 우리 파일이 아니었습니다. rustyfiles 관계자는 설치나 문제 해결을 위해
 > PowerShell이나 실행 창에 명령을 붙여 넣으라고 요청하지 않습니다. 그런 요청을 하는 댓글이나 메시지는 악성코드입니다. GitHub는 각 릴리스 파일 옆에
 > SHA-256을 표시하며, 모든 릴리스 노트 끝에는 VirusTotal 검사 결과가 있습니다.
+> rustyfiles는 Telegram 그룹이나 채널을 운영하지 않습니다. 그곳에서 "베타"를 준다는 그룹은 우리가 아닙니다. GitHub 밖에서는 [Discord](https://discord.gg/rustyfiles), [X](https://x.com/rustyfilesapp), [Reddit](https://www.reddit.com/r/rustyfilesapp/), [YouTube](https://www.youtube.com/@rustyfilesapp)에서 만날 수 있습니다.
 
 <p align="center">
   <a href="https://trendshift.io/repositories/346358?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-346358"><img alt="Trendshift의 rustyfiles: 오늘의 저장소" src="https://trendshift.io/api/badge/trendshift/repositories/346358/daily" width="250" height="55"></a>
@@ -468,7 +469,7 @@ rustyfiles 자체 다운로드 관리자로, 추가 기능입니다. 설정 › 
   <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, 제어 센터의 버튼 또는 `rustyfiles --snip`으로 합니다. 캡처
   알림에서는 Windows 자체 OCR로 읽은 그림 속 텍스트를 복사할 수 있습니다.
 - **HyperMouse**(기본적으로 꺼짐): 포인터가 움직일 때 잔상(모션 블러)이 생기고,
-  마우스를 흔들면 포인터가 커집니다.
+  마우스를 흔들면 포인터가 커집니다. 모션 블러는 [zox](https://github.com/Tcpzox) 님의 아이디어에서 영감을 받았습니다.
 - **모든 모니터의 밝기 조절.** Windows는 노트북 자체 화면에만 슬라이더를 제공하지만, Dock의
   제어 센터에는 모니터마다 슬라이더가 있습니다. 외부 모니터는 DDC/CI로 조절하는데, 최근 15년 사이의
   거의 모든 데스크톱 모니터가 DisplayPort, HDMI, DVI를 통해 이를 지원합니다. 모니터에
@@ -688,6 +689,7 @@ rustyfiles는 아직 젊은 프로젝트이며, 만든 사람은 매일 탐색�
 ## 등록된 곳
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/), 파일 탐색기의 대안으로
+- [TechSpot Downloads](https://www.techspot.com/downloads/7958-rustyfiles.html)
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity), 생산성 섹션
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager), 파일 관리자 섹션
 - [Scoop](https://scoop.sh), 전용 버킷에서([설치](#install) 참고)

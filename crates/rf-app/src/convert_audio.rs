@@ -1,6 +1,6 @@
 //! Audio conversion in a helper process of its own: `rustyfiles.exe --audio-helper <file> <format> <kbps> <rate> <channels> <bits> <tags>`
 //! converts ONE file (`rf_win::convert_audio::convert_file`) and tells what it does on stdout, one line at a time:
-//! `DEST <path>` when the new file exists, `P <permille>` as it goes, and at the end `OK <path>` or `ERR <why>`.
+//! `DEST <temporary path>` while writing, `P <permille>` as it goes, and at the end `OK <finished path>` or `ERR <why>`.
 //!
 //! WHY ITS OWN PROCESS. The decoders are third party code reading files of any origin, the release profile aborts on a panic, and
 //! Windows' encoders are drivers of a kind: whatever goes wrong with one file ends that process only, and the file manager says so
@@ -30,7 +30,20 @@ pub fn is_arg(first: Option<&str>) -> bool {
 }
 
 /// The file the helper is writing, for the thread that sees the file manager go away.
-static DEST: Mutex<Option<PathBuf>> = Mutex::new(None);
+static DEST: Mutex<Option<Cleanup>> = Mutex::new(None);
+
+type Cleanup = Box<dyn FnOnce() + Send>;
+
+/// Both processes can see a failure. Someone else may already have taken the temporary name.
+fn cleanup(path: PathBuf) -> Cleanup {
+    use crate::convert_video::file_id;
+    let id = file_id(&path);
+    Box::new(move || {
+        if id.is_some() && file_id(&path) == id {
+            let _ = std::fs::remove_file(path);
+        }
+    })
+}
 
 fn say(line: &str) {
     let mut out = std::io::stdout().lock();
@@ -89,8 +102,8 @@ pub fn run(args: &[String]) -> i32 {
         let mut sink = [0u8; 64];
         let mut stdin = std::io::stdin();
         while stdin.read(&mut sink).is_ok_and(|n| n > 0) {}
-        if let Some(path) = DEST.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = std::fs::remove_file(path);
+        if let Some(remove) = DEST.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            remove();
         }
         std::process::exit(3);
     });
@@ -105,7 +118,7 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
     let on_dest = |p: &Path| {
-        *DEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.to_path_buf());
+        *DEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(cleanup(p.to_path_buf()));
         say(&format!("DEST {}", p.display()));
     };
     match rf_win::convert_audio::convert_file(&source, format, &options, &on_dest, &mut progress, &|| false) {
@@ -194,23 +207,23 @@ pub fn convert_one(source: &Path, format: AudioFormat, options: &AudioOptions, c
             }
         }
     })?;
-    let mut dest: Option<PathBuf> = None;
+    let mut dest: Option<Cleanup> = None;
     let mut heard = Instant::now();
-    let end = |child: &mut std::process::Child, dest: &Option<PathBuf>| {
+    let end = |child: &mut std::process::Child, dest: Option<Cleanup>| {
         let _ = child.kill();
         let _ = child.wait();
-        if let Some(d) = dest {
-            let _ = std::fs::remove_file(d);
+        if let Some(remove) = dest {
+            remove();
         }
     };
     loop {
         if cancel.load(Ordering::Relaxed) {
-            end(&mut child, &dest);
+            end(&mut child, dest);
             return Ok(None);
         }
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Line::Dest(p)) => {
-                dest = Some(p);
+                dest = Some(cleanup(p));
                 heard = Instant::now();
             }
             Ok(Line::Progress(p)) => {
@@ -223,20 +236,20 @@ pub fn convert_one(source: &Path, format: AudioFormat, options: &AudioOptions, c
             }
             Ok(Line::Failed(why)) => {
                 let _ = child.wait();
-                if let Some(d) = &dest {
-                    let _ = std::fs::remove_file(d);
+                if let Some(remove) = dest {
+                    remove();
                 }
                 anyhow::bail!("{why}");
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if heard.elapsed() > SILENCE {
-                    end(&mut child, &dest);
+                    end(&mut child, dest);
                     anyhow::bail!("the conversion hung and was ended");
                 }
             }
             // the helper's output ended without an answer: it crashed (a decoder that aborted)
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                end(&mut child, &dest);
+                end(&mut child, dest);
                 anyhow::bail!("the file could not be read as audio (the decoder crashed on it)");
             }
         }
@@ -346,6 +359,22 @@ mod tests {
         assert!(convert_one(&junk, AudioFormat::Wav, &AudioOptions::default(), &never, &mut |_| {}).is_err());
         assert!(!dir.join("junk.wav").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleaning_up_a_stopped_audio_helper_leaves_a_replacement_alone() {
+        let dir = std::env::temp_dir().join(format!("rf-audio-replaced-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("partial.flac");
+        std::fs::write(&path, b"partial").unwrap();
+        let remove = cleanup(path.clone());
+        std::fs::rename(&path, dir.join("aside")).unwrap();
+        std::fs::write(&path, b"another file").unwrap();
+        remove();
+        assert_eq!(std::fs::read(&path).unwrap(), b"another file");
+        cleanup(path.clone())();
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

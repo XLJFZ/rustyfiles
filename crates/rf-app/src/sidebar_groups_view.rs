@@ -75,8 +75,7 @@ impl Workspace {
         let group_id: SharedString = format!("sb-grp-h-{gi}").into();
         let (drop_bg, accent, hover_text) = (p.selection, p.accent, p.text_secondary);
         let button = |id: &'static str, icon: L, tip: &'static str| {
-            div()
-                .id((id, gi))
+            rf_ui::a11y::button(div().id((id, gi)), tip)
                 .size(px(20.))
                 .flex()
                 .flex_shrink_0()

@@ -54,8 +54,9 @@ pub struct Name {
 impl Name {
     /// The lines as masks. It draws text: not on the interface thread.
     pub fn draw(&self) -> Vec<Line> {
+        crate::ui_font::for_gdi(&self.family);
         let line = |(n, text): (usize, &gpui::SharedString)| {
-            let mask = rf_win::text_mask::line(text, &self.family, self.font, self.line)?;
+            let mask = rf_win::text_mask::line(text, &self.family, self.font, self.line, crate::rtl::first_strong_is_rtl(text), true)?;
             Some(Line { mask, size: self.line, at: (self.at.0, self.at.1 + (n as u32 * self.line.1) as i32) })
         };
         self.lines.iter().enumerate().filter_map(line).collect()

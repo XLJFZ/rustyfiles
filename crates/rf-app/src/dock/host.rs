@@ -1710,6 +1710,9 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
         right.update(cx, |v, cx| v.language_setting_changed(cx));
     }
     let Some(host) = cx.try_global::<Host>() else { return };
+    // Update topmost suppression before any island/corner/gap/backdrop work is queued so no
+    // secondary-monitor window re-asserts HWND_TOPMOST while a full-screen app is active on any monitor.
+    island::set_topmost_suppressed(host.docks.iter().any(|d| d.fullscreen));
     let Some(dock) = host.dock(mon) else { return };
     let visible = !host.prefs.desktop_only && !dock.fullscreen && !dock.tucked;
     let for_fullscreen = dock.fullscreen;
@@ -2180,7 +2183,8 @@ pub(super) fn bring_up(mon: MonId, cx: &mut App) {
 fn publish_env(scale: f32, cx: &mut App) {
     let size = cx.try_global::<Host>().map_or(1.0, |h| h.area().map_or_else(|| h.prefs.size.factor(), |(m, _)| fitted_factor(&h.prefs, &m, true)));
     let env = Env::read_sized(scale, size);
-    let changed = cx.try_global::<Env>().is_none_or(|old| *old != env);
+    let old = cx.try_global::<Env>().copied();
+    let changed = old != Some(env);
     cx.set_global(env);
     if let Some(host) = cx.try_global::<Host>() {
         for d in &host.docks {
@@ -2191,6 +2195,14 @@ fn publish_env(scale: f32, cx: &mut App) {
                 let u = if p.kind == Kind::Middle { unit } else { side_unit };
                 p.glass.borrow_mut().sync(env.dark, u, backdrop::now_ms());
             }
+        }
+    }
+    if old.is_some_and(|o| o.dark != env.dark) {
+        // a Store app can have one icon for the dark theme and one for the light: the icons kept so far are the other theme's
+        super::icons::forget_all_shared();
+        crate::shell::switcher::forget_icons();
+        for (_, middle) in middle_islands(cx) {
+            middle.update(cx, |m, cx| m.theme_changed(cx));
         }
     }
     if changed {
@@ -2899,6 +2911,11 @@ fn autohide_decision(tucked: bool, at_edge: bool, near: bool, kept: bool, covere
     (now.duration_since(away_since) >= after).then_some(true)
 }
 
+/// Whether [`autohide_decision`] depends on `covered` at all: the windows are not walked through for an answer nobody uses (issue 8303).
+fn cover_matters(tucked: bool, near: bool, kept: bool) -> bool {
+    !kept && (tucked || !near)
+}
+
 /// Auto-hide's slide (`Settings::dock_autohide_slide`): how long going away takes, how long the spring that brings the dock up runs
 /// (seconds), how far behind the lead island the other two move, and how often the windows move when the display's refresh cannot
 /// be waited for (see `slide_tuck`).
@@ -3051,6 +3068,8 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
     }
     // (the islands leave their places: the gaps between them go until the slide is over)
     super::gaps::refresh(cx);
+    // (a dock that is away cannot grow under the pointer: nobody looks at the cursor for it, issue 8303)
+    super::thin::sync_poller(cx);
     // (where the bar stands at rest, for the frames of the slide)
     let bar_rest = backdrop_inputs(cx).and_then(|all| all.into_iter().find(|i| i.mon == mon)).filter(|i| !i.unified).map(|i| {
         let by = host_mut(cx).and_then(|h| h.dock(mon).map(|d| bar_offset(edge, d.slide_offset))).unwrap_or((0, 0));
@@ -3184,6 +3203,11 @@ fn cursor_px() -> Option<(i32, i32)> {
     Some((p.x, p.y))
 }
 
+/// Whether the pointer is over a dock's band or close above it (`r`: its monitor, `at`: the pointer, both along the dock's edge).
+fn over_band(r: Rect, at: (i32, i32), band: i32) -> bool {
+    at.0 >= r.left && at.0 < r.right && at.1 < r.bottom && at.1 >= r.bottom - band - 16
+}
+
 /// One look at the pointer for auto-hide (see [`autohide_decision`]). False when the watch is to stop.
 fn autohide_step(cx: &mut App) -> bool {
     let Some(host) = cx.try_global::<Host>() else { return false };
@@ -3204,6 +3228,10 @@ fn autohide_step(cx: &mut App) -> bool {
     let search = if with_search { rf_win::dock::searchmark::open_at() } else { None };
     let after = cx.try_global::<Settings>().map_or(AUTOHIDE_AFTER, |s| Duration::from_millis(u64::from(s.dock_autohide_delay) * 100));
     let reveal_after = Duration::from_millis(cx.try_global::<Settings>().map_or(0, |s| s.dock_reveal_delay as u64 * 10));
+    let edge = host.prefs.position;
+    let (px, py) = logical_point((x, y), edge);
+    let mut cover_areas: Vec<Vec<Rect>> = Vec::new();
+    // (the last two: whether the dock counts as covered before the windows are looked at, and whether something keeps it up)
     let looks: Vec<(MonId, rf_win::dock::layout::Rect, i32, bool, bool)> = host
         .docks
         .iter()
@@ -3216,37 +3244,36 @@ fn autohide_step(cx: &mut App) -> bool {
             // Only the glass counts, not the whole placement window: the halo margin around the glass
             // is transparent and lets the pointer through, so a window merely touching it must not hide the dock.
             // A dock without geometry counts as not covered: it must not tuck itself, let alone all docks.)
-            let covered = !for_windows
-                || d.geo.as_ref().is_some_and(|g| {
-                    let islands = [g.islands.left, g.islands.middle, g.islands.right];
-                    rf_win::dock::covered::window_over(&islands[g.merged as usize..])
-                });
             // (only the dock of the monitor the search is on comes up with it)
             let searching = search.is_some_and(|(x, y)| x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom);
-            (d.id, rect, band_thickness_for(unit, side_unit, host.prefs.position.is_vertical(), false), covered, searching)
+            let kept = (busy && d.id == active) || wanting || searching;
+            let band = band_thickness_for(unit, side_unit, edge.is_vertical(), false);
+            let near = over_band(layout::edge_axes(rect, edge), (px, py), band);
+            cover_areas.push(match &d.geo {
+                Some(g) if for_windows && cover_matters(d.tucked, near, kept) => [g.islands.left, g.islands.middle, g.islands.right][g.merged as usize..].to_vec(),
+                _ => Vec::new(),
+            });
+            (d.id, rect, band, !for_windows, kept)
         })
         .collect();
+    let windows = rf_win::dock::covered::windows_over(&cover_areas);
     // Each dock answers for its own monitor: with hiding only for windows a window over one dock
     // tucks that dock alone and the dock on the next monitor stays up while nothing covers it
     // (issue 4667). Without that setting every dock already counts as covered above.
     let now = Instant::now();
     let mut changed = Vec::new();
     let Some(h) = host_mut(cx) else { return false };
-    for (id, r, band, covered, searching) in looks {
+    for ((id, r, band, always, kept), window) in looks.into_iter().zip(windows) {
+        let covered = always || window;
         let Some(d) = h.docks.iter_mut().find(|d| d.id == id) else { continue };
-        let edge = h.prefs.position;
         let r = layout::edge_axes(r, edge);
-        let (x, y) = logical_point((x, y), edge);
+        let (x, y) = (px, py);
         let in_x = x >= r.left && x < r.right;
         // (the inward coordinate must still be inside this monitor: on stacked monitors a bare
         // `y >= bottom - band` also matches every point of the next monitor below, so the upper
         // dock would think the pointer is at its own edge while the user works underneath it)
         let in_y = y < r.bottom;
-        let (at_edge, near, kept) = (
-            in_x && in_y && y >= r.bottom - 2,
-            in_x && in_y && y >= r.bottom - band - 16,
-            (busy && id == active) || wanting || searching,
-        );
+        let (at_edge, near) = (in_x && in_y && y >= r.bottom - 2, over_band(r, (x, y), band));
         // Only the pointer is made to wait: the Start panel opened by the Windows key (`kept`) still brings the dock up at once.
         d.edge_since = if at_edge { Some(d.edge_since.unwrap_or(now)) } else { None };
         let at_edge = edge_held(d.edge_since, now, reveal_after);
@@ -4033,6 +4060,7 @@ pub fn shutdown(cx: &mut App) {
     super::thin::shutdown(cx);
     super::lang_hint::shutdown(cx);
     super::panel::shutdown(cx);
+    island::set_topmost_suppressed(false);
     rf_win::dock::system::watch_all_monitors(false);
     host.secondary_watch = None;
     host.tone_watch = None;
@@ -4900,6 +4928,14 @@ mod tests {
         use super::{AUTOHIDE_AFTER, autohide_decision};
         use std::time::Instant;
         let t0 = Instant::now();
+        // where `cover_matters` says no, the answer is the same with and without a window over the dock (issue 8303)
+        for bits in 0..16u8 {
+            let (tucked, at_edge, near, kept) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+            for now in [t0, t0 + AUTOHIDE_AFTER * 3] {
+                let of = |covered| autohide_decision(tucked, at_edge, near, kept, covered, t0, now, AUTOHIDE_AFTER);
+                assert!(super::cover_matters(tucked, near, kept) || of(true) == of(false), "{bits:04b}");
+            }
+        }
         // away below the edge: the bottom edge or an open panel brings it up, anything else leaves it away
         assert_eq!(autohide_decision(true, true, true, false, true, t0, t0, AUTOHIDE_AFTER), Some(false));
         assert_eq!(autohide_decision(true, false, false, true, true, t0, t0, AUTOHIDE_AFTER), Some(false), "the Start panel opened by the Windows key");

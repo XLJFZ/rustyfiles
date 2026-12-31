@@ -2,8 +2,7 @@
 //! start of a helper process per file (`convert_video_helper`, which does the work with Windows' Media Foundation). One file after
 //! another (an encoder fills the PC by itself), progress by time inside the file, a stop kills the helper and removes the half file.
 //!
-//! The new file is made empty here first (`rf_convert::video::reserve_new`: a name that is taken gets a number, a file is never
-//! replaced) and the helper fills it; it is removed again when the helper fails, crashes, hangs or is stopped.
+//! The helper writes a temporary file beside the video. Only a finished conversion gets the requested name or a free number.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -61,17 +60,46 @@ fn parse_line(line: &str) -> Option<Line> {
 /// Converts one video: `source` into `target`, next to it. `progress(permille)` is told how far the file is. Gives the new file.
 /// `cancel` set stops it at once (the helper is ended and the half file removed; the error is [`Cancelled`]).
 pub fn convert_one(source: &Path, target: VideoTarget, options: &VideoOptions, cancel: &AtomicBool, progress: &dyn Fn(u32)) -> anyhow::Result<PathBuf> {
+    convert_with(source, target, options, |job| run_helper(job, cancel, progress))
+}
+
+fn convert_with(source: &Path, target: VideoTarget, options: &VideoOptions, run: impl FnOnce(&VideoJob) -> anyhow::Result<()>) -> anyhow::Result<PathBuf> {
     let dir = source.parent().ok_or_else(|| anyhow::anyhow!("{} has no folder", source.display()))?;
-    let dest = rf_convert::video::reserve_new(dir, &rf_convert::target_name(source, target.ext()))?;
-    let result = run_helper(&VideoJob { source: source.to_path_buf(), dest: dest.clone(), target, options: *options }, cancel, progress);
-    match result {
-        Ok(()) => Ok(dest),
-        Err(e) => {
-            // (the half file is never left: the name was ours, so removing it takes nobody's file)
-            let _ = std::fs::remove_file(&dest);
-            Err(e)
+    // Another file can take the result's name before the helper opens it, or before Cancel removes the unfinished file.
+    // Keep the extension for the encoder and stay in the same folder so the finished file takes its name in one rename.
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let dest = video::reserve_new(dir, &format!(".rf-video-{}-{stamp}.{}", std::process::id(), target.ext()))?;
+    let job = VideoJob { source: source.to_path_buf(), dest, target, options: *options };
+    let id = file_id(&job.dest);
+    let result = run(&job).and_then(|()| {
+        // If someone replaced even the temporary file, leave the replacement where it is.
+        if id.is_some() && file_id(&job.dest) != id {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
         }
+        let name = rf_convert::target_name(source, target.ext());
+        for n in 1u32.. {
+            let path = dir.join(rf_convert::candidate_name(&name, n));
+            match rf_win::fileops::rename_no_replace(&job.dest, &path) {
+                Ok(()) => return Ok(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists || path.is_dir() => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        unreachable!("the loop over names only ends by returning")
+    });
+    if result.is_err() && id.is_some() && file_id(&job.dest) == id {
+        let _ = std::fs::remove_file(&job.dest);
     }
+    result
+}
+
+#[cfg(windows)]
+pub(crate) use rf_win::usn::file_id;
+
+#[cfg(unix)]
+pub(crate) fn file_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
 fn run_helper(job: &VideoJob, cancel: &AtomicBool, progress: &dyn Fn(u32)) -> anyhow::Result<()> {
@@ -285,6 +313,60 @@ fn options_dialog(items: Vec<PathBuf>, target: VideoTarget, window: &mut Window,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_video_conversion_keeps_a_file_saved_under_the_same_name_while_it_runs() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("rf-video-result-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let source = dir.join("clip.mov");
+        let dest = dir.join("clip.mp4");
+        fs::write(&source, b"source").unwrap();
+        fs::write(dir.join("clip (2).mp4"), b"earlier").unwrap();
+        for cancel in [true, false] {
+            let result = convert_with(&source, VideoTarget::Mp4H264, &VideoOptions::default(), |job| {
+                fs::write(dir.join("incoming"), b"another file")?;
+                fs::rename(dir.join("incoming"), &dest)?;
+                if cancel {
+                    return Err(Cancelled.into());
+                }
+                fs::write(&job.dest, b"converted")?;
+                Ok(())
+            });
+            assert_eq!(fs::read(&dest).unwrap(), b"another file");
+            assert_eq!(fs::read(dir.join("clip (2).mp4")).unwrap(), b"earlier");
+            if cancel {
+                assert!(result.unwrap_err().is::<Cancelled>());
+                fs::remove_file(&dest).unwrap();
+            } else {
+                let path = result.unwrap();
+                assert_eq!(path, dir.join("clip (3).mp4"));
+                assert_eq!(fs::read(path).unwrap(), b"converted");
+            }
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), if cancel { 2 } else { 4 });
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_video_conversion_leaves_a_replacement_for_its_temporary_file_alone() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("rf-video-replaced-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        for cancel in [true, false] {
+            let mut temp = PathBuf::new();
+            let result = convert_with(&dir.join("clip.mov"), VideoTarget::Mp4H264, &VideoOptions::default(), |job| {
+                temp = job.dest.clone();
+                fs::write(dir.join("incoming"), b"another file")?;
+                fs::rename(dir.join("incoming"), &temp)?;
+                if cancel { Err(Cancelled.into()) } else { Ok(()) }
+            });
+            assert!(result.is_err());
+            assert_eq!(fs::read(&temp).unwrap(), b"another file");
+            fs::remove_file(temp).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn the_helpers_lines_are_read() {

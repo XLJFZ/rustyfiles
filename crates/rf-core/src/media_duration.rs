@@ -177,7 +177,7 @@ fn find_iso_box<R: Read + Seek>(r: &mut R, start: u64, end: u64, want: &[u8; 4])
 fn parse_moov<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> MediaProbe {
     let mut probe = MediaProbe::default();
     let mut timescale: Option<u32> = None;
-    let mut zero_mvhd = false;
+    let mut fragmented = false;
     let mut mehd_dur: Option<u64> = None;
 
     let mut pos = start;
@@ -189,17 +189,15 @@ fn parse_moov<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> MediaProbe {
         match &kind {
             b"mvhd" => {
                 if let Some((ts, dur)) = parse_mvhd(r, payload, box_end) {
-                    if dur > 0 {
-                        probe.duration_100ns = ratio_to_ticks(u128::from(dur) * TICKS_PER_SEC, u128::from(ts));
-                    } else {
-                        // a fragmented file leaves the duration to mvex/mehd, in this timescale
-                        timescale = Some(ts);
-                        zero_mvhd = true;
-                    }
+                    timescale = Some(ts);
+                    probe.duration_100ns = dur.and_then(|d| ratio_to_ticks(u128::from(d) * TICKS_PER_SEC, u128::from(ts)));
                 }
             }
-            b"mvex" if mehd_dur.is_none() => {
-                mehd_dur = parse_mvex_mehd(r, payload, box_end);
+            b"mvex" => {
+                fragmented = true;
+                if mehd_dur.is_none() {
+                    mehd_dur = parse_mvex_mehd(r, payload, box_end);
+                }
             }
             b"trak" => {
                 // the first video track that says anything wins; an audio track's empty tkhd
@@ -221,14 +219,16 @@ fn parse_moov<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> MediaProbe {
         }
         pos = box_end;
     }
-    if probe.duration_100ns.is_none() && zero_mvhd && let (Some(ts), Some(dur)) = (timescale, mehd_dur) {
-        probe.duration_100ns = ratio_to_ticks(u128::from(dur) * TICKS_PER_SEC, u128::from(ts));
+    // The initial movie header may describe just the samples before the fragments. Only mehd
+    // gives the whole fragmented movie's duration without scanning the fragments.
+    if fragmented {
+        probe.duration_100ns = timescale.zip(mehd_dur).and_then(|(ts, dur)| ratio_to_ticks(u128::from(dur) * TICKS_PER_SEC, u128::from(ts)));
     }
     probe
 }
 
-/// `mvhd`'s (timescale, duration); the all-ones duration is the format's "unknown", not a length.
-fn parse_mvhd<R: Read + Seek>(r: &mut R, payload: u64, end: u64) -> Option<(u32, u64)> {
+/// `mvhd`'s (timescale, duration); the all-ones duration is unknown, but the timescale still applies.
+fn parse_mvhd<R: Read + Seek>(r: &mut R, payload: u64, end: u64) -> Option<(u32, Option<u64>)> {
     let len = end - payload;
     if len < 20 {
         return None;
@@ -239,10 +239,7 @@ fn parse_mvhd<R: Read + Seek>(r: &mut R, payload: u64, end: u64) -> Option<(u32,
         0 => {
             let ts = u32_at(r, payload + 12)?;
             let d = u32_at(r, payload + 16)?;
-            if d == u32::MAX {
-                return None;
-            }
-            (ts, u64::from(d))
+            (ts, (d != u32::MAX).then_some(u64::from(d)))
         }
         1 => {
             if len < 32 {
@@ -252,10 +249,7 @@ fn parse_mvhd<R: Read + Seek>(r: &mut R, payload: u64, end: u64) -> Option<(u32,
             let mut b = [0u8; 8];
             read_at(r, payload + 24, &mut b)?;
             let d = u64::from_be_bytes(b);
-            if d == u64::MAX {
-                return None;
-            }
-            (ts, d)
+            (ts, (d != u64::MAX).then_some(d))
         }
         _ => return None,
     };
@@ -754,6 +748,43 @@ mod tests {
         let mut unk64 = iso_box(b"ftyp", b"isom\0\0\0\0");
         unk64.extend_from_slice(&iso_box(b"moov", &mvhd_v1(1_000, u64::MAX)));
         assert_eq!(parse(&unk64), None);
+    }
+
+    #[test]
+    fn fragmented_movie_uses_the_overall_duration_not_the_initial_part() {
+        let mut mehd = vec![0; 8];
+        mehd[4..8].copy_from_slice(&12_500u32.to_be_bytes());
+        let mvex = iso_box(b"mvex", &iso_box(b"mehd", &mehd));
+        let mut moov = mvhd_v0(1000, 1000);
+        moov.extend_from_slice(&mvex);
+        let mut mp4 = iso_box(b"ftyp", b"iso5\0\0\0\0");
+        mp4.extend_from_slice(&iso_box(b"moov", &moov));
+        assert_eq!(parse(&mp4), Some(125_000_000));
+    }
+
+    #[test]
+    fn fragmented_movie_with_no_known_overall_duration_leaves_it_blank() {
+        for mvex in [iso_box(b"mvex", &[]), iso_box(b"mvex", &iso_box(b"mehd", &[0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]))] {
+            let mut moov = mvhd_v0(1000, 1000);
+            moov.extend_from_slice(&mvex);
+            let mut mp4 = iso_box(b"ftyp", b"iso5\0\0\0\0");
+            mp4.extend_from_slice(&iso_box(b"moov", &moov));
+            assert_eq!(parse(&mp4), None);
+        }
+    }
+
+    #[test]
+    fn fragmented_movie_with_an_unknown_header_duration_still_has_a_timescale() {
+        for mvhd in [mvhd_v0(1000, u32::MAX), mvhd_v1(1000, u64::MAX), mvhd_v1(1000, 0)] {
+            let mut mehd = vec![0; 12];
+            mehd[0] = 1;
+            mehd[4..12].copy_from_slice(&12_500u64.to_be_bytes());
+            let mut moov = iso_box(b"mvex", &iso_box(b"mehd", &mehd));
+            moov.extend_from_slice(&mvhd);
+            let mut mp4 = iso_box(b"ftyp", b"iso5\0\0\0\0");
+            mp4.extend_from_slice(&iso_box(b"moov", &moov));
+            assert_eq!(parse(&mp4), Some(125_000_000));
+        }
     }
 
     #[test]

@@ -57,7 +57,7 @@ use windows::core::{BOOL, PCWSTR, PWSTR, w};
 use super::core::{Core, CoreConfig};
 use super::host::TrayHostConfig;
 use super::handshake::Handshake;
-use super::lifecycle::{EXPLORER_WAIT_MAX_POLLS, ExplorerWait, Lifecycle, TICK_MS, props_to_remove, should_mirror_prop, should_wait_for_explorer, wait_for_explorer};
+use super::lifecycle::{EXPLORER_WAIT_MAX_POLLS, ExplorerWait, Lifecycle, TICK_MS, announcement_crashes, props_to_remove, should_mirror_prop, should_wait_for_explorer, wait_for_explorer};
 use super::model::IconBitmap;
 use super::pixels;
 use super::relay::{MsgSender, RelayCore, TrayFinder};
@@ -143,7 +143,7 @@ impl TrayFinder for Win32Finder {
 /// The first `Shell_TrayWnd` in z-order, without asking who owns it: the very call programs make (`FindWindow` by class, which stops
 /// at the first match inside the window manager instead of walking every top-level window and copying its class name; the tick asks
 /// every 250 ms).
-fn first_tray_hwnd() -> Option<isize> {
+pub(crate) fn first_tray_hwnd() -> Option<isize> {
     let h = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }.ok()?;
     Some(h.0 as isize)
 }
@@ -249,6 +249,7 @@ impl OwnerSend for Win32Owners {
 
 // ---------------------------------------------------------------- the broadcast
 
+#[derive(Clone, Copy)]
 pub struct Win32Broadcast {
     pub taskbar_created: u32,
 }
@@ -261,14 +262,21 @@ impl Broadcast for Win32Broadcast {
             }
             let told = tell_message_only_windows(self.taskbar_created);
             log::info!("tray host: TaskbarCreated also sent to {told} message-only windows");
+            crate::dock::toolbar::tell_all_buttons_are_there();
         }
     }
+}
+
+/// Whether `TaskbarCreated` must not be sent to window `h` by its handle, because its program crashes on it (issue 8034).
+pub(crate) fn must_not_hear_announcement(h: HWND) -> bool {
+    class_of(h).is_some_and(|c| announcement_crashes(&c))
 }
 
 /// Sends `msg` to every message-only window of another process. A broadcast reaches top-level windows only, and some programs keep
 /// their tray icon on a message-only window (NVIDIA's display container does, `NotificationIconWindowClass`): they never heard the
 /// announcement and never added their icon to the host (issue 768, 2 of 11 icons in the dock). A window that did not register the
-/// message ignores it, as it ignores the broadcast. Returns how many were sent to.
+/// message ignores it, as it ignores the broadcast; the ones that crash on it are left out ([`must_not_hear_announcement`]). Returns
+/// how many were sent to.
 fn tell_message_only_windows(msg: u32) -> usize {
     let own = std::process::id();
     let mut told = 0;
@@ -282,7 +290,7 @@ fn tell_message_only_windows(msg: u32) -> usize {
         after = h;
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-        if pid != 0 && pid != own && unsafe { SendNotifyMessageW(h, msg, WPARAM(0), LPARAM(0)) }.is_ok() {
+        if pid != 0 && pid != own && !must_not_hear_announcement(h) && unsafe { SendNotifyMessageW(h, msg, WPARAM(0), LPARAM(0)) }.is_ok() {
             told += 1;
         }
     }
@@ -544,6 +552,9 @@ impl TrayWindow for Win32Window {
     }
 
     fn raise(&mut self) {
+        if crate::dock::island::topmost_suppressed() {
+            return;
+        }
         if let Some(h) = self.hwnd {
             // OUR window only; Explorer's is never touched
             unsafe {
@@ -1057,6 +1068,13 @@ fn host_thread(cfg: &TrayHostConfig, shared: Arc<Shared>, hs: &Handshake, ready:
     let me = life.window().hwnd().unwrap_or(0);
     core.set_self(me);
     LIFE.with(|l| *l.borrow_mut() = Some(life));
+    // Only now ask programs to add their icons again, and with no borrow of LIFE held: a program that answers by deleting its
+    // icon at once (the tray-icon crate, ShareX) makes Explorer raise its window, and the window procedure needs LIFE to put ours
+    // back in front before that program's add, or the add goes to Explorer and the icon never shows in the dock (issue 7848).
+    let announcer = LIFE.with(|l| l.borrow_mut().as_mut().and_then(|life| life.announcer()));
+    if let Some(mut announcer) = announcer {
+        announcer.taskbar_created();
+    }
     let closed_meanwhile = hs.published(me);
     log::info!(
         "tray host: window made{}; Explorer's tray window {}",
@@ -1278,5 +1296,9 @@ impl super::appbar_server::AppBarServer for Win32AppBar {
             let _ = SHUnlockShared(p);
             written
         }
+    }
+
+    fn full_screen(&self) -> bool {
+        crate::dock::fullscreen::foreground_is_fullscreen()
     }
 }

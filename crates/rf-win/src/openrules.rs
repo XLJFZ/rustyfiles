@@ -85,7 +85,8 @@ pub fn open_in_order(path: &Path, key: rf_core::sort::SortKey, ascending: bool) 
         if opens_with_its_folder(path) {
             // Issue 2098: the helper query loses a descending order. Photos cannot read the query from the helper and lists the folder in its own order once the helper ends. The shell verb with the list order as its folder view site is the route Explorer takes. Ascending keeps the helper route that already walks the right way.
             // Issue 5975: a downloaded picture goes the site's way in both directions, because the helper has ended by the time Photos looks and Photos then asks "Is this file from a trusted source?"; through the site it does not ask, as from Explorer.
-            if crate::neighbours::opens_in_photos(path) && takes_the_site(ascending, || crate::fileinfo::zone_blocked(path)) {
+            // Issue 8449: so does every picture for an old Photos, which stays empty after the helper.
+            if crate::neighbours::opens_in_photos(path) && takes_the_site(ascending, || crate::fileinfo::zone_blocked(path) || crate::neighbours::opens_in_old_photos(path)) {
                 let item = path.to_path_buf();
                 let property = crate::neighbours::sort_property(key);
                 let done = crate::sta::call(std::time::Duration::from_secs(30), move || {
@@ -116,10 +117,10 @@ pub fn open_in_order(path: &Path, key: rf_core::sort::SortKey, ascending: bool) 
 }
 
 /// Whether a picture for Photos is opened through the shell with the list as its folder view site, not by the helper: a list sorted
-/// descending (issue 2098), or a file with a download mark (issue 5975). `downloaded` reads the file, so it is asked only when the
-/// order does not already decide. Pure.
-fn takes_the_site(ascending: bool, downloaded: impl FnOnce() -> bool) -> bool {
-    !ascending || downloaded()
+/// descending (issue 2098), a file with a download mark (issue 5975), or an old Photos (issue 8449). `needs_it` reads the file and
+/// asks for the app's version, so it is asked only when the order does not already decide. Pure.
+fn takes_the_site(ascending: bool, needs_it: impl FnOnce() -> bool) -> bool {
+    !ascending || needs_it()
 }
 
 /// Splits files opened at once into those that go to Windows' default together (as File Explorer hands a selection to one program:

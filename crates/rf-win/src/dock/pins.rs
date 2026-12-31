@@ -234,7 +234,8 @@ pub fn packaged_name(aumid: &str) -> Option<String> {
     crate::sta::call(std::time::Duration::from_secs(4), move || packaged_name_here(&aumid)).flatten()
 }
 
-fn packaged_name_here(aumid: &str) -> Option<String> {
+/// [`packaged_name`] without the way to the shell thread: for a caller that is on it.
+pub(crate) fn packaged_name_here(aumid: &str) -> Option<String> {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY};
     use windows::core::PCWSTR;

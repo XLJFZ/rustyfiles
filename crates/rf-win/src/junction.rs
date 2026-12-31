@@ -30,6 +30,27 @@ pub fn point(link: &Path, target: &Path) -> anyhow::Result<()> {
     set
 }
 
+/// The folder a junction leads to, when `link` is one that [`point`] can make again: a symbolic link and a drive mounted in a folder
+/// are none.
+pub fn target(link: &Path) -> Option<std::path::PathBuf> {
+    use std::os::windows::fs::FileTypeExt;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+    let kind = std::fs::symlink_metadata(link).ok()?.file_type();
+    if !kind.is_symlink_dir() {
+        return None;
+    }
+    // (std calls both kinds a link; the listing tells the tag)
+    let name: Vec<u16> = link.as_os_str().encode_wide().chain([0]).collect();
+    let mut found = WIN32_FIND_DATAW::default();
+    unsafe {
+        let h = FindFirstFileW(PCWSTR(name.as_ptr()), &mut found).ok()?;
+        let _ = FindClose(h);
+    }
+    let to = std::fs::read_link(link).ok()?;
+    (found.dwReserved0 == TAG_MOUNT_POINT && reparse_data(&to).is_ok()).then_some(to)
+}
+
 fn write(link: &Path, data: &[u8]) -> anyhow::Result<()> {
     let name = crate::wide::wide(link);
     unsafe {

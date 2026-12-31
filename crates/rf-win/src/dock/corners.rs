@@ -174,6 +174,9 @@ pub fn sync(want: &[Want]) {
 /// (made topmost once); a click pushed into the corner then hit the bar and opened the Dock's menu instead of Start. Just above the
 /// bar, not to the very top: what is put over the corners on purpose (the snip screen, the switcher) stays over them.
 pub fn stay_above(band: isize) {
+    if super::island::topmost_suppressed() {
+        return;
+    }
     use windows::Win32::UI::WindowsAndMessaging::{GW_HWNDPREV, GetWindow, HWND_TOPMOST};
     let corners: Vec<isize> = list().iter().map(|w| w.hwnd).collect();
     for corner in corners {

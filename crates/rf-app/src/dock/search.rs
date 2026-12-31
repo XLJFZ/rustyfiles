@@ -58,7 +58,9 @@ pub fn entries(query: &str, local: &[Item], files: &[Item], state: Files) -> Vec
     let answer = crate::calc::answer(query);
     // (the "*" of a multiplication is not a wildcard: what the index matched with it is noise)
     let files = if answer.is_some() && query.contains('*') { &[] } else { files };
-    let merged = merge(query, local.to_vec(), files.to_vec());
+    // (a typed path is among the local rows, and the index may know the same place)
+    let files = files.iter().filter(|f| !local.iter().any(|l| l.target.key() == f.target.key())).cloned().collect();
+    let merged = merge(query, local.to_vec(), files);
     let mut out: Vec<Entry> = answer.map(crate::quick_search::calc_item).into_iter().chain(merged).map(Entry::Item).collect();
     if state == Files::NoMain {
         let at = out.iter().position(|e| matches!(e, Entry::Item(i) if i.section > Section::Files)).unwrap_or(out.len());
@@ -222,6 +224,13 @@ mod tests {
         // files arrive: the first row is still the first row
         let b = entries("", &[app("A"), web("q")], &[file("C:\\q.txt")], Files::Done(Index::Ready));
         assert_eq!(sel.index(&b), 0);
+    }
+
+    #[test]
+    fn a_typed_path_stands_once_when_the_index_knows_it_too() {
+        let rows = entries(r"C:\a\x.txt", &[file(r"C:\a\x.txt"), web("q")], &[file(r"C:\a\x.txt"), file(r"C:\b\x.txt")], Files::Done(Index::Ready));
+        assert_eq!(rows.iter().filter(|e| e.key() == Entry::Item(file(r"C:\a\x.txt")).key()).count(), 1);
+        assert_eq!(rows.len(), 3);
     }
 
     #[test]

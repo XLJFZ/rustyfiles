@@ -4,7 +4,7 @@
 //! Three ways to be near, best first. In all of them the first letter is right and stands at the start of a word of the name:
 //! without that, a few letters are near something in every long file name.
 //! 1. The beginnings of words, in their order: proj|rep, win|tools.
-//! 2. One letter wrong, missing, too many or swapped with the next; two from 8 letters on.
+//! 2. One letter wrong, missing, too many or swapped with the next, from 5 letters on (4 Chinese ones); two from 8 letters on.
 //! 3. Letters left out, as long as what is left covers half of the text it stands for: "prjrep".
 //!
 //! WHY the letters' set first ([`Loose::rank`]): this runs over every different name of a drive, half a million of them, at a
@@ -12,7 +12,7 @@
 
 use crate::entry::fold_search;
 
-/// A text shorter than this is near too many names. A letter of a script that writes a word in one or two counts double.
+/// A text shorter than this is near too many names. A letter of a script that writes a word in one or two counts double ([`dense`]).
 const MIN_LETTERS: usize = 5;
 /// Word beginnings say more than letters: "proj" + "re" is enough from this many on.
 const MIN_PIECED: usize = 4;
@@ -24,6 +24,12 @@ const MAX_PIECES: usize = 4;
 /// From this [`Loose::rank`] on the name holds the typed text but for a letter or two, or the beginnings of its words. Below it the letters
 /// only come in that order, which a long name often does by chance: "raport" is in "Mixed Reality Portal".
 pub const CLOSE: i32 = 60;
+
+/// Chinese, Japanese and Korean, from U+2E80 on: one letter says about as much as two of the others, and words follow each other
+/// with nothing between them.
+fn dense(c: char) -> bool {
+    c >= '\u{2E80}'
+}
 
 /// A bit per letter: a-z, 0-9, and the other letters spread over the bits left. 0: a separator.
 fn bit(c: char) -> u64 {
@@ -53,14 +59,15 @@ impl Loose {
     pub fn new(query: &str) -> Option<Loose> {
         let letters: Vec<char> = fold_search(query).chars().filter(|c| c.is_alphanumeric()).collect();
         let n = letters.len();
-        // (from U+2E80 on: Chinese, Japanese, Korean)
-        let weight = n + letters.iter().filter(|c| **c >= '\u{2E80}').count();
+        let weight = n + letters.iter().filter(|c| dense(**c)).count();
         if weight < MIN_PIECED || n > MAX_LETTERS {
             return None;
         }
         Some(Loose {
             set: letters.iter().fold(0, |s, c| s | bit(*c)),
             typos: match n {
+                // (four dense letters are worth eight; one wrong of three would leave two, which are too few)
+                4 if weight == 8 => 1,
                 0..MIN_LETTERS => 0,
                 5..=7 => 1,
                 _ => 2,
@@ -97,11 +104,11 @@ impl Loose {
     fn pieces(&self, t: &Text) -> Option<i32> {
         let (q, n) = (&self.letters, self.letters.len());
         // for every number of letters placed so far, the earliest place in the name where the last piece ends
-        let mut ends = vec![usize::MAX; n + 1];
+        let mut ends = [usize::MAX; MAX_LETTERS + 1];
         ends[0] = 0;
         for count in 1..=MAX_PIECES {
-            let mut next = vec![usize::MAX; n + 1];
-            for (i, &from) in ends.iter().enumerate().filter(|(_, e)| **e != usize::MAX) {
+            let mut next = [usize::MAX; MAX_LETTERS + 1];
+            for (i, &from) in ends[..n].iter().enumerate().filter(|(_, e)| **e != usize::MAX) {
                 for &s in t.starts.iter().filter(|s| **s >= from) {
                     let same = q[i..].iter().zip(&t.letters[s..]).take_while(|(a, b)| a == b).count();
                     for len in PIECE..=same {
@@ -124,29 +131,36 @@ impl Loose {
         }
         let q = &self.letters;
         let mut best = self.typos + 1;
+        // A query has at most 40 letters and allows at most two extra letters in the name.
+        let mut rows = [[0; MAX_LETTERS + 3]; 3];
         for &s in t.starts.iter().filter(|s| t.letters[**s] == q[0]) {
             let part = &t.letters[s..t.letters.len().min(s + q.len() + self.typos)];
-            // rows over the text, columns over the name's part (optimal string alignment)
+            if part.len() + self.typos < q.len() {
+                continue;
+            }
             let w = part.len() + 1;
-            let mut two = vec![0; w];
-            let mut one: Vec<usize> = (0..w).collect();
+            let [mut two, mut one, mut row] = rows.each_mut().map(|r| &mut r[..w]);
+            for (j, d) in one.iter_mut().enumerate() { *d = j; }
+            let mut distance = best;
             for i in 1..=q.len() {
-                let mut row = vec![i; w];
-                for j in 1..w {
+                // A larger difference in length alone costs more than the allowed typos.
+                let first = i.saturating_sub(self.typos).max(1);
+                let last = (i + self.typos).min(part.len());
+                row[first - 1] = if first == 1 { i } else { best };
+                if last + 1 < w { row[last + 1] = best; }
+                distance = best;
+                for j in first..=last {
                     row[j] = (one[j] + 1).min(row[j - 1] + 1).min(one[j - 1] + usize::from(q[i - 1] != part[j - 1]));
                     if i > 1 && j > 1 && q[i - 1] == part[j - 2] && q[i - 2] == part[j - 1] {
                         row[j] = row[j].min(two[j - 2] + 1);
                     }
+                    distance = distance.min(row[j]);
                 }
-                if row.iter().all(|&d| d >= best) {
-                    one = row;
-                    break;
-                }
-                two = one;
-                one = row;
+                if distance == best { break; }
+                (two, one, row) = (one, row, two);
             }
-            // (the name may go on after it: any end will do)
-            best = best.min(one.into_iter().min().unwrap_or(best));
+            best = distance;
+            if best == 0 { break; }
         }
         (best <= self.typos).then(|| 90 - 15 * best as i32 + self.at_start(t))
     }
@@ -198,17 +212,19 @@ impl Text {
         t
     }
 
+    /// Where a word of a dense script starts nothing in the name says: the 项目 of `2026年项目报告` stands behind the year and its
+    /// 年. So each of its letters may start one, and so does another letter right behind it.
     fn folded(name: &str) -> Text {
         let mut t = Text { letters: Vec::new(), starts: Vec::new() };
         let mut inside = false;
         for c in name.chars() {
             if c.is_alphanumeric() {
-                if !inside {
+                if !inside || dense(c) {
                     t.starts.push(t.letters.len());
                 }
                 t.letters.push(c);
             }
-            inside = c.is_alphanumeric();
+            inside = c.is_alphanumeric() && !dense(c);
         }
         t
     }
@@ -220,6 +236,16 @@ mod tests {
 
     fn rank(q: &str, name: &str) -> Option<i32> {
         Loose::new(q)?.rank(name)
+    }
+
+    #[test]
+    fn a_query_at_the_limit_allows_two_extra_letters_and_retries_later_words() {
+        let q = "abcdefgh".repeat(5);
+        let near = Loose::new(&q).unwrap();
+        assert!(Loose::new(&format!("{q}z")).is_none());
+        assert_eq!(near.rank(&format!("axby{}", &q[2..])), Some(65));
+        assert_eq!(near.rank(&format!("ab {q}")), Some(95));
+        assert_eq!(near.rank("abcdefg"), None);
     }
 
     #[test]
@@ -262,6 +288,41 @@ mod tests {
         assert_eq!(rank("pjtre", "p-long-jungle-of-names-that-trail-on.re"), None, "scattered over the name by chance");
     }
 
+    /// Chinese, Japanese and Korean names have no spaces: the text may begin behind a year, or in the middle.
+    #[test]
+    fn a_word_inside_a_name_without_spaces_is_found() {
+        for (q, name) in [
+            ("项报告", "2026年项目报告.docx"),
+            ("项报告", "2026项目报告.docx"),
+            ("项报告", "公司项目报告.docx"),
+            ("项目总结", "2026年项目年度总结.docx"),
+            ("会事録", "第3回会議事録.docx"),
+            ("회의록", "2026년회의기록.docx"),
+            ("reprot", "项目report.docx"),
+        ] {
+            assert!(rank(q, name).is_some(), "{q} → {name}");
+        }
+        assert_eq!(rank("报告项", "2026年项目报告.docx"), None, "in the name's order");
+        assert_eq!(rank("项报告", "项的一二三四五报告.docx"), None, "scattered over the name by chance");
+    }
+
+    #[test]
+    fn one_wrong_chinese_letter_of_four_finds_the_name() {
+        // (one wrong, twice; one too many; two swapped)
+        for q in ["项木报告", "项目抱告", "项目的报告", "项报目告"] {
+            assert!(rank(q, "项目报告.docx").is_some(), "{q}");
+            assert!(rank(q, "2026年项目报告.docx").is_some(), "{q}, behind a year");
+        }
+        assert_eq!(rank("项木抱告", "项目报告.docx"), None, "two of four are another word");
+        assert_eq!(rank("木目报告", "项目报告.docx"), None, "the first letter is right");
+        for q in ["项告", "项木告", "项目书", "合同书", "合同报告"] {
+            assert_eq!(rank(q, "项目报告.docx"), None, "{q}");
+        }
+        // four letters of the others are still too few, also beside a Chinese one
+        assert_eq!(rank("dock", "dok文.txt"), None);
+        assert_eq!(rank("ab报告", "ab项告.txt"), None);
+    }
+
     #[test]
     fn short_texts_and_other_names_are_not_near() {
         assert!(Loose::new("abc").is_none() && Loose::new(" - ").is_none() && Loose::new(&"a".repeat(41)).is_none());
@@ -297,6 +358,10 @@ mod tests {
         };
         // two words, the same later in the name, letters left out
         order("projrep", &["project-report.md", "old project-report.md", "pxrxoxjxrxexp.md"]);
+        // the same without spaces: at the start, behind a year, one wrong; and what lies closer together
+        order("项目总结", &["项目年度总结.docx", "2026年项目年度总结.docx"]);
+        order("项目报告", &["项目报告.docx", "2026年项目报告.docx", "项木报告.docx", "2026年项木报告.docx"]);
+        order("项报告", &["项目报告.docx", "2026年项目报告.docx", "2026年项目的总报告.docx"]);
         // one wrong before two
         order("screenshto", &["screenshot.png", "screnshot.png"]);
         for (q, n) in [("projrep", "project-report.md"), ("hanbook", "handbook.pdf"), ("prjrep", "p-r-j-r-e-p")] {

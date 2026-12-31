@@ -1030,6 +1030,10 @@ impl<'a> Gen<'a> {
                 let fit = (room / lh).floor() as i64;
                 if fit < 1 && self.y > MT + 0.5 {
                     self.new_page();
+                    // new_page() stops moving y once MAX_PAGES is reached, so stop here instead of looping forever.
+                    if self.too_long {
+                        return;
+                    }
                     continue;
                 }
                 let take = (fit.max(1) as usize).min(total_lines - done);
@@ -1516,5 +1520,24 @@ mod tests {
         let mut notes = Vec::new();
         document_pdf(&doc, &f, &mut notes).unwrap();
         assert!(notes.iter().any(|n| n.contains("right-to-left")), "{notes:?}");
+    }
+
+    #[test]
+    fn a_table_past_the_page_limit_stops_instead_of_hanging() {
+        let Some(f) = fonts() else { return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut g = Gen::new(&f, false).unwrap();
+            // Start on a full last page so the first table row hits MAX_PAGES immediately.
+            g.pages.resize_with(MAX_PAGES, PageBuf::default);
+            g.y = g.bottom();
+            let rows = vec![vec![vec![Span::plain("cell")]]];
+            let w = g.pw - 2.0 * ML;
+            g.table(&rows, false, ML, w, &[]);
+            let _ = tx.send((g.too_long, g.pages.len()));
+        });
+        let (too_long, pages) = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("table layout stopped at MAX_PAGES");
+        assert!(too_long, "too_long should be set once a table crosses MAX_PAGES");
+        assert_eq!(pages, MAX_PAGES, "page count must stay capped at MAX_PAGES");
     }
 }

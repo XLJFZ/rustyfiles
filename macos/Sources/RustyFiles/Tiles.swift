@@ -347,6 +347,13 @@ final class TileView: HoverView, NSViewToolTipOwner {
         }
     }
 
+    /// Whether `p` (in the label) is on the name's text, not on the empty part beside or under it.
+    func nameTextContains(_ p: NSPoint) -> Bool {
+        let text = label.cell?.cellSize(forBounds: label.bounds) ?? .zero
+        let x = label.alignment == .center ? (label.bounds.width - text.width) / 2 : 0
+        return NSRect(x: x, y: 0, width: text.width, height: text.height).contains(p)
+    }
+
     override func isAccessibilityElement() -> Bool { true }
     override func accessibilityRole() -> NSAccessibility.Role? { .cell }
     override func accessibilityLabel() -> String? {
@@ -531,9 +538,31 @@ final class TileCollectionView: NSCollectionView, NSServicesMenuRequestor {
         super.keyDown(with: event)
     }
 
+    /// Whether a click on the item at `at` is one on the name of the only item selected: a moment later it
+    /// starts the rename, as in Details (FileTableView.mouseDown), unless that click opens the item.
+    private func startsRename(_ event: NSEvent, at: IndexPath) -> Bool {
+        guard AppSettings.slowClickRename, event.clickCount == 1, let list, !list.opensOnSingleClick(row: list.gridRow(at)), selectionIndexPaths == [at],
+              event.modifierFlags.intersection([.command, .shift, .control, .option]).isEmpty,
+              window?.isKeyWindow == true, window?.firstResponder === self, let tile = (item(at: at) as? TileItem)?.tile
+        else { return false }
+        return tile.nameTextContains(tile.label.convert(event.locationInWindow, from: nil))
+    }
+
+    private var renameClick: (item: IndexPath, from: NSPoint)?
+
+    /// (the grid is done with a click when the button is let go, not in mouseDown as the table is)
+    override func mouseUp(with event: NSEvent) {
+        super.mouseUp(with: event)
+        guard let click = renameClick, let list, selectionIndexPaths == [click.item],
+              hypot(event.locationInWindow.x - click.from.x, event.locationInWindow.y - click.from.y) < 4 else { return }
+        list.scheduleClickRename(row: list.gridRow(click.item))
+    }
+
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         let downItem = indexPathForItem(at: point)
+        list?.cancelClickRename()
+        renameClick = downItem.flatMap { startsRename(event, at: $0) ? ($0, event.locationInWindow) : nil }
         if event.clickCount == 1, isSelectable, allowsMultipleSelection,
            downItem == nil,
            !event.modifierFlags.contains(.control) {

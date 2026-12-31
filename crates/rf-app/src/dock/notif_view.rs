@@ -64,9 +64,9 @@ const X_SIZE: f32 = 28.0;
 /// How often the ages ("5 dk") are written again while the panel is open (they change at most once a minute).
 const AGE_EVERY: Duration = Duration::from_secs(20);
 
-/// Cache key for a notification app icon at a given physical pixel size.
-fn icon_key(app_id: &str, px_size: u32) -> String {
-    format!("n:{app_id}@{px_size}")
+/// Cache key for a notification app icon at a given physical pixel size, in the dark theme or the light one.
+fn icon_key(app_id: &str, px_size: u32, dark: bool) -> String {
+    format!("n:{app_id}@{px_size}@{dark}")
 }
 
 pub struct NotifView {
@@ -249,13 +249,13 @@ impl NotifView {
 
     /// Hidden: the glass comes off, the reader ends and the user's texts are dropped. The count was told to the dot at each reading.
     pub fn on_hidden(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
+        let (scale, dark) = cx.try_global::<Env>().map_or((1.0, true), |e| (e.scale, e.dark));
         let px_size = (ICON * scale.max(1.0)).ceil() as u32;
         let keep: HashSet<String> = self
             .groups
             .iter()
             .filter(|g| !g.app_id.is_empty())
-            .map(|g| icon_key(&g.app_id, px_size))
+            .map(|g| icon_key(&g.app_id, px_size, dark))
             .collect();
         self.shown = false;
         self.anim = None;
@@ -505,9 +505,9 @@ impl NotifView {
 
     /// A program's picture at `logical` px, a first-letter box until it has arrived.
     fn picture(&mut self, app_id: &str, name: &str, look: &Look, cx: &mut Context<Self>) -> AnyElement {
-        let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
+        let (scale, dark) = cx.try_global::<Env>().map_or((1.0, true), |e| (e.scale, e.dark));
         let px_size = (ICON * scale.max(1.0)).ceil() as u32;
-        let key = icon_key(app_id, px_size);
+        let key = icon_key(app_id, px_size, dark);
         if !app_id.is_empty() {
             if let Some(img) = self.icons.get(&key) {
                 return gpui::img(img).size(px(ICON)).into_any_element();
@@ -565,9 +565,9 @@ impl NotifView {
                 this.remove(id, cx);
             }));
         let body = toasts::body_lines(&t.body);
+        let item_label = if t.title.trim().is_empty() { body.clone() } else { t.title.clone() };
         let (alpha, slide, _, _) = self.leave_state(id, Instant::now());
-        h_flex()
-            .id(("notif", id as usize))
+        rf_ui::a11y::list_item(h_flex().id(("notif", id as usize)), item_label, selected)
             .group("notif-row")
             .w_full()
             .flex_shrink_0()
@@ -658,8 +658,7 @@ impl NotifView {
             .px(px(4.))
             .child(div().flex_1().min_w_0().truncate().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(t!("Bildirimler")))
             .child(
-                div()
-                    .id("notif-mute")
+                rf_ui::a11y::toggle_button(div().id("notif-mute"), t!("Rahatsız etmeyin"), muted)
                     .h(px(30.))
                     .px(px(10.))
                     .mr(px(4.))
@@ -681,8 +680,7 @@ impl NotifView {
             )
             .when(show_clear, |d| {
                 d.child(
-                    div()
-                        .id("notif-clear")
+                    rf_ui::a11y::button(div().id("notif-clear"), t!("Tümünü temizle"))
                         .h(px(30.))
                         .px(px(10.))
                         .flex()
@@ -726,8 +724,7 @@ impl NotifView {
             .px(px(12.))
             .child(div().text_sm().text_center().text_color(secondary).child(notif_model::access_line(a, words)))
             .child(
-                div()
-                    .id("notif-privacy")
+                rf_ui::a11y::button(div().id("notif-privacy"), t!("Bildirim ayarlarını aç"))
                     .h(px(34.))
                     .px(px(14.))
                     .flex()

@@ -460,6 +460,20 @@ impl Resize {
     }
 }
 
+/// How long the content of a panel fades when another panel takes its place, and how long the new one's content takes to come in, ms.
+pub const GLIDE_OUT_MS: u64 = 150;
+pub const GLIDE_IN_MS: u64 = 200;
+
+/// The opacity of the leaving panel's content and tint, `ms` after the new panel's glass took over (what it gives up, the new one gains).
+pub fn glide_out(ms: u64) -> f32 {
+    1.0 - smoothstep(0.0, GLIDE_OUT_MS as f32, ms as f32)
+}
+
+/// The opacity of the new panel's content, `ms` after it took the glass over: both contents are there for a while, one through the other.
+pub fn glide_in(ms: u64) -> f32 {
+    smoothstep(0.0, GLIDE_IN_MS as f32, ms as f32)
+}
+
 /// A glass kept inside its window (a swing that would leave it, after a change in mid flight, is cut at the window's edge).
 pub fn glass_in(glass: FRect, window: Rect) -> FRect {
     let (g, w) = (edges(glass), edges_of(window));
@@ -533,6 +547,13 @@ impl Run {
         self.motion.remaining_ms(now)
     }
 
+    /// The panel takes over the glass of another one that stands: its own is grown already, and only its size changes ([`Resize`]).
+    /// A later closing animates as it always does.
+    pub fn start_grown(&mut self, now: u64) {
+        self.motion.open(now, false);
+        self.phase = Phase::Running;
+    }
+
     /// The panel is put away.
     pub fn begin_close(&mut self, now: u64) -> Shrink {
         if self.phase != Phase::Running {
@@ -593,6 +614,21 @@ mod tests {
     /// A panel of the right island: 380 wide, its bottom right corner where the island's is.
     fn glass_of(height: i32) -> Rect {
         Rect::new(1500, 1300 - height, 1880, 1300)
+    }
+
+    /// One panel takes the place of another: the old content goes first, the new one comes in, and the new panel shrinks home later
+    /// like any other.
+    #[test]
+    fn a_panel_that_takes_over_stands_grown_at_once_and_still_closes_with_a_motion() {
+        assert_eq!((glide_out(0), glide_out(GLIDE_OUT_MS), glide_out(5_000)), (1.0, 0.0, 0.0));
+        assert_eq!((glide_in(0), glide_in(GLIDE_IN_MS), glide_in(5_000)), (0.0, 1.0, 1.0));
+        assert!(glide_out(40) < glide_out(20) && glide_in(40) > glide_in(20));
+        let mut run = Run::new(true);
+        run.start_grown(1_000);
+        assert_eq!((run.s_at(1_000), run.moving(1_000)), (1.0, false));
+        assert!(matches!(run.settle(1_000), Arrival::Opened));
+        let Shrink::Shrinking { from, remaining_ms } = run.begin_close(2_000) else { panic!("it has a glass to shrink") };
+        assert_eq!((from, remaining_ms), (1.0, CLOSE_MS));
     }
 
     fn fr(r: Rect) -> FRect {

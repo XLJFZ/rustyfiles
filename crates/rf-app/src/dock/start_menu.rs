@@ -204,8 +204,7 @@ impl Render for MenuView {
         for (i, (icon, label)) in menu.rows.iter().copied().enumerate() {
             let hot = i == menu.hot;
             col = col.child(
-                h_flex()
-                    .id(("start-menu-row", i))
+                rf_ui::a11y::menu_item(h_flex().id(("start-menu-row", i)), label, true, None, None, hot)
                     .h(px(ROW))
                     .flex_shrink_0()
                     .px(px(10.))

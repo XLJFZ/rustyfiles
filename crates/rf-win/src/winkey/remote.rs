@@ -14,9 +14,9 @@
 //!   Desktop". So the signal is a browser program plus that title. Good while the tab is the active one (which is exactly when keys
 //!   reach it); it also matches the service's own page before a connection is made, where leaving Alt+Tab to Windows is harmless.
 //!   Not seen on a live session here: the title comes from the service's page and the reporter's report, not from a capture.
-//! * RustDesk, AnyDesk and TeamViewer show the remote computer, their own address book and, on the controlled PC, a "you are being
-//!   controlled" window from one and the same program. Only a window over the whole monitor is surely the remote computer
-//!   (issue 7598), so in a smaller window the keys stay ours. Not tried on a live session here.
+//! * RustDesk, AnyDesk, TeamViewer and UltraViewer (issue 8709) show the remote computer, their own address book and, on the
+//!   controlled PC, a "you are being controlled" window from one and the same program. Only a window over the whole monitor is surely
+//!   the remote computer (issue 7598), so in a smaller window the keys stay ours. Not tried on a live session here.
 //! * `remoting_*` / `remote_assistance_host*` programs (the host side of Chrome Remote Desktop, when it is used on the same PC).
 
 use std::sync::Mutex;
@@ -41,7 +41,7 @@ const CLIENTS: &[&str] = &[
 ];
 
 /// Remote-desktop programs whose window is the remote computer for sure only when it covers the monitor (see above).
-const FULL_SCREEN_CLIENTS: &[&str] = &["rustdesk.exe", "anydesk.exe", "teamviewer.exe"];
+const FULL_SCREEN_CLIENTS: &[&str] = &["rustdesk.exe", "anydesk.exe", "teamviewer.exe", "ultraviewer_desktop.exe"];
 
 /// The part of a tab's title that marks a Chrome Remote Desktop session or its page.
 const CRD_TITLE: &str = "chrome remote desktop";

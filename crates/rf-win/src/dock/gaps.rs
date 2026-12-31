@@ -233,17 +233,26 @@ pub fn clear() {
 
 /// Moves the window to the gap's rectangle (`moved`) and puts it right behind the dock's lowest island (`lower`).
 fn place(hwnd: isize, gap: Gap, moved: bool, lower: bool) {
+    let suppressed = super::island::topmost_suppressed();
+    let do_z = lower && !suppressed;
+    if !moved && !do_z {
+        return;
+    }
     let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
     if !moved {
         flags |= SWP_NOMOVE | SWP_NOSIZE;
     }
-    if !lower {
+    if !do_z {
         flags |= SWP_NOZORDER;
     }
-    let after = if gap.behind != 0 && crate::window::exists(gap.behind) { hwnd_of(gap.behind) } else { HWND_TOPMOST };
+    let after = if do_z {
+        Some(if gap.behind != 0 && crate::window::exists(gap.behind) { hwnd_of(gap.behind) } else { HWND_TOPMOST })
+    } else {
+        None
+    };
     let r = gap.rect;
     // SAFETY: a window of ours, on the thread that made it
-    let _ = unsafe { SetWindowPos(hwnd_of(hwnd), Some(after), r.left, r.top, r.width(), r.height(), flags) };
+    let _ = unsafe { SetWindowPos(hwnd_of(hwnd), after, r.left, r.top, r.width(), r.height(), flags) };
 }
 
 fn create(gap: Gap) -> Option<isize> {

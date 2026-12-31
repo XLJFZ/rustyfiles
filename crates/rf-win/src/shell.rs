@@ -1,7 +1,7 @@
 //! Shell actions (open, properties). Each call initializes COM on the calling thread,
 //! so run them on a worker thread — shell extensions can block for seconds.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
 use windows::Win32::UI::Shell::{
@@ -173,7 +173,45 @@ pub fn note_recent(path: &Path) {
     }
     let file = wide(path);
     unsafe { SHAddToRecentDocs(SHARD_PATHW.0 as u32, Some(file.as_ptr().cast())) };
+    // Without Explorer as the shell the call above leaves nothing in the recent items (measured in shell mode: no shortcut was
+    // written for a file that exists), so the shortcut is written here. Windows' own rules stay: nothing when the user switched the
+    // recent items off, and nothing for a file in the temporary folder.
+    if crate::shell_switch::explorer_is_shell() || !crate::dock::startrecent::recent_tracking_on() || path.starts_with(std::env::temp_dir()) {
+        return;
+    }
+    if let Some(dir) = crate::dock::startrecent::recent_dir()
+        && let Err(e) = write_recent_link(&dir, path)
+    {
+        log::warn!("recent items: a shortcut could not be written: {e:#}");
+    }
 }
+
+/// Writes the recent-items shortcut of `target` into `dir`, as Explorer does: `name.ext.lnk`, and `name.ext (2).lnk` for another file of
+/// the same name. A shortcut that is there for the same target is written again, which makes it the newest.
+fn write_recent_link(dir: &Path, target: &Path) -> anyhow::Result<()> {
+    // (Windows keeps the long names in a shortcut: a file named with a short one, `RUNNER~1`, would not be found again and got a second)
+    let target = &crate::wide::long_names(&[target.to_path_buf()]).pop().unwrap_or_else(|| target.to_path_buf());
+    // (two files opened together must not both take the same free name)
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = WRITING.lock().unwrap_or_else(|p| p.into_inner());
+    let link = recent_link_path(dir, target, |l| l.exists().then(|| crate::shortcut::resolve(l).map(|i| i.target).unwrap_or_default()));
+    crate::shortcut::create(&link, target)
+}
+
+/// The shortcut file for `target` in `dir`: the first name that is free or already points at it. `points_at` answers `None` for a name
+/// that is free. After [`SAME_NAME_LINKS`] files of one name the first is taken over.
+fn recent_link_path(dir: &Path, target: &Path, points_at: impl Fn(&Path) -> Option<PathBuf>) -> PathBuf {
+    // (a drive's root has no file name: its letter)
+    let name = target.file_name().map_or_else(|| target.to_string_lossy().replace([':', '\\', '/'], ""), |n| n.to_string_lossy().into_owned());
+    let first = dir.join(format!("{name}.lnk"));
+    std::iter::once(first.clone())
+        .chain((2..=SAME_NAME_LINKS).map(|n| dir.join(format!("{name} ({n}).lnk"))))
+        .find(|l| points_at(l).is_none_or(|t| t.as_os_str().eq_ignore_ascii_case(target.as_os_str())))
+        .unwrap_or(first)
+}
+
+/// How many files of one name keep a shortcut each in the recent items.
+const SAME_NAME_LINKS: usize = 50;
 
 /// Whether `path` may go to Windows' recent items: a path on a disk or a share, not an address (anything with `://`).
 pub fn records_recent(path: &Path) -> bool {
@@ -1618,6 +1656,46 @@ mod terminal_tests {
 
 #[cfg(test)]
 mod recent_tests {
+    use super::{SAME_NAME_LINKS, recent_link_path, write_recent_link};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_recent_shortcut_takes_the_first_name_that_is_free_or_its_own() {
+        let (dir, target) = (Path::new(r"C:\recent"), Path::new(r"C:\work\plan.pdf"));
+        let at = |taken: &'static [(&'static str, &'static str)], target: &Path| {
+            recent_link_path(dir, target, move |l| taken.iter().find(|(n, _)| l == dir.join(n)).map(|(_, t)| PathBuf::from(t)))
+        };
+        assert_eq!(at(&[], target), dir.join("plan.pdf.lnk"));
+        assert_eq!(at(&[("plan.pdf.lnk", r"c:\WORK\plan.pdf")], target), dir.join("plan.pdf.lnk"), "its own shortcut is used again");
+        assert_eq!(at(&[("plan.pdf.lnk", r"D:\old\plan.pdf")], target), dir.join("plan.pdf (2).lnk"), "another file of that name keeps its own");
+        assert_eq!(at(&[], Path::new(r"D:\")), dir.join("D.lnk"));
+        assert_eq!(recent_link_path(dir, target, |_| Some(PathBuf::from(r"D:\other"))), dir.join("plan.pdf.lnk"), "never without an end");
+        assert!(SAME_NAME_LINKS > 1);
+    }
+
+    /// The shortcuts as they are on the disk, in a folder of the test's own.
+    #[test]
+    fn recent_shortcuts_point_at_their_files_and_one_opened_again_is_not_doubled() {
+        let root = std::env::temp_dir().join(format!("rf-recent-links-{}", std::process::id()));
+        let (recent, a, b) = (root.join("recent"), root.join("a"), root.join("b"));
+        for d in [&recent, &a, &b] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let (one, two) = (a.join("plan çizim.pdf"), b.join("plan çizim.pdf"));
+        std::fs::write(&one, "1").unwrap();
+        std::fs::write(&two, "2").unwrap();
+        for f in [&one, &two, &one] {
+            write_recent_link(&recent, f).unwrap();
+        }
+        let first = crate::shortcut::resolve(&recent.join("plan çizim.pdf.lnk")).unwrap().target;
+        let second = crate::shortcut::resolve(&recent.join("plan çizim.pdf (2).lnk")).unwrap().target;
+        let count = std::fs::read_dir(&recent).unwrap().count();
+        // (the temporary folder can be given with a short name, as on GitHub's machines)
+        let long = crate::wide::long_names(&[one, two]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!((vec![first, second], count), (long, 2));
+    }
+
     /// Live: one shortcut is written to this PC's recent items and taken out again. Windows leaves out files in the temporary
     /// folder, so the file stands beside the test program.
     #[test]

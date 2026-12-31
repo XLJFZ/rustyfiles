@@ -28,6 +28,16 @@ pub fn open(view: WeakEntity<FolderView>, dual: bool, shelf: bool, pos: Point<Pi
     crate::flyout::toggle("layout", pos, WIDTH, body, explorer_style, window, cx);
 }
 
+pub(crate) fn toggle_extensions(window: &mut Window, cx: &mut App) {
+    crate::settings::update(cx, |s| s.show_extensions = !s.show_extensions);
+    window.refresh();
+}
+
+pub(crate) fn toggle_thumbnails(window: &mut Window, cx: &mut App) {
+    crate::settings::update(cx, |s| s.show_thumbnails = !s.show_thumbnails);
+    window.refresh();
+}
+
 fn section(p: &Palette, title: &str) -> Div {
     div().px_4().pt_3().pb_2().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title.to_string())
 }
@@ -48,8 +58,8 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
     let tile = |id: &'static str, icon: L, label: &str, m: ViewMode, st: GridStyle| {
         let on = mode == m && (m != ViewMode::Grid || style == st);
         let w = weak.clone();
-        v_flex()
-            .id(id)
+        let label = label.to_string();
+        rf_ui::a11y::radio(v_flex().id(id), label.clone(), on)
             .w(px(68.))
             .h(px(68.))
             .gap_1()
@@ -68,7 +78,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
                     .text_center()
                     .truncate()
                     .when(label.chars().count() > 9, |d| d.text_size(rems(0.65)))
-                    .child(label.to_string()),
+                    .child(label),
             )
             .on_click(move |_, window, cx| {
                 let _ = w.update(cx, |v, cx| v.set_layout(m, st, cx));
@@ -109,7 +119,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
                 }),
         );
     }
-    let slider = div()
+    let slider = rf_ui::a11y::slider(div().id("lt-size"), t!("Boyut"), cur as f64, 0., max_stop as f64)
         .relative()
         .mx_4()
         .h(px(24.))
@@ -215,19 +225,13 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
         .when(!pinned("extensions"), |el| {
             el.child(row(
                 t!("Dosya uzantıları"),
-                crate::settings_view::switch("lt-ext", p, ext, move |window, cx| {
-                    crate::settings::update(cx, |s| s.show_extensions = !ext);
-                    window.refresh();
-                }),
+                crate::settings_view::switch("lt-ext", p, ext, toggle_extensions),
             ))
         })
         // (here as well as in Settings: a switch one changes while looking at a folder, discussion 1418)
         .child(row(
             t!("Küçük resimler"),
-            crate::settings_view::switch("lt-thumbs", p, thumbs, move |window, cx| {
-                crate::settings::update(cx, |s| s.show_thumbnails = !thumbs);
-                window.refresh();
-            }),
+            crate::settings_view::switch("lt-thumbs", p, thumbs, toggle_thumbnails),
         ))
         .when(list_shown, |d| {
             d.child(row(
@@ -313,8 +317,7 @@ fn name_lines_choice(p: &Palette, now: u8) -> AnyElement {
     let hover = p.hover;
     let button = |lines: u8| {
         let on = lines == now;
-        div()
-            .id(("lt-name-lines", lines as usize))
+        rf_ui::a11y::radio(div().id(("lt-name-lines", lines as usize)), format!("{} {}", t!("Izgarada ad satırları"), lines), on)
             .size(px(28.))
             .flex()
             .items_center()

@@ -736,8 +736,7 @@ impl Render for QuestionView {
                     .children((waiting > 0).then(|| div().ml_auto().text_xs().text_color(p.text_secondary).child(format!("+{waiting}"))))
                     // (it can always be closed: as its "no", issue 394)
                     .child(
-                        div()
-                            .id("ferry-close")
+                        rf_ui::a11y::button(div().id("ferry-close"), t!("Kapat"))
                             .when(waiting == 0, |d| d.ml_auto())
                             .size(px(24.))
                             .flex()
@@ -794,8 +793,7 @@ impl Render for QuestionView {
 }
 
 fn primary(id: &'static str, p: &Palette, label: &str, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
-    div()
-        .id(id)
+    rf_ui::a11y::button(div().id(id), label.to_string())
         .h(px(32.))
         .px_4()
         .flex()

@@ -234,8 +234,10 @@ impl Render for OverflowView {
         }
         for k in 0..data.count {
             let [x, y, w, _] = ts::ovf_cell_in(data.total, k, data.limits);
-            let cell = div()
-                .id(("tray-ovf", k))
+            let tip = tray_strip::overflow_tip(k, cx);
+            let cell = div().id(("tray-ovf", k));
+            let cell = if tip.is_empty() { cell } else { rf_ui::a11y::button(cell, tip) };
+            let cell = cell
                 .absolute()
                 .left(px(x))
                 .top(px(y))

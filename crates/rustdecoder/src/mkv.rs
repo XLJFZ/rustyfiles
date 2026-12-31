@@ -12,7 +12,8 @@
 //!
 //! Handled: unknown-size Segment and Clusters (live WebM), SimpleBlock and BlockGroup (a block
 //! group is a sync sample when it has no `ReferenceBlock`), Xiph, EBML and fixed-size lacing
-//! (every laced frame is its own sample), `DefaultDuration`, `CodecDelay`, the `Colour` element.
+//! (every laced frame is its own sample), `DefaultDuration`, `CodecDelay`, the `Colour` element,
+//! the turn a `Projection` gives a flat picture.
 //! Tracks with `ContentEncodings` (header stripping, compression, encryption) are listed but
 //! have no samples: their frames cannot be given as offset plus size.
 //!
@@ -84,6 +85,11 @@ pub(crate) mod id {
     pub const RANGE: u32 = 0x55B9;
     pub const TRANSFER: u32 = 0x55BA;
     pub const PRIMARIES: u32 = 0x55BB;
+    pub const PROJECTION: u32 = 0x7670;
+    pub const PROJECTION_TYPE: u32 = 0x7671;
+    pub const PROJECTION_YAW: u32 = 0x7673;
+    pub const PROJECTION_PITCH: u32 = 0x7674;
+    pub const PROJECTION_ROLL: u32 = 0x7675;
     pub const AUDIO: u32 = 0xE1;
     pub const SAMPLING_FREQUENCY: u32 = 0xB5;
     pub const OUTPUT_SAMPLING_FREQUENCY: u32 = 0x78B5;
@@ -221,6 +227,7 @@ struct RawTrack {
     display_width: u32,
     display_height: u32,
     colour: Option<Colour>,
+    rotation: u16,
     rate: f64,
     channels: u16,
     bits: u16,
@@ -263,6 +270,22 @@ fn stripped_header(encodings: &[u8]) -> Option<Vec<u8>> {
     }
     // (scope 1: the frames, and only they; algorithm 3: header stripping, which takes a few bytes)
     (scope == 1 && kind == 0 && algo == 3 && start.len() <= 1024).then_some(start)
+}
+
+/// Clockwise degrees (0, 90, 180, 270) from the `Projection` element, which is how a phone's upright video is kept in Matroska
+/// (#8672). A panorama (another type, or one that looks to the side) has none.
+fn rotation(projection: &[u8]) -> u16 {
+    let (mut flat, mut roll) = (true, 0.0);
+    for (i, v) in children(projection) {
+        match i {
+            id::PROJECTION_TYPE => flat &= uint(v) == 0,
+            id::PROJECTION_YAW | id::PROJECTION_PITCH => flat &= float(v) == 0.0,
+            // (counted the other way round, counter-clockwise)
+            id::PROJECTION_ROLL => roll = -float(v),
+            _ => {}
+        }
+    }
+    if flat { ((roll / 90.0).round() as i32).rem_euclid(4) as u16 * 90 } else { 0 }
 }
 
 fn parse_tracks(b: &[u8]) -> Vec<RawTrack> {
@@ -315,6 +338,7 @@ fn parse_tracks(b: &[u8]) -> Vec<RawTrack> {
                                 }
                                 t.colour = Some(c);
                             }
+                            id::PROJECTION => t.rotation = rotation(v),
                             _ => {}
                         }
                     }
@@ -344,6 +368,19 @@ fn parse_tracks(b: &[u8]) -> Vec<RawTrack> {
     out
 }
 
+/// The sound of telephones and security cameras: a byte a sample on the A-law or µ-law curve. Matroska has no name of its own for it
+/// and keeps the format header of a WAV file in the private data, which begins with the format's number and has the bits at 14 (#8671).
+fn on_a_curve(t: &RawTrack) -> Option<[u8; 4]> {
+    if t.codec_id != "A_MS/ACM" || t.private.get(14..16) != Some(&[8, 0]) {
+        return None;
+    }
+    match t.private.first_chunk::<2>()? {
+        [6, 0] => Some(crate::mp4::A_LAW),
+        [7, 0] => Some(crate::mp4::MU_LAW),
+        _ => None,
+    }
+}
+
 fn codec_of(t: &RawTrack) -> Codec {
     let cfg = t.private.clone();
     let c = t.codec_id.as_str();
@@ -362,6 +399,7 @@ fn codec_of(t: &RawTrack) -> Codec {
         "A_PCM/INT/BIG" => Codec::Pcm { bits: t.bits, float: false, big_endian: true },
         "A_PCM/FLOAT/IEEE" => Codec::Pcm { bits: t.bits, float: true, big_endian: false },
         _ if c.starts_with("A_AAC") => Codec::Aac { config: cfg },
+        _ if on_a_curve(t).is_some() => Codec::Pcm { bits: 8, float: false, big_endian: false },
         _ => Codec::Other,
     }
 }
@@ -760,13 +798,13 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
                 // (which of the ProRes kinds it is stands in the private data)
                 Some(kind) if t.codec_id == "V_PRORES" && !t.encoded => *kind,
                 _ if t.codec_id.starts_with("A_PCM/INT") && t.bits == 8 => crate::mp4::PCM_U8,
-                _ => fourcc_of(&t.codec_id),
+                _ => on_a_curve(t).unwrap_or_else(|| fourcc_of(&t.codec_id)),
             },
             codec: if t.encoded { Codec::Other } else { codec_of(t) },
             timescale: ticks,
             width: t.width,
             height: t.height,
-            rotation: 0,
+            rotation: t.rotation,
             channels: if kind == Kind::Audio { t.channels } else { 0 },
             sample_rate: if kind == Kind::Audio { rate } else { 0 },
             samples,

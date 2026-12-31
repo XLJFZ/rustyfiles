@@ -169,8 +169,78 @@ pub fn wait_for_start(rx: &std::sync::mpsc::Receiver<Result<(), ExecError>>, lim
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Terminal {
+    WindowsTerminal,
+    Console,
+}
+
+/// With arguments a command may run in the background or target an existing tab. Leave that choice to the program.
+fn terminal(exe: &Path, args: &str) -> Option<Terminal> {
+    if !args.is_empty() {
+        return None;
+    }
+    let name = exe.file_name()?.to_str()?;
+    if crate::shell::is_windows_terminal(name) {
+        Some(Terminal::WindowsTerminal)
+    } else if ["cmd.exe", "powershell.exe", "pwsh.exe"].iter().any(|n| name.eq_ignore_ascii_case(n)) {
+        Some(Terminal::Console)
+    } else {
+        None
+    }
+}
+
+/// On Windows 10, typing wt in the address bar (issue 14) opened a window behind rustyfiles. The shell gave us the PID of wt.exe,
+/// but its child WindowsTerminal.exe owned the window. An already running Terminal can also open windows
+/// for other requests, so only accept the process we started or its own new Terminal child.
+fn owns_terminal(kind: Terminal, launched: u32, owner: u32, parent: impl FnOnce() -> Option<u32>) -> bool {
+    launched != 0 && owner != 0 && (owner == launched || (kind == Terminal::WindowsTerminal && parent() == Some(launched)))
+}
+
+fn terminal_windows(kind: Terminal) -> Vec<windows::Win32::Foundation::HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowExW;
+    use windows::core::{PCWSTR, w};
+    let class = match kind {
+        Terminal::WindowsTerminal => w!("CASCADIA_HOSTING_WINDOW_CLASS"),
+        Terminal::Console => w!("ConsoleWindowClass"),
+    };
+    let mut found = Vec::new();
+    while let Ok(h) = unsafe { FindWindowExW(None, found.last().copied(), class, PCWSTR::null()) } {
+        if h.is_invalid() || found.contains(&h) {
+            break;
+        }
+        found.push(h);
+    }
+    found
+}
+
+/// Stay on the launch thread. Stop as soon as Windows activates the terminal or the user switches windows.
+fn show_terminal(kind: Terminal, launched: u32, from: isize, mut seen: Vec<windows::Win32::Foundation::HWND>) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow};
+    let until = std::time::Instant::now() + Duration::from_secs(1);
+    while crate::window::is_foreground(from) && std::time::Instant::now() < until {
+        for h in terminal_windows(kind) {
+            if seen.contains(&h) || !unsafe { IsWindowVisible(h).as_bool() } {
+                continue;
+            }
+            seen.push(h);
+            let mut owner = 0;
+            unsafe { GetWindowThreadProcessId(h, Some(&mut owner)) };
+            if owns_terminal(kind, launched, owner, || crate::appvolume::parents().get(&owner).copied()) {
+                if !unsafe { IsIconic(h).as_bool() } && crate::window::is_foreground(from) {
+                    let _ = unsafe { SetForegroundWindow(h) };
+                }
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn exec(exe: &Path, args: &str, dir: &Path) -> Result<(), ExecError> {
-    use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::GetProcessId;
+    use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows::core::PCWSTR;
 
@@ -179,10 +249,12 @@ fn exec(exe: &Path, args: &str, dir: &Path) -> Result<(), ExecError> {
     let params = wide(args);
     let cwd = wide(dir);
     let (mon_mask, monitor) = crate::shell::launch_monitor();
+    let from = crate::window::foreground();
+    let watch = terminal(exe, args).filter(|_| from != 0 && crate::window::app_in_front()).map(|kind| (kind, terminal_windows(kind)));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         // no verb: the default one, "open", exactly as a double click; the error boxes are ours to show
-        fMask: mon_mask | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        fMask: mon_mask | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | if watch.is_some() { SEE_MASK_NOCLOSEPROCESS } else { 0 },
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: if args.is_empty() { PCWSTR::null() } else { PCWSTR(params.as_ptr()) },
         lpDirectory: PCWSTR(cwd.as_ptr()),
@@ -191,12 +263,45 @@ fn exec(exe: &Path, args: &str, dir: &Path) -> Result<(), ExecError> {
         ..Default::default()
     };
     // SAFETY: the buffers outlive the call; the call returns after the process was created (NOASYNC)
-    unsafe { ShellExecuteExW(&mut info) }.map_err(|e| (e.code().0 as u32, e.message()))
+    unsafe { ShellExecuteExW(&mut info) }.map_err(|e| (e.code().0 as u32, e.message()))?;
+    if let Some((kind, seen)) = watch {
+        if !info.hProcess.is_invalid() {
+            // Keep the handle until the check ends so Windows cannot reuse the launcher's PID.
+            let pid = unsafe { GetProcessId(info.hProcess) };
+            if pid != 0 {
+                show_terminal(kind, pid, from, seen);
+            }
+            let _ = unsafe { CloseHandle(info.hProcess) };
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_interactive_terminal_commands_ask_for_the_foreground() {
+        assert_eq!(terminal(Path::new(r"C:\Windows\System32\CMD.EXE"), ""), Some(Terminal::Console));
+        assert_eq!(terminal(Path::new("wt.exe"), ""), Some(Terminal::WindowsTerminal));
+        assert_eq!(terminal(Path::new("powershell.exe"), ""), Some(Terminal::Console));
+        assert_eq!(terminal(Path::new("pwsh.exe"), ""), Some(Terminal::Console));
+        assert_eq!(terminal(Path::new("cmd.exe"), "/c exit"), None);
+        assert_eq!(terminal(Path::new("wt.exe"), "-w 0 new-tab"), None);
+        assert_eq!(terminal(Path::new("notepad.exe"), ""), None);
+    }
+
+    #[test]
+    fn only_the_launched_console_or_its_windows_terminal_child_can_come_forward() {
+        use Terminal::*;
+        assert!(owns_terminal(Console, 10, 10, || unreachable!()));
+        assert!(owns_terminal(WindowsTerminal, 10, 11, || Some(10)));
+        assert!(!owns_terminal(Console, 10, 11, || Some(10)));
+        assert!(!owns_terminal(WindowsTerminal, 10, 11, || Some(12)));
+        assert!(!owns_terminal(WindowsTerminal, 10, 11, || None));
+        assert!(!owns_terminal(WindowsTerminal, 0, 0, || None));
+    }
 
     fn cl(p: &str, a: &str) -> CommandLine {
         CommandLine { program: p.into(), args: a.into() }

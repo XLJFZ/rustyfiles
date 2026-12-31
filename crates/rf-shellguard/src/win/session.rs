@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Console::{CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT, SetConsoleCtrlHandler};
-use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, SetProcessShutdownParameters, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
 use windows::core::{BOOL, PCWSTR};
 
@@ -101,6 +101,17 @@ pub fn install_end_session_handler() {
         let _ = SetConsoleCtrlHandler(None, false);
         let _ = SetConsoleCtrlHandler(Some(on_ctrl), true);
     }
+}
+
+/// Where the guard stands when Windows ends the session's programs, one after the other from the highest number down: ordinary programs
+/// are at 0x280, the shell host at 0x101 (`rf_win::shellhost::mode::end_last`), and after both the guard.
+pub const SHUTDOWN_LEVEL: u32 = 0x100;
+
+/// Lets Windows end the guard after everything else. With the usual place it was ended early in a shutdown that another program then
+/// refused, and the session went on with no desktop and nobody to start one (issue 8231). Explorer asks for a late place too.
+pub fn end_last() -> bool {
+    // SAFETY: sets two numbers of this process.
+    unsafe { SetProcessShutdownParameters(SHUTDOWN_LEVEL, 0) }.is_ok()
 }
 
 impl Session for RealSession {
@@ -211,6 +222,21 @@ impl Session for RealSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue 8231: the guard was ended before the program that refused the shutdown.
+    #[test]
+    fn the_guard_is_ended_after_ordinary_programs() {
+        use windows::Win32::System::Threading::GetProcessShutdownParameters;
+        let level = || {
+            let (mut level, mut flags) = (0, 0);
+            unsafe { GetProcessShutdownParameters(&mut level, &mut flags) }.unwrap();
+            level
+        };
+        let ordinary = level();
+        assert!(end_last());
+        assert_eq!(level(), SHUTDOWN_LEVEL);
+        assert!(SHUTDOWN_LEVEL < ordinary);
+    }
 
     #[test]
     fn guard_instance_mutex_allows_one_owner_and_releases_on_drop() {

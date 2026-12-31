@@ -131,6 +131,22 @@ pub fn wrap_with_slack(text: &str, max_w: f32, one_line_w: f32, limit: usize, me
     wrap(text, max_w, limit, measure)
 }
 
+/// A name as it stands on the desktop, in canvas pixels: its middle, the top of its first line and its width there.
+pub struct Spread {
+    pub middle: f32,
+    pub top: f32,
+    pub width: f32,
+}
+
+/// Which of `names` may not use the extra room of [`wrap_with_slack`], because the line would come closer than `gap` to another name.
+///
+/// WHY (a photo on Reddit, 2026-12-29: "AlMaaraka-2.1AlMaaraka-2.0"): the extra room is wider than the cell, so two such names side by
+/// side ran into each other. `normal`: the width a name has without it. `tall`: the height names take, to tell who stands beside whom.
+pub fn crowded(names: &[Spread], normal: f32, tall: f32, gap: f32) -> Vec<bool> {
+    let near = |a: &Spread, b: &Spread| (a.top - b.top).abs() < tall && (a.middle - b.middle).abs() < (a.width + b.width) / 2.0 + gap;
+    names.iter().enumerate().map(|(i, a)| a.width > normal && names.iter().enumerate().any(|(j, b)| i != j && near(a, b))).collect()
+}
+
 pub fn wrap(text: &str, max_w: f32, limit: usize, measure: &dyn Fn(&str) -> f32) -> Vec<String> {
     let mut rest = text.trim();
     let mut lines = Vec::new();
@@ -291,6 +307,18 @@ mod tests {
         // multibyte characters are never cut in the middle
         let l = wrap("ğüşiöçĞÜŞİÖÇğüşiöçĞÜŞİÖÇ", 7.0, NORMAL_LINES, &unit);
         assert_eq!(l[0].chars().count(), 7);
+    }
+
+    #[test]
+    fn a_long_line_gives_up_its_extra_room_only_beside_another_name() {
+        let at = |cell: f32, row: f32, width: f32| Spread { middle: 37.5 + cell * 75.0, top: row * 99.0, width };
+        // two long names side by side both wrap; the third has a short neighbour, the last one nobody
+        let names = [at(0.0, 0.0, 79.0), at(1.0, 0.0, 78.0), at(3.0, 0.0, 79.0), at(4.0, 0.0, 40.0), at(0.0, 1.0, 79.0)];
+        assert_eq!(crowded(&names, 71.0, 30.0, 4.0), [true, true, false, false, false]);
+        // a name of the normal width never has to change, and it does not push a long one that leaves the gap
+        assert_eq!(crowded(&[at(0.0, 0.0, 71.0), at(1.0, 0.0, 71.0)], 71.0, 30.0, 4.0), [false, false]);
+        assert_eq!(crowded(&[at(0.0, 0.0, 79.0), at(1.0, 0.0, 63.0)], 71.0, 30.0, 4.0), [false, false]);
+        assert_eq!(crowded(&[at(0.0, 0.0, 79.0), at(1.0, 0.0, 64.0)], 71.0, 30.0, 4.0), [true, false]);
     }
 
     #[test]

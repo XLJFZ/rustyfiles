@@ -131,7 +131,8 @@ fn field(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString
     let key: SharedString = id.into();
     let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
     let seen = bounds.clone();
-    let base = h_flex().id(ElementId::Name(key.clone())).relative().h(px(height)).gap_2().items_center().text_sm().cursor_pointer()
+    let label: SharedString = label.into();
+    let base = rf_ui::a11y::combobox(h_flex().id(ElementId::Name(key.clone())), label.clone(), false).relative().h(px(height)).gap_2().items_center().text_sm().cursor_pointer()
         // Tab reaches the field, Enter / Space opens it
         .tab_index(0);
     let base = if fill { base.w_full().min_w_0() } else { base.min_w(px(MIN_W)).max_w(px(MAX_W)) };
@@ -147,7 +148,7 @@ fn field(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString
     };
     let key_seen = key.clone();
     field
-        .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(label.into()))
+        .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(label))
         .child(Icon::new(chevron).size(icon::SM).text_color(p.text_secondary))
         .child(
             canvas(
@@ -648,8 +649,7 @@ impl Render for SelectView {
         for (pos, &ix) in self.shown.iter().enumerate() {
             let c = &self.choices[ix];
             let disabled = c.disabled;
-            let row = h_flex()
-                .id(("opt", ix))
+            let row = rf_ui::a11y::option(h_flex().id(("opt", ix)), c.label.clone(), c.selected)
                 .flex_shrink_0()
                 .h(px(m.row_h))
                 .gap_2()

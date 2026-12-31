@@ -36,6 +36,8 @@ pub(super) struct Detail {
     pub program: Option<PathBuf>,
     /// Whether the app can be pinned to the dock.
     pub can_pin_dock: bool,
+    /// Whether Windows can start the app as administrator (issue 8108).
+    pub can_admin: bool,
     /// Whether the app is currently pinned on the dock (middle island or left island launchers).
     pub pinned_dock: bool,
     pub company: Option<String>,
@@ -53,6 +55,7 @@ pub(super) struct Detail {
 struct Read {
     program: Option<PathBuf>,
     can_pin_dock: bool,
+    can_admin: bool,
     pinned_dock: bool,
     company: Option<String>,
     version: Option<String>,
@@ -81,6 +84,7 @@ fn read(entry: &Entry) -> Read {
             Read {
                 program,
                 can_pin_dock,
+                can_admin: startapps::can_run_as_admin(&app.id),
                 pinned_dock,
                 company: info.as_ref().and_then(|i| i.company.clone()).filter(|s| !s.trim().is_empty()),
                 version: info.and_then(|i| i.product_version.or(i.version)).filter(|s| !s.trim().is_empty()),
@@ -188,7 +192,7 @@ impl StartView {
                 if me.detail.key != key {
                     return;
                 }
-                me.detail = Detail { key, loaded: true, program: got.program, can_pin_dock: got.can_pin_dock, pinned_dock: got.pinned_dock, company: got.company, version: got.version, jump_app: got.jump_app, jump: got.jump, size: got.size, modified_ms: got.modified_ms };
+                me.detail = Detail { key, loaded: true, program: got.program, can_pin_dock: got.can_pin_dock, can_admin: got.can_admin, pinned_dock: got.pinned_dock, company: got.company, version: got.version, jump_app: got.jump_app, jump: got.jump, size: got.size, modified_ms: got.modified_ms };
                 cx.notify();
             });
         }));
@@ -202,6 +206,8 @@ impl StartView {
                 pinned_start: self.pins.is_pinned(id),
                 pinned_dock: self.detail.pinned_dock,
                 no_dock_pin: self.detail.loaded && !self.detail.can_pin_dock,
+                // (known from its icon as a rule, so the row does not go a moment after it is seen)
+                no_admin: if self.detail.loaded { !self.detail.can_admin } else { startapps::can_run_as_admin_known(id) == Some(false) },
                 shortcut: startpins::own_link(id).is_some(),
                 ..Default::default()
             },
@@ -494,8 +500,7 @@ impl StartView {
             let (icon, label) = face(act, kind);
             let on = cursor == Some(i);
             col = col.child(
-                h_flex()
-                    .id(("start-pane-act", i))
+                rf_ui::a11y::list_item(h_flex().id(("start-pane-act", i)), label, on)
                     .h(px(pane::ROW_H))
                     .px(px(10.))
                     .gap(px(10.))
@@ -525,8 +530,7 @@ impl StartView {
             };
             let action = e.action.clone();
             col = col.child(
-                h_flex()
-                    .id(("start-pane-jump", row))
+                rf_ui::a11y::list_item(h_flex().id(("start-pane-jump", row)), e.title.clone(), on)
                     .h(px(pane::ROW_H - 2.0))
                     .px(px(10.))
                     .gap(px(10.))
@@ -572,7 +576,7 @@ mod tests {
     fn the_actions_of_a_kind_can_be_told_apart() {
         crate::dock_page::while_turkish(|| {
             for kind in [Kind::App, Kind::Program, Kind::File, Kind::Folder, Kind::Link, Kind::Web, Kind::Setting, Kind::Answer, Kind::StartMain] {
-                for f in [pane::Facts::default(), pane::Facts { has_program: true, pinned_start: true, pinned_dock: true, no_dock_pin: false, shortcut: false, pin_start: true }] {
+                for f in [pane::Facts::default(), pane::Facts { has_program: true, pinned_start: true, pinned_dock: true, no_dock_pin: false, no_admin: true, shortcut: false, pin_start: true }] {
                     let acts = pane::actions(kind, f);
                     let labels: std::collections::HashSet<&str> = acts.iter().map(|a| face(*a, kind).1).collect();
                     assert_eq!(labels.len(), acts.len(), "{kind:?}");

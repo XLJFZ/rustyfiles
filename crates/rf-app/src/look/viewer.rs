@@ -49,15 +49,16 @@ impl Probe {
     }
 }
 
-/// Whether the first bytes look like text: no run of two NULs, and at most 5 % control bytes
-/// (tab, line breaks, form feed and escape don't count). UTF-16 (with a BOM, or with every other
-/// byte zero) is text even though half its bytes are NUL.
+/// Whether the first bytes look like text. With a UTF-16 BOM, two zero bytes count as a NUL
+/// only in the same code unit. In "A一" in UTF-16 LE they belong to different letters.
+/// Otherwise, reject consecutive zeros and allow at most 5 % control bytes (tab, line breaks,
+/// form feed and escape don't count), except for UTF-16 with every other byte zero.
 pub fn looks_like_text(head: &[u8]) -> bool {
+    if head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF]) {
+        return !head.chunks_exact(2).any(|unit| unit == [0, 0]);
+    }
     if head.windows(2).any(|w| w == [0, 0]) {
         return false;
-    }
-    if head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF]) {
-        return true;
     }
     let n = head.len();
     if n >= 8 {
@@ -204,6 +205,24 @@ mod tests {
         assert!(looks_like_text(b"col1\tcol2\r\nx\ty\r\n\x1b[31mred\x1b[0m"));
     }
 
+    #[test]
+    fn utf16_le_is_text_when_two_zero_bytes_meet_between_letters() {
+        let head: Vec<_> = "\u{feff}A一".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert!(looks_like_text(&head));
+    }
+
+    #[test]
+    fn utf16_be_is_text_when_two_zero_bytes_meet_between_letters() {
+        let head: Vec<_> = "\u{feff}一A".encode_utf16().flat_map(u16::to_be_bytes).collect();
+        assert!(looks_like_text(&head));
+    }
+
+    #[test]
+    fn a_utf16_bom_does_not_hide_a_null_character() {
+        assert!(!looks_like_text(&[0xFF, 0xFE, b'A', 0, 0, 0]));
+        assert!(!looks_like_text(&[0xFE, 0xFF, 0, b'A', 0, 0]));
+    }
+
     #[cfg(windows)]
     #[test]
     fn f3d_is_asked_only_when_it_is_turned_on() {
@@ -247,6 +266,8 @@ mod tests {
         assert_eq!(pick(&probe("setup.exe", b"MZ\x90\0\x03\0\0\0")).name(), "info");
         assert_eq!(pick(&probe("notlar.unknownext", b"metin")).name(), "text");
         assert_eq!(pick(&probe("klip.mp4", b"\0\0\0\x18ftypmp42")).name(), "video");
+        // a `.mod` is a camcorder's video only by its content: Go's is text (#8351)
+        assert_eq!(pick(&probe("go.mod", b"module example.com/a\n\ngo 1.24\n")).name(), "text");
         // more table and Markdown extensions, notebooks, font collections
         assert_eq!(pick(&probe("veri.psv", b"a|b\n1|2\n")).name(), "csv");
         assert_eq!(pick(&probe("analiz.qmd", b"# Title\n")).name(), "markdown");

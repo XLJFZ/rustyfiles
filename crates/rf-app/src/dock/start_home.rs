@@ -231,6 +231,7 @@ impl StartView {
                     at,
                     location: None,
                     can_pin_dock: false,
+                    can_admin: false,
                     pinned_dock: false,
                     in_folder: false,
                     file: Some(path),
@@ -312,8 +313,7 @@ impl StartView {
     fn page_button(&self, id: &'static str, label: &'static str, back: bool, pal: Palette, theme: ThemePalette, cx: &mut Context<Self>, activate: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static) -> Stateful<Div> {
         let (hover, pressed, ring) = (pal.hover_fill().hsla(), pal.pressed_fill().hsla(), theme.accent);
         let secondary = pal.text_secondary().hsla();
-        h_flex()
-            .id(id)
+        rf_ui::a11y::button(h_flex().id(id), label)
             .h(px(28.))
             .px(px(8.))
             .gap(px(4.))
@@ -342,8 +342,7 @@ impl StartView {
         let selected = self.spot == Some(Spot::Pin(i));
         let icon = self.app_picture(app, page::TILE_ICON, pal, cx);
         let (a1, a2, a3) = (app.clone(), app.clone(), app.clone());
-        v_flex()
-            .id(("pin", i))
+        rf_ui::a11y::option(v_flex().id(("pin", i)), app.name.clone(), selected)
             .relative()
             .w(px(self.dims.cell))
             .h(px(page::TILE_H))
@@ -389,7 +388,7 @@ impl StartView {
         let label = app.name.clone();
         let launch = app.clone();
         let id = match spot { Spot::Pin(i) => ("search-recent-app", i), Spot::Rec(i) => ("search-new-app", i) };
-        h_flex().id(id).relative().flex_1().min_w_0().h_full().items_center().gap(px(12.)).px(px(10.)).rounded(px(8.)).cursor_pointer()
+        rf_ui::a11y::option(h_flex().id(id), label.clone(), selected).relative().flex_1().min_w_0().h_full().items_center().gap(px(12.)).px(px(10.)).rounded(px(8.)).cursor_pointer()
             .when(selected, |d| d.bg(theme.selection).child(theme::selection_pill(&theme)))
             .when(!selected, |d| d.hover(move |s| s.bg(hover)))
             .child(icon)
@@ -439,7 +438,7 @@ impl StartView {
         let text = pal.text().hsla();
         let secondary = pal.text_secondary().hsla();
         let hover = pal.hover_fill().hsla();
-        let clear = div().id("clear-start-searches").cursor_pointer().px(px(8.)).py(px(4.)).rounded(px(6.))
+        let clear = rf_ui::a11y::button(div().id("clear-start-searches"), t!("Tümünü temizle")).cursor_pointer().px(px(8.)).py(px(4.)).rounded(px(6.))
             .text_size(px(12.)).text_color(secondary).hover(move |s| s.bg(hover).text_color(text))
             .child(t!("Tümünü temizle"))
             .on_click(cx.listener(|this, _, window, cx| {
@@ -458,7 +457,7 @@ impl StartView {
                 let repeat = query.clone();
                 let remove = query.clone();
                 let label = query.clone();
-                let run = h_flex().id(("start-repeat", i)).flex_1().min_w_0().h_full().items_center().gap_2().px(px(8.))
+                let run = rf_ui::a11y::list_item(h_flex().id(("start-repeat", i)), query.clone(), false).flex_1().min_w_0().h_full().items_center().gap_2().px(px(8.))
                     .rounded(px(6.)).cursor_pointer().hover(move |s| s.bg(hover))
                     .child(Icon::new(L::Clock).size(icon::SM).text_color(secondary))
                     .child(div().min_w_0().truncate().child(query.clone()))
@@ -471,7 +470,7 @@ impl StartView {
                         this.focus_field(window, cx);
                         this.quiet();
                     }));
-                let forget = h_flex().id(("start-forget", i)).w(px(28.)).h(px(28.)).items_center().justify_center()
+                let forget = rf_ui::a11y::button(h_flex().id(("start-forget", i)), format!("{}: {}", t!("Listeden kaldır"), query)).w(px(28.)).h(px(28.)).items_center().justify_center()
                     .rounded(px(6.)).cursor_pointer().hover(move |s| s.bg(hover))
                     .child(Icon::new(L::X).size(icon::XS).text_color(secondary))
                     .tooltip(|_, cx| rf_ui::tooltip::label(t!("Listeden kaldır"), cx))
@@ -590,8 +589,7 @@ impl StartView {
             for p in 0..layout.pages {
                 let on = p == self.grid_page;
                 dots = dots.child(
-                    div()
-                        .id(("pins-page", p))
+                    rf_ui::a11y::option(div().id(("pins-page", p)), format!("{} {}", t!("Sabitlenenler"), p + 1), on)
                         .size(px(16.))
                         .flex()
                         .items_center()
@@ -629,8 +627,7 @@ impl StartView {
                         Source::App(id) => self.app_picture(&AppEntry { id: id.clone(), name: entry.pick.name.clone() }, 32.0, pal, cx),
                     };
                     line = line.child(
-                        h_flex()
-                            .id(("rec", j))
+                        rf_ui::a11y::option(h_flex().id(("rec", j)), entry.pick.name.clone(), selected)
                             .relative()
                             .flex_1()
                             .min_w_0()
@@ -714,8 +711,7 @@ impl StartView {
                 wanted
                     .into_iter()
                     .map(|(r, row)| match row {
-                        Row::Header(h) => div()
-                            .id(("start-header", r))
+                        Row::Header(h) => rf_ui::a11y::button(div().id(("start-header", r)), h.clone())
                             .h(px(ROW_H))
                             .flex()
                             .items_center()
@@ -734,8 +730,7 @@ impl StartView {
                             let selected = this.cursor == Some(Cursor::App(ai));
                             let icon = this.app_picture(&app, 24.0, pal, cx);
                             let (a1, a2, a3) = (app.clone(), app.clone(), app.clone());
-                            h_flex()
-                                .id(("start-app", r))
+                            rf_ui::a11y::option(h_flex().id(("start-app", r)), app.name.clone(), selected)
                                 .relative()
                                 .h(px(ROW_H))
                                 .px(px(10.))
@@ -795,7 +790,7 @@ impl StartView {
                 let i = line * INDEX_COLS + column;
                 let cell = div().id(("start-index-cell", i)).size(px(44.)).flex().items_center().justify_center().rounded(px(6.));
                 row = row.child(if let Some(target) = target {
-                    cell.text_color(text).cursor_pointer().hover(move |s| s.bg(hover))
+                    rf_ui::a11y::option(cell, label.to_string(), self.alphabet == Some(i)).text_color(text).cursor_pointer().hover(move |s| s.bg(hover))
                         .when(self.alphabet == Some(i), |d| d.bg(theme.selection))
                         .child(label.to_string())
                         .on_click(cx.listener(move |this, _, window, cx| this.jump_to_header(target, window, cx)))

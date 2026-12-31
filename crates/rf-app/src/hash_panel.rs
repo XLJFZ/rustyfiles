@@ -258,8 +258,7 @@ impl Render for HashPanel {
                         )
                         .child(div().w(px(36.)).text_xs().text_color(p.text_secondary).child(crate::i18n::pct(frac * 100.)))
                         .child(
-                            div()
-                                .id("hp-cancel")
+                            rf_ui::a11y::button(div().id("hp-cancel"), t!("İptal"))
                                 .px_2()
                                 .py_0p5()
                                 .rounded(theme::RADIUS_SM)
@@ -278,8 +277,7 @@ impl Render for HashPanel {
                         .child(format!("{} / {}", format::size(self.done), format::size(self.total))),
                 )
                 .into_any_element(),
-            Phase::Cancelled => div()
-                .id("hp-retry")
+            Phase::Cancelled => rf_ui::a11y::link(div().id("hp-retry"), t!("İptal edildi. Yeniden hesaplamak için tıklayın."))
                 .text_xs()
                 .text_color(p.text_secondary)
                 .child(t!("İptal edildi. Yeniden hesaplamak için tıklayın."))
@@ -323,8 +321,7 @@ impl Render for HashPanel {
                             .gap_1()
                             .child(div().flex_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text_secondary).child(*algo))
                             .child(
-                                div()
-                                    .id(("hp-copy", i))
+                                rf_ui::a11y::menu_button(div().id(("hp-copy", i)), t!("Kopyala"), value.is_some())
                                     .size(px(24.))
                                     .flex()
                                     .items_center()

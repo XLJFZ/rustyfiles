@@ -816,7 +816,7 @@ fn announce_desktop_ready() {
         }
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-        if pid != 0 && pid != my_pid {
+        if pid != 0 && pid != my_pid && !crate::trayhost::win::must_not_hear_announcement(h) {
             let _ = unsafe { SendNotifyMessageW(h, tc, WPARAM(0), LPARAM(0)) };
         }
         after = Some(h);

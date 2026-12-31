@@ -26,7 +26,7 @@ pub fn candidates() -> Vec<PathBuf> {
 }
 
 /// Whether a shortcut's target is rustyfiles' program.
-pub(crate) fn points_at_us(target: &str) -> bool {
+pub fn points_at_us(target: &str) -> bool {
     Path::new(target).file_name().is_some_and(|n| n.eq_ignore_ascii_case("rustyfiles.exe"))
 }
 
@@ -58,11 +58,11 @@ pub fn apply_to(links: &[PathBuf], wanted: Option<&str>) -> usize {
     changed
 }
 
-/// [`apply_to`] the usual places ([`candidates`]) and our entry under "Open with" (issue 5789), and the shell is told when anything
+/// [`apply_to`] the usual places ([`candidates`]) and our entries under "Open with" (issue 5789) and in Explorer's menu (issue 3416), and the shell is told when anything
 /// changed (it keeps icons in its cache). Returns how many shortcuts were changed.
 pub fn apply(wanted: Option<&str>) -> usize {
     let changed = apply_to(&candidates(), wanted);
-    let entry = crate::default_fm::set_app_icon(wanted, crate::default_fm::CLASSES);
+    let entry = crate::default_fm::set_app_icon(wanted, crate::default_fm::CLASSES) | crate::default_fm::set_menu_icon(wanted, crate::default_fm::CLASSES);
     if changed > 0 || entry {
         unsafe {
             use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};

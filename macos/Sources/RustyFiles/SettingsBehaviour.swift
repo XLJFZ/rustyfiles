@@ -386,7 +386,15 @@ enum Sessions {
     struct Window: Codable {
         var tabs: [String]
         var active: Int
+        /// Where Back and Forward go in each tab, and the tabs closed (⇧⌘T), newest last. Not there in a
+        /// session an older version wrote.
+        var back: [[String]]?
+        var forward: [[String]]?
+        var closed: [String]?
     }
+
+    /// The most places kept of one tab's Back or Forward, and the most closed tabs: the session is written on every step.
+    static let historyMost = 50
 
     private static let key = "lastSession"
 
@@ -406,6 +414,10 @@ enum Sessions {
         guard FileManager.default.fileExists(atPath: s, isDirectory: &isDir), isDir.boolValue else { return nil }
         return URL(fileURLWithPath: s)
     }
+
+    /// A place in a tab's history: not looked up on the disk, which many of them on a slow share would hold up the
+    /// start for. One that is gone says so when it is gone back to.
+    nonisolated static func past(_ s: String) -> URL? { s.hasPrefix("rustyfiles:") ? URL(string: s) : URL(fileURLWithPath: s, isDirectory: true) }
 
     static func string(_ u: URL) -> String { u.isFileURL ? u.path : u.absoluteString }
 }

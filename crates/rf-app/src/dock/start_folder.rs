@@ -100,8 +100,7 @@ impl StartView {
         let held_name = folder.name.clone();
         // (a long name ends in dots after two lines: the hover gives it whole)
         let full_name = SharedString::from(folder.name.clone());
-        v_flex()
-            .id(("pin", i))
+        rf_ui::a11y::option(v_flex().id(("pin", i)), folder.name.clone(), selected)
             .relative()
             .w(px(self.dims.cell))
             .h(px(page::TILE_H))
@@ -237,8 +236,7 @@ impl StartView {
         let hover = pal.hover_fill().hsla();
         let icon = self.app_picture(app, page::TILE_ICON, pal, cx);
         let (a1, a2, a3) = (app.clone(), app.clone(), app.clone());
-        v_flex()
-            .id(("folder-app", a))
+        rf_ui::a11y::button(v_flex().id(("folder-app", a)), app.name.clone())
             .w(px(CELL_W))
             .h(px(page::TILE_H))
             .flex_shrink_0()

@@ -180,12 +180,12 @@ fn base_pack(pack: &str, packs: &[String]) -> Option<String> {
 }
 
 /// Resolve the selected pack through `appearance_pack` once per pack and appearance.
-fn effective_pack(pack: &str) -> String {
+fn effective_pack(pack: &str, dark: bool) -> String {
     if pack.is_empty() {
         return String::new();
     }
     let cache = EFFECTIVE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = (pack.to_owned(), crate::settings::effective_dark());
+    let key = (pack.to_owned(), dark);
     if let Some(hit) = cache.lock().unwrap().get(&key) {
         return hit.clone();
     }
@@ -576,17 +576,19 @@ pub fn prewarm(pack: &str) {
     if pack.is_empty() {
         return;
     }
+    let dark = crate::settings::effective_dark();
     for name in PREWARM_NAMES {
         for px in [crate::image_cache::ICON_PX, 64] {
-            let _ = image_for_names(pack, &[name], px);
+            let _ = image_for_names(pack, dark, &[name], px);
         }
     }
 }
 
 /// Look up explicit freedesktop icon names, first match wins. Used for locations (drives, WSL,
-/// Downloads) where a file kind is too generic.
-pub fn image_for_names(pack: &str, names: &[&str], px: u32) -> Option<Arc<RenderImage>> {
-    let pack = effective_pack(pack);
+/// Downloads) where a file kind is too generic. `dark` comes from the asker: read here, on a worker, it could already be the one
+/// after a switch, and the picture would be kept as the other appearance's.
+pub fn image_for_names(pack: &str, dark: bool, names: &[&str], px: u32) -> Option<Arc<RenderImage>> {
+    let pack = effective_pack(pack, dark);
     let key = (pack.clone(), names.join("\0"), px);
     let path = cached_path(key, || {
         let (root, t) = theme(&pack)?;
@@ -717,7 +719,7 @@ pub fn image(theme: IconThemePref, pack: &str, cat: Category, ext: &str, px: u32
         IconThemePref::Windows | IconThemePref::Legacy => None,
         IconThemePref::Freedesktop => {
             let names = image_names(cat, ext);
-            image_for_names(pack, &names, px)
+            image_for_names(pack, crate::settings::effective_dark(), &names, px)
         }
     }
 }

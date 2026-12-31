@@ -16,8 +16,15 @@ pub struct TagDef {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Tagged {
     /// The path as it is written (the keys are lower case, except for a Linux disk: see `navtree::norm`).
+    #[serde(serialize_with = "path_as_text")]
     pub path: PathBuf,
     pub tags: Vec<u32>,
+}
+
+/// Writes a path into a JSON file, also one whose name is not text (Linux, `Entry::real_name`). serde refuses such a path, and with it
+/// the whole file: one tagged item would keep every tag from being saved.
+pub fn path_as_text<S: serde::Serializer>(path: &Path, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&path.to_string_lossy())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -410,6 +417,17 @@ mod tests {
     use super::*;
 
     /// Tagging "Notes.txt" tagged "notes.txt" beside it too, which is another file on Linux.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_whose_name_is_not_text_does_not_keep_the_tags_from_being_saved() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let odd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/home/caf\xe9.txt"));
+        let mut s = TagStore::default();
+        s.toggle(&[odd.clone(), "/home/a.txt".into()], 1);
+        let back: TagStore = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert!(back.has(&odd, 1) && back.has(Path::new("/home/a.txt"), 1));
+    }
+
     #[test]
     fn a_tag_moves_one_place_and_stops_at_the_ends() {
         let mut s = TagStore::default();

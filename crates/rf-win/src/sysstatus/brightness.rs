@@ -333,6 +333,22 @@ struct Monitors {
 /// The shortest time between two writes to a monitor.
 const WRITE_GAP: std::time::Duration = std::time::Duration::from_millis(150);
 
+/// How often a value the monitor did not take is sent, the first time included. Few on purpose: see issue 154 at [`Monitors`].
+const WRITE_TRIES: u32 = 3;
+
+/// Sends until the monitor takes it, at most [`WRITE_TRIES`] times, with `wait` between two sends. False: it never did.
+fn send_until_taken(mut send: impl FnMut() -> bool, wait: impl Fn()) -> bool {
+    for n in 0..WRITE_TRIES {
+        if n > 0 {
+            wait();
+        }
+        if send() {
+            return true;
+        }
+    }
+    false
+}
+
 /// The luminance control of the DDC/CI command set.
 const VCP_LUMINANCE: u8 = 0x10;
 
@@ -377,7 +393,9 @@ impl Monitors {
         None
     }
 
-    /// Sets the monitor that answered the reading, the way it answered, after the gap since the last write.
+    /// Sets the monitor that answered the reading, the way it answered, after the gap since the last write. A single transfer gets
+    /// lost now and then, and then the slider had moved and the screen had not: the monitor's answer is looked at, and a value it did
+    /// not take is sent again.
     fn write(&self, value: u32) {
         let Some((i, direct)) = self.answered.get() else { return };
         let Some(m) = self.all.get(i) else { return };
@@ -385,12 +403,10 @@ impl Monitors {
             std::thread::sleep(wait);
         }
         let handle = m.hPhysicalMonitor;
-        unsafe {
-            if direct {
-                let _ = SetVCPFeature(handle, VCP_LUMINANCE, value);
-            } else {
-                let _ = SetMonitorBrightness(handle, value);
-            }
+        // (a nonzero return is success)
+        let send = || unsafe { if direct { SetVCPFeature(handle, VCP_LUMINANCE, value) != 0 } else { SetMonitorBrightness(handle, value) != 0 } };
+        if !send_until_taken(send, || std::thread::sleep(WRITE_GAP)) {
+            log::warn!("brightness: the monitor did not take the new value ({WRITE_TRIES} tries): {}", windows::core::Error::from_thread());
         }
         self.last_write.set(Some(std::time::Instant::now()));
     }
@@ -468,6 +484,20 @@ mod tests {
         assert_eq!(from_fraction(0, 100, f32::NAN), 0);
         assert_eq!(from_fraction(50, 50, 0.5), 50);
         assert_eq!(from_fraction(20, 80, 0.5), 50);
+    }
+
+    #[test]
+    fn a_value_the_monitor_did_not_take_is_sent_again_but_not_for_ever() {
+        let (sent, waits) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let taken_at = |n: u32| {
+            sent.set(0);
+            waits.set(0);
+            let ok = super::send_until_taken(|| { sent.set(sent.get() + 1); sent.get() == n }, || waits.set(waits.get() + 1));
+            (ok, sent.get(), waits.get())
+        };
+        assert_eq!(taken_at(1), (true, 1, 0));
+        assert_eq!(taken_at(2), (true, 2, 1));
+        assert_eq!(taken_at(99), (false, super::WRITE_TRIES, super::WRITE_TRIES - 1));
     }
 
     #[test]

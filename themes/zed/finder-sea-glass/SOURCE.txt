@@ -1,0 +1,3 @@
+Made for rustyfiles by tomwang-ai. The palette and the folder and document SVGs are original.
+The preview is a screenshot of the theme in rustyfiles on Ubuntu 22.04 using sample files.
+No fonts, Apple artwork or third-party icons are bundled. Released under the MIT License.

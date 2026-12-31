@@ -98,8 +98,9 @@ impl Backend {
     }
 
     /// The same desktop after the monitors changed: the new list, and the canvas at `canvas` in it.
-    pub fn with_monitors(&self, infos: Vec<MonitorInfo>, canvas: usize) -> Backend {
-        let specs: Vec<MonitorSpec> = infos.iter().map(|m| m.spec()).collect();
+    pub fn with_monitors(&self, infos: Vec<MonitorInfo>, canvas: usize, store: &Store) -> Backend {
+        let mut specs: Vec<MonitorSpec> = infos.iter().map(|m| m.spec()).collect();
+        store.name_monitors(&mut specs);
         Backend { canvas: if canvas < specs.len() { canvas } else { 0 }, infos, specs, ..self.clone() }
     }
 
@@ -277,7 +278,7 @@ pub fn load(args: &PreviewArgs, visibility: Visibility, config_dir: Option<PathB
     // the Recycle Bin's icon follows full / empty whoever fills or empties it
     items.watch_recycle_bin();
     let infos = monitors::list();
-    let specs: Vec<MonitorSpec> = infos.iter().map(|m| m.spec()).collect();
+    let mut specs: Vec<MonitorSpec> = infos.iter().map(|m| m.spec()).collect();
     let canvas = pick_canvas(&infos, args.monitor);
     let scratch_dir = match &mode {
         Mode::Scratch(d) => Some(d.as_path()),
@@ -286,6 +287,7 @@ pub fn load(args: &PreviewArgs, visibility: Visibility, config_dir: Option<PathB
     let layout_path = config_dir.unwrap_or_else(|| std::env::temp_dir().join("rustyfiles")).join(layout_file_name(scratch_dir));
     let (mut store, outcome) = Store::load(&layout_path);
     with_windows_grid(&mut store);
+    store.name_monitors(&mut specs);
     // "show desktop icons" of the right-click menu is kept in the layout file; the item source reads it through the choices
     if super::choices::set_menu_hidden(!store.show_icons) {
         items.refresh_virtuals();

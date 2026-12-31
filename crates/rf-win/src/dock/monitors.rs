@@ -184,12 +184,13 @@ pub fn remember_band(told: &mut Vec<i32>, band: i32) {
 /// The area a secondary monitor's dock is placed in. The dock reserves a band of its own at the bottom of its monitor's work area while
 /// the host holds Explorer's taskbar hidden (`rf_shellguard::tbwork`), so the work area ends a band above the monitor's bottom edge;
 /// the islands stand on the monitor's bottom edge inside that band, not at the top of the work area. A work area that is the monitor
-/// less a band the host told (any of `told`: the work area follows the word a moment later) is put back to the monitor's bottom; any
-/// other work area (a taskbar's strip, another program's toolbar, the whole monitor) is the area as it is.
+/// less a band the host told at the bottom (any of `told`: the work area follows the word a moment later) is put back to the monitor's
+/// bottom; any other work area (a taskbar's strip, another program's toolbar at the bottom, the whole monitor) is the area as it is.
+/// Another program's toolbar on a side or at the top keeps its place: with the band only looked for in a work area as wide as the
+/// monitor, a toolbar on the left left the islands floating a band above the edge (issue 8488).
 pub fn placement_area(rect: Rect, work: Rect, told: &[i32]) -> Rect {
     let below = rect.bottom - work.bottom;
-    let sides = work.left == rect.left && work.right == rect.right && work.top == rect.top;
-    if sides && below > 0 && told.iter().any(|t| (*t - below).abs() <= 1) { Rect::new(work.left, work.top, work.right, rect.bottom) } else { work }
+    if below > 0 && told.iter().any(|t| (*t - below).abs() <= 1) { Rect::new(work.left, work.top, work.right, rect.bottom) } else { work }
 }
 
 // ---------------------------------------------------------------- what a dock holds
@@ -544,9 +545,12 @@ mod tests {
         assert_eq!(placement_area(rect, Rect::new(-1440, -200, 0, 2303), &[56, 80]), rect, "the thin band (56 px) too");
         // no band told (the hide is not ours, or the dock reserves none): the area is the work area as it is
         assert_eq!(placement_area(rect, work, &[]), work);
-        // a work area that no band of ours explains is not touched: Explorer's own 48 px strip, another program's toolbar, a side bar
+        // a work area that no band of ours explains is not touched: Explorer's own 48 px strip, another program's toolbar
         assert_eq!(placement_area(rect, Rect::new(-1440, -200, 0, 2311), &[80, 56]), Rect::new(-1440, -200, 0, 2311));
-        assert_eq!(placement_area(rect, Rect::new(-1400, -200, 0, 2279), &[80]), Rect::new(-1400, -200, 0, 2279));
+        // another program's toolbar on a side or at the top stays free, and the band under it is still ours (issue 8488)
+        assert_eq!(placement_area(rect, Rect::new(-1400, -200, 0, 2279), &[80]), Rect::new(-1400, -200, 0, 2359));
+        assert_eq!(placement_area(rect, Rect::new(-1440, -160, -30, 2279), &[80]), Rect::new(-1440, -160, -30, 2359));
+        assert_eq!(placement_area(rect, Rect::new(-1400, -200, 0, 2311), &[80]), Rect::new(-1400, -200, 0, 2311), "a side bar and a strip that is not ours");
         // the whole monitor: nothing to put back
         assert_eq!(placement_area(rect, rect, &[80]), rect);
     }

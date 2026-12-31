@@ -37,7 +37,7 @@ use crate::t;
 use crate::theme::{self, Palette};
 
 /// The bundled pages, one file per release. A new release's file is listed here (a test fails for a file in the folder that is not).
-const FILES: &[&str] = &[include_str!("../whats_new/1.3.3.toml"), include_str!("../whats_new/1.3.4-beta.3.toml"), include_str!("../whats_new/1.3.4.toml"), include_str!("../whats_new/1.3.5-beta.1.toml"), include_str!("../whats_new/1.3.5-beta.2.toml"), include_str!("../whats_new/1.3.5-beta.3.toml"), include_str!("../whats_new/1.3.5.toml"), include_str!("../whats_new/1.3.6-beta.1.toml")];
+const FILES: &[&str] = &[include_str!("../whats_new/1.3.3.toml"), include_str!("../whats_new/1.3.4-beta.3.toml"), include_str!("../whats_new/1.3.4.toml"), include_str!("../whats_new/1.3.5-beta.1.toml"), include_str!("../whats_new/1.3.5-beta.2.toml"), include_str!("../whats_new/1.3.5-beta.3.toml"), include_str!("../whats_new/1.3.5.toml"), include_str!("../whats_new/1.3.6-beta.1.toml"), include_str!("../whats_new/1.3.6-beta.2.toml"), include_str!("../whats_new/1.3.6-beta.3.toml")];
 
 /// The pictures a card can name (`picture`), WebP and [`PICTURE_W`] x [`PICTURE_H`]. They are compiled into the program, so only a few
 /// cards of a release have one and a test holds each to [`PICTURE_MAX_BYTES`].
@@ -368,8 +368,7 @@ pub fn render(p: &Palette, cx: &App, scroll: &ScrollHandle) -> AnyElement {
     if let Some(newest) = shown.first() {
         let version = newest.version.clone();
         column = column.child(
-            h_flex()
-                .id("whats-new-notes")
+            rf_ui::a11y::link(h_flex().id("whats-new-notes"), t!("Tüm sürüm notlarını GitHub'da oku"))
                 .mt_2()
                 .px_1()
                 .gap_2()

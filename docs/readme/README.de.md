@@ -86,6 +86,7 @@
 > [!IMPORTANT]
 > **Holen Sie sich rustyfiles nur über die [Releases](https://github.com/gelenmedya/rustyfiles/releases) dieses Repositorys, von [rustyfiles.com](https://rustyfiles.com) (das hierher verlinkt), aus seinem [Scoop-Bucket](https://github.com/gelenmedya/scoop-rustyfiles) oder von seinem [SourceForge-Spiegel](https://sourceforge.net/projects/rustyfiles/).**
 > Installierte Kopien aktualisieren sich selbst aus den Releases. Seiten wie rustyfiles.org und Kopien dieses Repositorys unter anderen Konten gehören nicht zu rustyfiles, und die Datei, die rustyfiles.org anbot, war nicht unsere. Niemand von rustyfiles wird Sie bitten, einen Befehl in PowerShell oder in das Ausführen-Fenster einzufügen, um es zu installieren oder zu reparieren: Ein Kommentar oder eine Nachricht, die das verlangt, ist Schadsoftware. GitHub zeigt neben jeder Release-Datei ihren SHA-256-Wert, und die Versionshinweise jedes Releases enden mit ihren VirusTotal-Prüfungen.
+> rustyfiles hat keine Gruppe und keinen Kanal auf Telegram: Wer dort eine „Beta“ anbietet, gehört nicht zu uns. Außerhalb von GitHub finden Sie uns auf [Discord](https://discord.gg/rustyfiles), [X](https://x.com/rustyfilesapp), [Reddit](https://www.reddit.com/r/rustyfilesapp/) und [YouTube](https://www.youtube.com/@rustyfilesapp).
 
 <p align="center">
   <a href="https://trendshift.io/repositories/346358?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-346358"><img alt="rustyfiles on Trendshift: repository of the day" src="https://trendshift.io/api/badge/trendshift/repositories/346358/daily" width="250" height="55"></a>
@@ -348,6 +349,7 @@ Standardmäßig aus, jedes mit eigenem Schalter. Das Dock und der Desktop sind n
 - **Emoji-Panel und Zwischenablageverlauf.** <kbd>Win</kbd>+<kbd>.</kbd> öffnet unser eigenes Panel mit Emojis, Kaomoji und Symbolen, mit einer Suche in Ihrer Sprache, in Ihrem Thema und Fenstermaterial. Im Shell-Modus zeigt <kbd>Win</kbd>+<kbd>V</kbd> den Zwischenablageverlauf, mit einem kleinen Bild zu jedem kopierten Bild. Schalten Sie beides unter Einstellungen › Tastatur und Maus › Tastenkombinationen überall ein.
 - **Als Shell.** Ohne Explorer funktionieren <kbd>Win</kbd>+<kbd>R</kbd>, <kbd>Win</kbd>+<kbd>I</kbd> und <kbd>Win</kbd>+<kbd>Space</kbd>, die Windows-Einstellungen öffnen sich, und ein Bildschirmausschnitt entsteht mit <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, der Schaltfläche des Kontrollzentrums oder `rustyfiles --snip`; seine Meldung kann den Text des Bildes kopieren, gelesen von der eigenen OCR von Windows.
 - **HyperMouse** (standardmäßig aus): Die Bewegung des Mauszeigers verwischt, und der Zeiger wird größer, wenn Sie die Maus schütteln.
+  Die Bewegungsunschärfe geht auf eine Idee von [zox](https://github.com/Tcpzox) zurück.
 - **Helligkeit für jeden Monitor.** Windows hat einen Regler nur für den eigenen Bildschirm eines Laptops; das Kontrollzentrum des Docks hat einen für jeden Monitor. Externe Monitore werden über DDC/CI eingestellt, was fast jeder Desktop-Monitor der letzten fünfzehn Jahre über DisplayPort, HDMI und DVI spricht. Hat ein Monitor keinen Regler, prüfen Sie, ob DDC/CI in seinem eigenen Menü eingeschaltet ist; manche Docks, KVM-Umschalter und Adapter leiten es nicht durch.
 
 </details>
@@ -527,6 +529,7 @@ rustyfiles ist jung, und sein Autor benutzt es jeden Tag anstelle des Explorers.
 ## Gelistet bei
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/), als Alternative zum File Explorer
+- [TechSpot Downloads](https://www.techspot.com/downloads/7958-rustyfiles.html)
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity), im Abschnitt Productivity
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager), im Abschnitt File manager
 - [Scoop](https://scoop.sh), aus dem eigenen Bucket (siehe [Installation](#installation))

@@ -699,24 +699,19 @@ mod tests {
 
     #[test]
     fn a_timed_out_call_that_has_not_started_yet_is_skipped() {
-        let t = super::start_async("rf-sta-cancel-test", false);
-        let (release, held) = std::sync::mpsc::channel::<()>();
-        super::post(t, super::job(move |_| {
-            let _ = held.recv_timeout(Duration::from_secs(5));
-        }));
-        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let ran_job = ran.clone();
-        assert_eq!(
-            super::call_on(t, Duration::from_millis(40), false, move || {
-                ran_job.store(true, std::sync::atomic::Ordering::Release);
-                7
-            }),
-            None
-        );
-        let _ = release.send(());
-        // Follow-up job runs after the canceled one was popped and skipped.
-        assert_eq!(super::call_on(t, Duration::from_secs(5), false, || 9), Some(9));
-        assert!(!ran.load(std::sync::atomic::Ordering::Acquire), "timed-out queued call must be skipped");
+        // (no thread and no window: the queue runs when the test says so, after the call was given up)
+        let t = super::ShellThread {
+            hwnd: std::sync::atomic::AtomicIsize::new(0),
+            queue: parking_lot::Mutex::new(std::collections::VecDeque::new()),
+            busy_since: parking_lot::Mutex::new(None),
+            doing: parking_lot::Mutex::new(""),
+        };
+        let ran = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (skipped, next) = (ran.clone(), ran.clone());
+        assert_eq!(super::call_on(&t, Duration::from_millis(40), false, move || skipped.lock().push("timed out")), None);
+        super::post(&t, super::job(move |_| next.lock().push("next")));
+        super::run_queue(&t, super::HWND::default());
+        assert_eq!(*ran.lock(), ["next"], "the call that timed out in the queue is skipped, the job after it runs");
     }
 
     /// Issue 6856: a job that lets messages through while it waits (a dialog, a COM call) runs the jobs that come in meanwhile. After

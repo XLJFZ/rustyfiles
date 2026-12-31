@@ -51,16 +51,24 @@ pub struct Textarea {
     state: Entity<InputState>,
     menu: Menu,
     surface: Surface,
+    ink: Option<Hsla>,
 }
 
 impl Textarea {
     /// Validation can pin the outline while the user corrects a list.
     pub fn dialog(state: &Entity<InputState>, menu: Menu, background: Hsla, border: Option<Hsla>) -> Self {
-        Self { state: state.clone(), menu, surface: Surface::Dialog { background, border } }
+        Self { state: state.clone(), menu, surface: Surface::Dialog { background, border }, ink: None }
     }
 
     pub fn rename(state: &Entity<InputState>, menu: Menu, size: RenameSize, tile_line: Option<Pixels>, lift: Pixels) -> Self {
-        Self { state: state.clone(), menu, surface: Surface::Rename { size, tile_line, lift } }
+        Self { state: state.clone(), menu, surface: Surface::Rename { size, tile_line, lift }, ink: None }
+    }
+
+    /// The text's colour on a surface the caller paints in its own colours, which the theme's may not go with: the desktop's
+    /// card is light or dark by the desktop, not by the theme (issue 3200).
+    pub fn ink(mut self, color: Hsla) -> Self {
+        self.ink = Some(color);
+        self
     }
 }
 
@@ -69,7 +77,10 @@ impl RenderOnce for Textarea {
         let state = self.state;
         let s = state.read(cx);
         debug_assert!(s.rows.is_some());
-        let frame = frame(&state, self.menu, cx).font_weight(typography::BODY.weight);
+        let mut frame = frame(&state, self.menu, cx).font_weight(typography::BODY.weight);
+        if let Some(ink) = self.ink {
+            frame = frame.text_color(ink);
+        }
         let frame = match self.surface {
             Surface::Dialog { background, border } => {
                 let theme = cx.global::<Theme>();

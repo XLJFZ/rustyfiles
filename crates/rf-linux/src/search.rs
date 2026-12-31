@@ -109,7 +109,7 @@ fn walk<'s>(sc: &rayon::Scope<'s>, sh: &'s Shared<'s>, dir: PathBuf) {
             let link = kind.is_symlink();
             let path = de.path();
             let Ok(meta) = (if link { std::fs::metadata(&path).or_else(|_| de.metadata()) } else { de.metadata() }) else { continue };
-            let entry = crate::platform::listing::entry_from(&name, &meta, link);
+            let entry = crate::platform::listing::entry_from(&file_name, &meta, link);
             if sh.reserved.fetch_add(1, Ordering::Relaxed) >= sh.max {
                 sh.stop.store(true, Ordering::Relaxed);
                 break;

@@ -193,12 +193,12 @@ pub fn compose(picture: Option<&Bgra>, plan: &Plan, bg: Rgb) -> Bgra {
     canvas
 }
 
-/// One monitor's finished bitmap.
+/// One monitor's finished bitmap, or `None` when the monitor shows only the background colour.
 #[derive(Clone)]
 pub struct MonitorBitmap {
     pub device: String,
     pub rect: Rect,
-    pub bitmap: std::sync::Arc<Bgra>,
+    pub bitmap: Option<std::sync::Arc<Bgra>>,
     /// Served from the disk cache (no decode).
     pub from_cache: bool,
     /// Why the picture is not on it, when it is not (the file is missing, it cannot be decoded).
@@ -215,10 +215,11 @@ pub fn render_all(wp: &Wallpaper, opts: &RenderOptions, decoder: &dyn Decoder, s
     let rects: Vec<Rect> = wp.monitors.iter().map(|m| m.rect).collect();
     let vs = virtual_screen(&rects);
     let mut out: Vec<Option<MonitorBitmap>> = (0..wp.monitors.len()).map(|_| None).collect();
+    // A solid colour (or an unreadable picture that falls back to it) is drawn as a colour by the view; making a full-screen
+    // bitmap would waste memory and copy it on every frame (issue 4488).
     let solid = |i: usize, note: Option<String>| {
         let m = &wp.monitors[i];
-        let p = Plan::solid(m.rect.size());
-        MonitorBitmap { device: m.device.clone(), rect: m.rect, bitmap: std::sync::Arc::new(compose(None, &p, wp.background)), from_cache: false, note }
+        MonitorBitmap { device: m.device.clone(), rect: m.rect, bitmap: None, from_cache: false, note }
     };
 
     // What each monitor shows is `bare::backdrop_for`'s rule (the picture with its fit mode, or the colour: never a black window), asked
@@ -248,7 +249,7 @@ pub fn render_all(wp: &Wallpaper, opts: &RenderOptions, decoder: &dyn Decoder, s
         for &i in &monitors {
             match opts.cache.and_then(|c| c.get(&key_of(i))) {
                 Some(b) if (b.width, b.height) == (wp.monitors[i].rect.width() as u32, wp.monitors[i].rect.height() as u32) => {
-                    out[i] = Some(MonitorBitmap { device: wp.monitors[i].device.clone(), rect: wp.monitors[i].rect, bitmap: std::sync::Arc::new(b), from_cache: true, note: None });
+                    out[i] = Some(MonitorBitmap { device: wp.monitors[i].device.clone(), rect: wp.monitors[i].rect, bitmap: Some(std::sync::Arc::new(b)), from_cache: true, note: None });
                 }
                 _ => misses.push(i),
             }
@@ -266,7 +267,7 @@ pub fn render_all(wp: &Wallpaper, opts: &RenderOptions, decoder: &dyn Decoder, s
                     {
                         log::debug!("wallpaper cache not written: {e}");
                     }
-                    out[i] = Some(MonitorBitmap { device: wp.monitors[i].device.clone(), rect: wp.monitors[i].rect, bitmap: std::sync::Arc::new(bmp), from_cache: false, note: None });
+                    out[i] = Some(MonitorBitmap { device: wp.monitors[i].device.clone(), rect: wp.monitors[i].rect, bitmap: Some(std::sync::Arc::new(bmp)), from_cache: false, note: None });
                 }
                 // `pic` is dropped here: the full-size decode does not outlive its monitors
             }
@@ -550,14 +551,15 @@ mod tests {
         let r = render_all(&w, &opts, &dec, &stamps);
         assert_eq!(r.len(), 3);
         assert_eq!(dec.calls.get(), 1, "two monitors, one picture, one decode");
-        assert!(r[0].bitmap.data.chunks_exact(4).all(|c| c == RED) && !r[0].from_cache);
-        assert!(r[2].bitmap.data.chunks_exact(4).all(|c| c == BG_PX), "no picture: the colour");
-        assert_eq!((r[1].bitmap.width, r[1].bitmap.height), (100, 50));
+        assert!(r[0].bitmap.as_ref().unwrap().data.chunks_exact(4).all(|c| c == RED) && !r[0].from_cache);
+        assert!(r[2].bitmap.is_none(), "no picture makes no bitmap");
+        assert_eq!(r[1].bitmap.as_ref().map(|b| (b.width, b.height)), Some((100, 50)));
         // again: all from the cache, no decode
         let r2 = render_all(&w, &opts, &dec, &stamps);
         assert_eq!(dec.calls.get(), 1);
         assert!(r2[0].from_cache && r2[1].from_cache && !r2[2].from_cache);
-        assert_eq!(r2[0].bitmap.data, r[0].bitmap.data);
+        assert_eq!(r2[0].bitmap.as_ref().unwrap().data, r[0].bitmap.as_ref().unwrap().data);
+        assert!(r2[2].bitmap.is_none());
         // the file was rewritten in place (new modified time): decode again
         stamps.0.borrow_mut().get_mut(Path::new(r"D:\a.png")).unwrap().modified_ms = 11;
         render_all(&w, &opts, &dec, &stamps);
@@ -579,7 +581,7 @@ mod tests {
         assert!(r[0].note.as_deref().is_some_and(|n| n.contains("could not be decoded")));
         assert!(r[1].note.as_deref().is_some_and(|n| n.contains("missing")));
         assert_eq!(dec.calls.get(), 1, "the missing file is not even opened");
-        assert!(r.iter().all(|m| m.bitmap.data.chunks_exact(4).all(|c| c == BG_PX)));
+        assert!(r.iter().all(|m| m.bitmap.is_none()), "only the colour is left: no bitmap is made");
     }
 
     #[test]
@@ -589,7 +591,7 @@ mod tests {
         w.kind = BackgroundKind::SolidColor;
         let r = render_all(&w, &RenderOptions { anchor: TileAnchor::Monitor, cache: None }, &dec, &Stamps(RefCell::new(BTreeMap::new())));
         assert_eq!(dec.calls.get(), 0);
-        assert!(r[0].bitmap.data.chunks_exact(4).all(|c| c == BG_PX));
+        assert!(r[0].bitmap.is_none(), "a solid colour makes no bitmap");
     }
 
     #[test]
@@ -611,7 +613,8 @@ mod tests {
         w.monitors[0].rect = Rect::new(0, 0, 16, 8);
         let r = render_all(&w, &RenderOptions { anchor: TileAnchor::Monitor, cache: None }, &ImageDecoder, &super::super::wallpaper::DiskStamper);
         assert_eq!(r[0].note, None);
-        assert_eq!((px(&r[0].bitmap, 0, 0), px(&r[0].bitmap, 15, 7)), (RED, BLUE));
+        let bmp = r[0].bitmap.as_ref().expect("a picture makes a bitmap");
+        assert_eq!((px(bmp, 0, 0), px(bmp, 15, 7)), (RED, BLUE));
         // a jpeg with the wrong extension
         let jpg = dir.join("looks-like.txt");
         image::DynamicImage::ImageRgba8(img).to_rgb8().save_with_format(&jpg, image::ImageFormat::Jpeg).unwrap();

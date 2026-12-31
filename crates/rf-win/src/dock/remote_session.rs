@@ -148,42 +148,46 @@ fn current_session_id() -> u32 {
     sid
 }
 
-fn snapshot_processes() -> Vec<ProcEntry> {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-    };
-    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+fn is_remote_host_exe(exe: &str) -> bool {
+    ANY_SESSION_WORKERS.contains(&exe) || USER_SESSION_WORKERS.contains(&exe) || MULTI_WORKER_HOSTS.contains(&exe)
+}
 
-    let mut out = Vec::new();
+/// The parent of every process. The whole list is asked for only while a program of [`MULTI_WORKER_HOSTS`] runs: it takes the kernel
+/// long on a PC with many processes (issue 8499), but it also knows the parent of a service's worker, which cannot be opened from here.
+fn parents() -> std::collections::HashMap<u32, u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
+    let mut out = std::collections::HashMap::new();
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
-        let mut entry = PROCESSENTRY32W {
-            dwSize: size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        if Process32FirstW(snap, &mut entry).is_ok() {
-            loop {
-                let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-                let exe = normalize_exe(&String::from_utf16_lossy(&entry.szExeFile[..end]));
-                if !exe.is_empty() {
-                    let mut session = 0u32;
-                    let _ = ProcessIdToSessionId(entry.th32ProcessID, &mut session);
-                    out.push(ProcEntry {
-                        pid: entry.th32ProcessID,
-                        ppid: entry.th32ParentProcessID,
-                        session,
-                        exe,
-                    });
-                }
-                if Process32NextW(snap, &mut entry).is_err() {
-                    break;
-                }
-            }
+        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snap, &mut entry).is_ok();
+        while more {
+            out.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+            more = Process32NextW(snap, &mut entry).is_ok();
         }
         let _ = CloseHandle(snap);
     }
     out
+}
+
+fn snapshot_processes() -> Vec<ProcEntry> {
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+
+    let hosts: Vec<(u32, String)> = super::identity::process_names()
+        .into_iter()
+        .map(|(pid, name)| (pid, normalize_exe(&name)))
+        .filter(|(_, exe)| is_remote_host_exe(exe))
+        .collect();
+    let parents = if hosts.iter().any(|(_, exe)| MULTI_WORKER_HOSTS.contains(&exe.as_str())) { parents() } else { Default::default() };
+    hosts
+        .into_iter()
+        .map(|(pid, exe)| {
+            let mut session = 0u32;
+            let _ = unsafe { ProcessIdToSessionId(pid, &mut session) };
+            ProcEntry { pid, ppid: parents.get(&pid).copied().unwrap_or(0), session, exe }
+        })
+        .collect()
 }
 
 /// Checks live system state on a worker thread and returns whether the Dock should force solid fill right now.
@@ -301,5 +305,13 @@ mod tests {
         assert!(g.force_plain(true, true, CaptureMode::Off), "latched affinity prevents re-attach loop while remote stays up");
         assert!(!g.force_plain(false, true, CaptureMode::Off), "clears latch once remote disconnects");
         assert!(!g.force_plain(true, true, CaptureMode::Session));
+    }
+
+    #[test]
+    fn parent_pid_lookup_returns_live_parent_and_filters_host_names() {
+        assert!(super::is_remote_host_exe("rustdesk.exe"));
+        assert!(super::is_remote_host_exe("remoting_desktop.exe"));
+        assert!(!super::is_remote_host_exe("explorer.exe"));
+        assert_ne!(super::parents().get(&std::process::id()).copied().unwrap_or(0), 0);
     }
 }

@@ -15,6 +15,7 @@
 //! | `select` | click / Ctrl / Shift / rubber band, the arrows over a sparse grid | table |
 //! | `typeahead` | type-to-select | table |
 //! | `label` | two lines normally, up to eight for the focused selection | table |
+//! | `label_halo` | the name's shadow in the shape of its letters | table |
 //! | `label_shadow` | the shadow that keeps a name readable on any picture; its contrast arithmetic | table |
 //! | `names` | the name under an icon | table |
 //! | `rename_check` | what may be typed in the rename box | table |
@@ -35,6 +36,7 @@ pub mod drag_picture;
 pub mod drop;
 pub mod geometry;
 pub mod label;
+mod label_halo;
 pub mod label_shadow;
 pub mod links;
 pub mod menu_plan;

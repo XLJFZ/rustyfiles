@@ -166,11 +166,14 @@ fn open_media(path: &std::path::Path) -> Opened {
         Err(e) => (Kind::Failed(format!("{e:#}")), Prepared::new((520.0, 220.0), name)),
     };
     // rustdecoder, which decodes on the graphics card: for AV1 the CPU may not keep up with, which Windows' player cannot take over
-    // (`mf_decodes`), and opt-in for the rest. What it cannot open falls back to `kind` (decided when its decoder opens, see
+    // (`mf_decodes`), for 1080p on a small processor, and opt-in for the rest. What it cannot open falls back to `kind` (decided when its decoder opens, see
     // MediaView::rd_opened)
-    let av1 = cfg!(windows) && matches!(&kind, Kind::Video(media) if media.info().video.as_ref().is_some_and(|v| av1_is_heavy(&v.codec, v.width, v.height, v.frame_rate.as_f64())));
+    let on_card = cfg!(windows) && matches!(&kind, Kind::Video(media) if media.info().video.as_ref().is_some_and(|v| {
+        let fps = v.frame_rate.as_f64();
+        av1_is_heavy(&v.codec, v.width, v.height, fps) || heavy_for_a_small_cpu(std::thread::available_parallelism().map_or(usize::MAX, |n| n.get()), &v.codec, v.width, v.height, fps)
+    }));
     match kind {
-        Kind::Video(_) | Kind::Mf(_) if av1 || rd_video::enabled() => match rd_video::probe(path) {
+        Kind::Video(_) | Kind::Mf(_) if on_card || rd_video::enabled() => match rd_video::probe(path) {
             Some(p) => {
                 log::info!("look: rustdecoder route for {}: {} {}x{}", path.display(), p.codec, p.width, p.height);
                 let size = video_window(p.width, p.height, (1, 1));
@@ -195,6 +198,10 @@ impl Viewer for VideoViewer {
     fn can_handle(&self, f: &Probe) -> bool {
         // `.ts` çoğunlukla TypeScript: yalnız MPEG-TS paket eşitlemesi varsa video
         if f.ext == "ts" && !is_transport_stream(&f.head) {
+            return false;
+        }
+        // Windows calls every `.mod` a video, as old camcorders wrote MPEG-2 under that name: Go's `go.mod` is text (#8351)
+        if f.ext == "mod" && !f.head.starts_with(&[0, 0, 1]) {
             return false;
         }
         f.is_file() && (rf_player::can_open(&f.path) || rf_win::preview_host::is_playable(&f.path))
@@ -281,8 +288,28 @@ fn av1_is_heavy(codec: &str, width: u32, height: u32, fps: f64) -> bool {
     codec.contains("AV1") && too_heavy(width, height, if fps > 0.0 { fps } else { 30.0 } * 6.0)
 }
 
+/// The most threads a processor has that counts as a small one here.
+const SMALL_CPU_THREADS: usize = 4;
+
+/// What a small processor is not trusted to play: anything past 720p30. A 1080p H.264 video lagged on a laptop's i3-4030U (two cores,
+/// four threads) that plays it well on its graphics chip (Discord, 2026-12-31).
+fn heavy_for_a_small_cpu(threads: usize, codec: &str, width: u32, height: u32, fps: f64) -> bool {
+    let fps = if fps > 0.0 { fps } else { 30.0 };
+    let codec = codec.to_ascii_lowercase();
+    threads <= SMALL_CPU_THREADS && ["264", "avc", "265", "hevc"].iter().any(|c| codec.contains(c)) && width as f64 * height as f64 * fps > 1280.0 * 720.0 * 30.0 * 1.05
+}
+
 #[cfg(test)]
 mod heavy_tests {
+    #[test]
+    fn a_small_processor_leaves_1080p_to_the_graphics_card() {
+        assert!(super::heavy_for_a_small_cpu(4, "H.264 (High)", 1920, 1080, 24.0));
+        assert!(super::heavy_for_a_small_cpu(2, "HEVC (Main)", 1920, 1080, 0.0));
+        assert!(!super::heavy_for_a_small_cpu(4, "H.264 (High)", 1280, 720, 30.0));
+        assert!(!super::heavy_for_a_small_cpu(8, "H.264 (High)", 1920, 1080, 60.0));
+        assert!(!super::heavy_for_a_small_cpu(4, "MPEG-4", 1920, 1080, 30.0));
+    }
+
     #[test]
     fn av1_goes_to_the_graphics_card_much_earlier() {
         assert!(super::av1_is_heavy("AV1 (Main Profile)", 1920, 1080, 60.0));
@@ -1036,9 +1063,13 @@ impl MediaView {
         let track: Hsla = if light_text { hsla(0., 0., 1., 0.3) } else { hsla(0., 0., 0., 0.2) };
         let accent = cx.global::<rf_ui::Theme>().accent;
         let bar = self.bar.clone();
-        let btn = |id: &'static str, icon: L, active: bool| {
-            div()
-                .id(id)
+        let btn = |id: &'static str, icon: L, active: bool, label: Option<&'static str>| {
+            let el = div().id(id);
+            let el = match label {
+                Some(label) => rf_ui::a11y::toggle_button(el, label, active),
+                None => el,
+            };
+            el
                 .size(px(30.))
                 .flex()
                 .items_center()
@@ -1065,11 +1096,10 @@ impl MediaView {
             // press: reaching it, a click on the pause button paused on the press and played
             // again on the release, and the loop and mute buttons paused the video too.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(btn("media-play", if playing { L::Pause } else { L::Play }, false).on_click(cx.listener(|v, _, _, cx| v.toggle_play(cx))))
+            .child(btn("media-play", if playing { L::Pause } else { L::Play }, false, Some(if playing { t!("Duraklat") } else { t!("Oynat") })).on_click(cx.listener(|v, _, _, cx| v.toggle_play(cx))))
             .child(div().w(px(84.)).flex_shrink_0().child(format!("{} / {}", clock(pos), clock(dur))))
             .child(
-                div()
-                    .id("media-seek")
+                rf_ui::a11y::slider(div().id("media-seek"), format!("{} / {}", clock(pos), clock(dur)), shown, 0.0, 1.0)
                     .flex_1()
                     .h(px(18.))
                     .flex()
@@ -1131,7 +1161,7 @@ impl MediaView {
                     .on_mouse_up_out(MouseButton::Left, cx.listener(|v, ev: &MouseUpEvent, _, cx| v.end_scrub(ev.position, cx))),
             )
             .when(!self.mf, |d| {
-                d.child(btn("media-loop", L::RotateCw, self.looping).on_click(cx.listener(|v, _, _, cx| {
+                d.child(btn("media-loop", L::RotateCw, self.looping, None).on_click(cx.listener(|v, _, _, cx| {
                     v.looping = !v.looping;
                     if let Some(p) = &mut v.player {
                         p.set_loop(v.looping);
@@ -1145,7 +1175,7 @@ impl MediaView {
                 })))
             })
             // (also on the Media Foundation route: a 1440p120 recording from a game recorder takes it, and had no volume at all)
-            .child(btn("media-mute", if self.muted { L::Minus } else { L::Music }, self.muted).on_click(cx.listener(|v, _, _, cx| {
+            .child(btn("media-mute", if self.muted { L::Minus } else { L::Music }, self.muted, Some(if self.muted { t!("Sesi aç") } else { t!("Sessize al") })).on_click(cx.listener(|v, _, _, cx| {
                 v.muted = !v.muted;
                 let m = v.muted;
                 if let Some(p) = &mut v.player {
@@ -1177,8 +1207,7 @@ impl Render for MediaView {
                 .child(div().text_xs().text_color(p.text_secondary).child(e.clone()))
                 // (not for a file still being downloaded: what is shown is HyperDownload's stream, no file another program could open)
                 .children(crate::look::stream::parse(&self.path).is_none().then(|| {
-                    div()
-                        .id("media-open-outside")
+                    rf_ui::a11y::button(div().id("media-open-outside"), t!("Varsayılan programla aç"))
                         .mt_2()
                         .px_3()
                         .py_1p5()
@@ -1441,8 +1470,7 @@ impl MediaView {
             }
             row.into_any_element()
         };
-        let timeline = div()
-            .id("music-seek")
+        let timeline = rf_ui::a11y::slider(div().id("music-seek"), format!("{} / {}", clock(pos), clock(dur)), shown, 0.0, 1.0)
             .w_full()
             .h(px(44.))
             .flex()
@@ -1475,9 +1503,13 @@ impl MediaView {
             .on_mouse_up_out(MouseButton::Left, cx.listener(|v, ev: &MouseUpEvent, _, cx| v.end_scrub(ev.position, cx)));
         let hover = p.hover;
         let quiet = p.text_secondary;
-        let small = move |id: &'static str, icon: L, on: bool| {
-            div()
-                .id(id)
+        let small = move |id: &'static str, icon: L, on: bool, label: Option<&'static str>| {
+            let el = div().id(id);
+            let el = match label {
+                Some(label) => rf_ui::a11y::toggle_button(el, label, on),
+                None => el,
+            };
+            el
                 .size(px(32.))
                 .flex()
                 .items_center()
@@ -1488,8 +1520,7 @@ impl MediaView {
                 .hover(move |s| s.bg(hover))
                 .child(Icon::new(icon).size(icon::MD).text_color(if on { accent } else { quiet }))
         };
-        let play = div()
-            .id("music-play")
+        let play = rf_ui::a11y::button(div().id("music-play"), if playing { t!("Duraklat") } else { t!("Oynat") })
             .size(px(46.))
             .flex()
             .items_center()
@@ -1506,7 +1537,7 @@ impl MediaView {
         let volume_row = h_flex()
             .gap_2()
             .items_center()
-            .child(small("music-mute", if self.muted || volume == 0.0 { L::VolumeX } else { L::Volume2 }, self.muted).on_click(cx.listener(|v, _, _, cx| {
+            .child(small("music-mute", if self.muted || volume == 0.0 { L::VolumeX } else { L::Volume2 }, self.muted, Some(if self.muted { t!("Sesi aç") } else { t!("Sessize al") })).on_click(cx.listener(|v, _, _, cx| {
                 v.muted = !v.muted;
                 let m = v.muted;
                 if let Some(p) = &mut v.player {
@@ -1518,8 +1549,7 @@ impl MediaView {
                 cx.notify();
             })))
             .child(
-                div()
-                    .id("music-volume")
+                rf_ui::a11y::slider(div().id("music-volume"), crate::i18n::pct(volume * 100.0), volume as f64, 0.0, 1.0)
                     .relative()
                     .w(px(84.))
                     .h(px(20.))
@@ -1546,7 +1576,7 @@ impl MediaView {
                 h_flex()
                     .pt_1()
                     .items_center()
-                    .child(h_flex().flex_1().child(small("music-loop", L::Repeat, self.looping).on_click(cx.listener(|v, _, _, cx| {
+                    .child(h_flex().flex_1().child(small("music-loop", L::Repeat, self.looping, None).on_click(cx.listener(|v, _, _, cx| {
                         v.looping = !v.looping;
                         if let Some(p) = &mut v.player {
                             p.set_loop(v.looping);
@@ -1562,9 +1592,9 @@ impl MediaView {
                         h_flex()
                             .gap_3()
                             .items_center()
-                            .child(small("music-back", L::RotateCcw, false).on_click(cx.listener(|v, _, _, cx| v.jump_by(-10.0, cx))))
+                            .child(small("music-back", L::RotateCcw, false, None).on_click(cx.listener(|v, _, _, cx| v.jump_by(-10.0, cx))))
                             .child(play)
-                            .child(small("music-fwd", L::RotateCw, false).on_click(cx.listener(|v, _, _, cx| v.jump_by(10.0, cx)))),
+                            .child(small("music-fwd", L::RotateCw, false, None).on_click(cx.listener(|v, _, _, cx| v.jump_by(10.0, cx)))),
                     )
                     .child(h_flex().flex_1().justify_end().child(volume_row)),
             )

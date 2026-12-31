@@ -607,7 +607,7 @@ impl Launcher for ShellLauncher {
     fn already_running(&mut self, entry: &StartupEntry) -> bool {
         // a fresh look: the list was read some time ago
         let now = RunningSet::new(&SystemProcesses.snapshot());
-        matches!(now.state_of(&entry.program, entry.presence == Presence::Found), super::model::Running::Yes | super::model::Running::Maybe)
+        matches!(now.state_of(&entry.program, &entry.args, entry.presence == Presence::Found), super::model::Running::Yes | super::model::Running::Maybe)
     }
 
     fn launch(&mut self, req: &LaunchRequest) -> Result<LaunchOutcome, LaunchError> {

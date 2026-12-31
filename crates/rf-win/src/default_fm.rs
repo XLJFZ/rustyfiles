@@ -126,7 +126,9 @@ pub fn add_menu_entry(exe: &str, label: &str, classes_root: &str) -> anyhow::Res
     for class in MENU_CLASSES {
         let verb = base.create(format!(r"{class}\shell\{MENU_VERB}"))?;
         verb.set_string("", label)?;
-        verb.set_string("Icon", app_icon_value(exe))?;
+        // (the entry is written again when the program has moved: the icon chosen in Settings stays, as under "Open with")
+        let chosen = verb.get_string("Icon").ok().filter(|v| is_chosen_icon(v));
+        verb.set_string("Icon", chosen.unwrap_or_else(|| app_icon_value(exe)))?;
         // (%V: the folder itself, and on its empty room the folder that is open)
         verb.create("command")?.set_string("", format!("\"{exe}\" \"%V\""))?;
     }
@@ -238,6 +240,25 @@ pub fn set_app_icon(icon: Option<&str>, classes_root: &str) -> bool {
         return false;
     }
     app.set_string("ApplicationIcon", wanted).is_ok()
+}
+
+/// The same for "Open in rustyfiles" in Explorer's menu, which kept the program's own icon too (issue 3416). True when it changed.
+/// Nothing is written where the entry is off.
+pub fn set_menu_icon(icon: Option<&str>, classes_root: &str) -> bool {
+    let mut changed = false;
+    for class in MENU_CLASSES {
+        let path = format!(r"{class}\shell\{MENU_VERB}");
+        let Some(exe) = verb_command(classes_root, &path).as_deref().and_then(program_of) else { continue };
+        let Ok(verb) = CURRENT_USER.options().read().write().open(format!(r"{classes_root}\{path}")) else { continue };
+        let wanted = match icon.map(str::trim).filter(|i| !i.is_empty()) {
+            Some(i) => app_icon_value(i),
+            None => app_icon_value(&exe.to_string_lossy()),
+        };
+        if !verb.get_string("Icon").is_ok_and(|v| v.eq_ignore_ascii_case(&wanted)) {
+            changed |= verb.set_string("Icon", wanted).is_ok();
+        }
+    }
+    changed
 }
 
 /// Whether the archives' icon as it is registered stays: one is there, ours or one that the user put in its place.
@@ -505,6 +526,29 @@ mod tests {
         remove_menu_entry(&root);
         assert!(!menu_entry_on(&root) && base.open(format!(r"Directory\Background\shell\{MENU_VERB}")).is_err());
         assert_eq!(verb_command(&root, r"Directory\shell\theirs").as_deref(), Some("x.exe"));
+        let _ = CURRENT_USER.remove_tree(root.trim_end_matches(r"\Classes"));
+    }
+
+    /// Issue 3416: "Open in rustyfiles" in Explorer's menu shows the icon chosen in Settings, also after the program has moved, and
+    /// the program's own again when the choice is taken back.
+    #[test]
+    fn the_menu_entry_shows_the_chosen_app_icon() {
+        let root = format!(r"Software\rustyfiles-test-menu-icon-{}\Classes", std::process::id());
+        let icon = |class: &str| CURRENT_USER.open(format!(r"{root}\{class}\shell\{MENU_VERB}")).unwrap().get_string("Icon").unwrap();
+        // (a program with an icon that is on every PC)
+        let folder = format!(r"{}\explorer.exe", std::env::var("WINDIR").unwrap());
+        assert!(!set_menu_icon(Some(&folder), &root));
+        assert!(CURRENT_USER.open(&root).is_err(), "choosing an icon does not turn the entry on");
+        add_menu_entry(r"C:\a\rustyfiles.exe", "Open in rustyfiles", &root).unwrap();
+        assert!(set_menu_icon(Some(&folder), &root));
+        for class in MENU_CLASSES {
+            assert_eq!(icon(class), format!("\"{folder}\",0"), "{class}");
+        }
+        assert!(!set_menu_icon(Some(&folder), &root), "nothing to do the second time");
+        assert!(heal_menu_entry(r"C:\b\rustyfiles.exe", "Open in rustyfiles", &root));
+        assert_eq!(icon("Drive"), format!("\"{folder}\",0"), "the program has moved");
+        assert!(set_menu_icon(None, &root));
+        assert_eq!(icon("Drive"), r#""C:\b\rustyfiles.exe",0"#);
         let _ = CURRENT_USER.remove_tree(root.trim_end_matches(r"\Classes"));
     }
 

@@ -90,6 +90,7 @@
 > не мої, а файл, який пропонував для завантаження rustyfiles.org, не був нашим. Ніхто з rustyfiles не проситиме вас вставити команду в
 > PowerShell або вікно «Виконати», щоб установити чи полагодити програму: коментар або повідомлення з таким проханням є шкідливим. GitHub показує SHA-256
 > кожного файлу релізу поруч із ним, а опис кожного релізу закінчується його перевірками на VirusTotal.
+> rustyfiles не має групи чи каналу в Telegram: група, яка пропонує там «бету», не наша. Окрім GitHub, ми є в [Discord](https://discord.gg/rustyfiles), [X](https://x.com/rustyfilesapp), [Reddit](https://www.reddit.com/r/rustyfilesapp/) та [YouTube](https://www.youtube.com/@rustyfilesapp).
 
 <p align="center">
   <a href="https://trendshift.io/repositories/346358?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-346358"><img alt="rustyfiles на Trendshift: репозиторій дня" src="https://trendshift.io/api/badge/trendshift/repositories/346358/daily" width="250" height="55"></a>
@@ -467,7 +468,7 @@ AirDrop: клацання правою кнопкою › **Надіслати �
   <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, кнопки в центрі керування або `rustyfiles --snip`; його
   сповіщення може скопіювати текст із зображення, прочитаний власним OCR Windows.
 - **HyperMouse** (за замовчуванням вимкнено): рух вказівника розмивається, а вказівник збільшується,
-  коли ви трясете мишу.
+  коли ви трясете мишу. Розмиття руху натхнене ідеєю [zox](https://github.com/Tcpzox).
 - **Яскравість для кожного монітора.** Windows має повзунок лише для власного екрана ноутбука; центр
   керування Dock має повзунок для кожного монітора. Зовнішні монітори налаштовуються через DDC/CI, який підтримують майже всі
   настільні монітори останніх п'ятнадцяти років через DisplayPort, HDMI та DVI. Якщо в монітора немає
@@ -686,6 +687,7 @@ rustyfiles молодий, і його автор щодня користуєт�
 ## Де згадано
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/), як альтернатива Провіднику
+- [TechSpot Downloads](https://www.techspot.com/downloads/7958-rustyfiles.html)
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity), у розділі Productivity
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager), у розділі File manager
 - [Scoop](https://scoop.sh), із власного бакета (див. [Встановлення](#install))

@@ -38,7 +38,34 @@ static BARS: LazyLock<Mutex<HashMap<isize, Bar>>> = LazyLock::new(Default::defau
 
 pub fn enabled() -> bool { ON.load(Ordering::Acquire) }
 pub fn set_enabled(on: bool) {
-    if ON.swap(on, Ordering::AcqRel) && !on { clear(); }
+    let was = ON.swap(on, Ordering::AcqRel);
+    if was && !on { clear(); }
+    if !was && on {
+        // (as the shell the programs that are open send their buttons again, so none has to be started anew)
+        let _ = std::thread::Builder::new().name("rf-taskbar-ready".into()).spawn(tell_all_buttons_are_there);
+    }
+}
+
+/// Whether it is ours to say that a window's taskbar button is there: with no Explorer, and once our tray window can be found.
+fn ours_to_say(explorer: bool, our_tray: bool) -> bool { !explorer && our_tray }
+
+/// Tells `hwnd` that its taskbar button is there (`TaskbarButtonCreated`), as Explorer's taskbar does for every window it makes a
+/// button for. Programs wait for it before they send their thumbnail buttons, and as the shell nobody said it: Spotify's never came
+/// (reported on Discord for Windows 10, 2026-12-31). Nothing beside Explorer, which says it itself. Never waits for the program.
+pub fn tell_button_is_there(hwnd: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, RegisterWindowMessageW, SendNotifyMessageW};
+    static MESSAGE: LazyLock<u32> = LazyLock::new(|| unsafe { RegisterWindowMessageW(windows::core::w!("TaskbarButtonCreated")) });
+    let explorer = unsafe { !GetShellWindow().0.is_null() };
+    if *MESSAGE == 0 || !ours_to_say(explorer, crate::trayhost::win::first_tray_hwnd().is_some()) { return; }
+    let h = HWND(hwnd as _);
+    if !crate::trayhost::win::must_not_hear_announcement(h) {
+        let _ = unsafe { SendNotifyMessageW(h, *MESSAGE, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+/// [`tell_button_is_there`] for every window that is open now: those that came before our tray window.
+pub fn tell_all_buttons_are_there() {
+    for t in crate::tasklist::tasks_on(true) { tell_button_is_there(t.hwnd); }
 }
 pub fn clear() { BARS.lock().unwrap_or_else(|e| e.into_inner()).clear(); }
 
@@ -111,6 +138,12 @@ pub fn click(win: WinRef, button: &Button) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_window_hears_of_its_button_from_us_only_as_the_shell() {
+        assert!(ours_to_say(false, true));
+        assert!(!ours_to_say(true, true), "Explorer's taskbar says it itself");
+        assert!(!ours_to_say(false, false), "the program would look for a taskbar and find none");
+    }
     #[test]
     fn toolbar_partial_update_keeps_the_other_fields_and_order() {
         let mut bytes = vec![0u8; 4 + 2 * STRIDE];

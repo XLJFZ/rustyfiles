@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Once;
 
 use anyhow::{Context, bail};
-use rf_convert::audio::{AudioFormat, AudioOptions, AudioReader, PcmSink, create_new_in, output_bits, plain_output, transcode};
+use rf_convert::audio::{AudioFormat, AudioOptions, AudioReader, PcmSink, output_bits, plain_output, transcode};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::core::{GUID, Interface, PCWSTR};
@@ -88,7 +88,8 @@ struct MfSink {
 impl MfSink {
     fn new(path: &Path, target: &IMFMediaType, rate: u32, channels: u16) -> anyhow::Result<Self> {
         unsafe {
-            let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+            // (the `\\?\` form: past 260 characters a plain path is not found)
+            let wide = crate::wide::long_path(path);
             // (the file was made empty by us a moment ago: the byte stream may start it over)
             let stream = MFCreateFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_RESET_IF_EXIST, MF_FILEFLAGS_NONE, PCWSTR(wide.as_ptr()))?;
             let mut attrs = None;
@@ -147,7 +148,7 @@ impl PcmSink for MfSink {
     }
 }
 
-/// Converts `source` to `format` next to it. `on_dest` is told the new file's name as soon as it exists (a caller that has to kill
+/// Converts `source` to `format` next to it. `on_dest` is told the temporary file's name as soon as it exists (a caller that has to kill
 /// the process removes it). `progress(0..=1)`; `cancel()` is asked between blocks. Gives the new file, or `None` when it was
 /// cancelled (nothing is left). A file that fails is removed too: no half-written file stays.
 pub fn convert_file(
@@ -160,7 +161,6 @@ pub fn convert_file(
 ) -> anyhow::Result<Option<PathBuf>> {
     let reader = AudioReader::open(source)?;
     let (src_rate, src_ch, src_bits) = (reader.sample_rate, reader.channels, reader.bits_per_sample);
-    let dir = source.parent().with_context(|| format!("{} has no folder", source.display()))?;
     // what the result is like: the encoder decides for AAC, the rates the format has for MP3, nothing does for WAV and FLAC
     let (want_rate, want_ch) = plain_output(src_rate, src_ch, format, options);
     let (rate, channels, target) = match format {
@@ -177,39 +177,25 @@ pub fn convert_file(
         }
         AudioFormat::Wav | AudioFormat::Flac => (want_rate, want_ch, None),
     };
-    let (file, dest) = create_new_in(dir, &rf_convert::target_name(source, format.ext()))?;
-    on_dest(&dest);
-    let made = (|| -> anyhow::Result<bool> {
+    rf_convert::audio::encode_new(source, format, on_dest, crate::usn::file_id, crate::fileops::rename_no_replace, |file, dest| {
         let sink: Box<dyn PcmSink> = match format {
             AudioFormat::Wav => Box::new(rf_convert::audio::WavSink::new(BufWriter::new(file), rate, channels, output_bits(options, src_bits))?),
             AudioFormat::Flac => Box::new(rf_convert::audio::FlacSink::new(BufWriter::new(file), rate, channels, output_bits(options, src_bits))?),
             AudioFormat::Mp3 => Box::new(rf_convert::audio::Mp3Sink::new(BufWriter::new(file), rate, channels, options.bitrate_kbps)?),
             AudioFormat::M4a => {
                 drop(file);
-                Box::new(MfSink::new(&dest, target.as_ref().context("no encoder type")?, rate, channels)?)
+                Box::new(MfSink::new(dest, target.as_ref().context("no encoder type")?, rate, channels)?)
             }
         };
         transcode(reader, rate, channels, sink, progress, cancel)
-    })();
-    match made {
-        Ok(true) => {
-            if options.keep_tags {
-                // (a source with odd tags is still converted: the sound is what was asked for)
-                if let Err(e) = rf_convert::audio::copy_tags(source, &dest, format) {
-                    log::warn!("convert audio: {}: {e:#}", source.display());
-                }
+    }, |dest| {
+        if options.keep_tags {
+            // (a source with odd tags is still converted: the sound is what was asked for)
+            if let Err(e) = rf_convert::audio::copy_tags(source, dest, format) {
+                log::warn!("convert audio: {}: {e:#}", source.display());
             }
-            Ok(Some(dest))
         }
-        Ok(false) => {
-            let _ = std::fs::remove_file(&dest);
-            Ok(None)
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&dest);
-            Err(e)
-        }
-    }
+    })
 }
 
 #[cfg(test)]
@@ -281,5 +267,58 @@ mod tests {
         assert_eq!(convert_file(&wav, AudioFormat::Flac, &AudioOptions::default(), &|_| {}, &mut |_| {}, &|| true).unwrap(), None);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_arrives_during_audio_conversion_survives_cancel_and_finish() {
+        use rf_convert::audio::WavSink;
+        let dir = std::env::temp_dir().join(format!("rf-convert-audio-arrival-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("song.wav");
+        let mut s = WavSink::new(std::fs::File::create(&wav).unwrap(), 44_100, 2, 16).unwrap();
+        s.write(&[0.1; 4096]).unwrap();
+        Box::new(s).finish().unwrap();
+        let dest = dir.join("song.flac");
+        for cancel in [true, false] {
+            let arrival = |_: &Path| {
+                let incoming = dir.join("incoming.flac");
+                std::fs::write(&incoming, b"another recording").unwrap();
+                std::fs::rename(incoming, &dest).unwrap();
+            };
+            let made = convert_file(&wav, AudioFormat::Flac, &AudioOptions::default(), &arrival, &mut |_| {}, &|| cancel).unwrap();
+            assert_eq!(std::fs::read(&dest).unwrap(), b"another recording");
+            if cancel {
+                assert_eq!(made, None);
+                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+                std::fs::remove_file(&dest).unwrap();
+            } else {
+                let path = made.unwrap();
+                assert_eq!(path, dir.join("song (2).flac"));
+                assert!(AudioReader::open(&path).is_ok());
+                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows writes the M4A itself and got a plain path: past 260 characters no sound could be converted to it.
+    #[test]
+    fn a_wav_past_260_characters_becomes_m4a() {
+        use rf_convert::audio::{AudioReader, WavSink};
+        let dir = std::env::temp_dir().join(format!("rf-convert-audio-long-{}", std::process::id()));
+        let deep = dir.join("a".repeat(120)).join("b".repeat(120));
+        std::fs::create_dir_all(&deep).unwrap();
+        let wav = deep.join("tone.wav");
+        let mut s = WavSink::new(std::fs::File::create(&wav).unwrap(), 44_100, 2, 16).unwrap();
+        s.write(&vec![0.1; 44_100 * 2]).unwrap();
+        Box::new(s).finish().unwrap();
+        let made = convert_file(&wav, AudioFormat::M4a, &AudioOptions::default(), &|_| {}, &mut |_| {}, &|| false);
+        let read = made.map_err(|e| format!("{e:#}")).map(|p| p.and_then(|p| AudioReader::open(&p).ok()).map(|r| (r.sample_rate, r.channels)));
+        let _ = std::fs::remove_dir_all(&dir);
+        // (a PC without Windows' AAC encoder says so instead)
+        if read.as_ref().is_err_and(|e| e.contains("no AAC encoder")) {
+            return;
+        }
+        assert_eq!(read, Ok(Some((44_100, 2))));
     }
 }

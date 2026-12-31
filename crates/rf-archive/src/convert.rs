@@ -74,7 +74,9 @@ pub(crate) fn convert(
     let (list, total, base) = match &src {
         Source::Own(a, rar) => {
             let names = names::Names::of(a);
-            let list = a.entries().iter().map(|e| own_member(&names, e, *rar)).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect::<Vec<_>>();
+            let mut list = a.entries().iter().map(|e| own_member(&names, e, *rar)).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect::<Vec<_>>();
+            // (their data comes last, in the same order: [`CopySink`])
+            list.extend(turns(own_copies(&names, a.entries(), *rar)?).into_iter().flatten().flat_map(|(_, names)| names));
             let total = list.iter().map(|m| m.size).fold(0u64, u64::saturating_add);
             (list, total, 0)
         }
@@ -216,7 +218,20 @@ impl Source {
                     return Err(e);
                 }
                 r.map_err(own::map_err)?;
-                Ok(sink.left_out)
+                let same = own_copies(&sink.names, a.entries(), *rar)?;
+                let left_out = sink.left_out - same.len() as u64;
+                for left in turns(same) {
+                    let mut again = CopySink { out: &mut sink, entries: a.entries(), left, now: Vec::new(), held: Vec::new(), stop, done: false };
+                    let r = a.extract(&mut again);
+                    let done = again.done;
+                    if sink.gone {
+                        return Ok(0);
+                    }
+                    if !done {
+                        r.map_err(own::map_err)?;
+                    }
+                }
+                Ok(left_out)
             }
             Source::Tar(kind) => {
                 let gone = Cell::new(false);
@@ -260,6 +275,25 @@ fn own_member(names: &names::Names, e: &rarchive::Entry, rar: bool) -> Result<Op
     }
     let is_dir = e.is_dir && !e.is_link;
     Ok(Some(Member { name: path_name(&rel), is_dir, size: if is_dir { 0 } else { e.size }, mtime: own::mtime(e), mode: links::mode_of(e.attributes), link: e.is_link }))
+}
+
+/// The files a RAR 5 stores as "the same as that one" ([`own::Copies`]), each with the place of the member that has its content.
+///
+/// WHY (issue #8555): the reader hands them over as links that say nothing, so they were left out here, though an extraction writes them.
+fn own_copies(names: &names::Names, entries: &[rarchive::Entry], rar: bool) -> Result<Vec<(usize, Member)>> {
+    if !rar {
+        return Ok(Vec::new());
+    }
+    let mut places: Vec<(usize, usize)> = own::Copies::of(entries).source.into_iter().collect();
+    places.sort_unstable();
+    let mut same = Vec::with_capacity(places.len());
+    for (copy, source) in places {
+        let e = &entries[copy];
+        let Some(rel) = sanitize(&names.of_entry(e))? else { continue };
+        let m = Member { name: path_name(&rel), is_dir: false, size: entries[source].size, mtime: own::mtime(e), mode: links::mode_of(links::attributes_of_rar(&entries[source])), link: false };
+        same.push((source, m));
+    }
+    Ok(same)
 }
 
 /// The name the new archive stores for a path `sanitize` made.
@@ -326,6 +360,57 @@ impl rarchive::Sink for ChanSink {
             self.put(Msg::Data(rest))?;
         }
         self.put(Msg::End)
+    }
+}
+
+/// Reads a RAR again for the files in it that are the same as another one ([`own_copies`]): their content goes to `out` under their names.
+struct CopySink<'a> {
+    out: &'a mut ChanSink,
+    entries: &'a [rarchive::Entry],
+    /// The members still to come whose content is wanted, by their place in the archive, and the names it goes under.
+    left: BTreeMap<usize, Vec<Member>>,
+    /// The names for the member being read, and its data when they are several.
+    now: Vec<Member>,
+    held: Vec<u8>,
+    stop: &'a AtomicBool,
+    /// Nothing is left to read, so the reader was told to stop.
+    done: bool,
+}
+
+impl rarchive::Sink for CopySink<'_> {
+    fn begin(&mut self, e: &rarchive::Entry) -> io::Result<bool> {
+        self.done = self.left.is_empty();
+        self.out.gone |= self.stop.load(Ordering::Relaxed);
+        if self.done || self.out.gone {
+            return Err(io::Error::other("stopped"));
+        }
+        let Some(names) = self.entries.element_offset(e).and_then(|i| self.left.remove(&i)) else { return Ok(false) };
+        self.now = names;
+        if self.now.len() == 1 {
+            self.out.put(Msg::Member(self.now.remove(0)))?;
+            self.out.open = true;
+        }
+        Ok(true)
+    }
+
+    fn data(&mut self, b: &[u8]) -> io::Result<()> {
+        if self.now.is_empty() {
+            return self.out.data(b);
+        }
+        self.held.extend_from_slice(b);
+        Ok(())
+    }
+
+    fn end(&mut self, e: &rarchive::Entry) -> io::Result<()> {
+        for m in std::mem::take(&mut self.now) {
+            self.out.put(Msg::Member(m))?;
+            for chunk in self.held.chunks(CHUNK) {
+                self.out.put(Msg::Data(chunk.to_vec()))?;
+            }
+            self.out.put(Msg::End)?;
+        }
+        self.held.clear();
+        self.out.end(e)
     }
 }
 
@@ -1037,6 +1122,56 @@ mod tests {
             assert!(all.iter().zip(want).all(|(got, want)| got.1 == want.1), "{format:?}: the bytes differ");
             let _ = fs::remove_file(&made.path);
             let _ = fs::remove_dir_all(&got);
+        }
+        only(&base, &[&src]);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// WinRAR stores files with the same content once when asked to: the others were missing from the new archive (issue #8555).
+    #[test]
+    fn files_a_rar_stores_as_the_same_as_another_are_converted_too() {
+        use rar::fixture::{Item, volume};
+        let base = tmp("rar-same");
+        let src = base.join("a.rar");
+        // (over what is held in memory, so the RAR is read once for each of its names)
+        let big: Vec<u8> = (0..HELD as u32 + 5).map(|i| (i >> 9) as u8).collect();
+        let items = [
+            Item::File("p/one.txt", b"content"),
+            Item::Copy("p/two.txt", "p/one.txt", 7),
+            Item::Copy("three.txt", "p/two.txt", 7),
+            Item::File("big.bin", &big),
+            Item::Copy("big 2.bin", "big.bin", big.len() as u64),
+            Item::Copy("big 3.bin", "big.bin", big.len() as u64),
+            Item::File("empty.txt", b""),
+            Item::Copy("empty 2.txt", "empty.txt", 0),
+            // (a name that is no member before it: not looked for on the disk)
+            Item::Copy("lost.txt", "C:/Windows/win.ini", 9),
+            Item::File("last.txt", b"last"),
+        ];
+        fs::write(&src, volume(&items, 0, false)).unwrap();
+        for format in [Format::Zip, Format::SevenZ, Format::Tar, Format::TarGz, Format::TarZst] {
+            let mut last = Progress::default();
+            let made = convert(&src, format, 1, &mut |p| last = p, &|| false).unwrap();
+            assert_eq!(made.links_left_out, 1, "{format:?}: the one that leads nowhere is counted");
+            assert_eq!(last.done_bytes, last.total_bytes, "{format:?}");
+            let (want, got) = (tmp("rar-same-want"), tmp("rar-same-got"));
+            extract(&src, &want, &mut |_| {}, &|| false).unwrap();
+            extract(&made.path, &got, &mut |_| {}, &|| false).unwrap();
+            let files = |dir: &Path| snapshot(dir).into_iter().filter(|(_, f)| !f.0).map(|(name, f)| (name, f.1)).collect::<Vec<_>>();
+            let (want_files, got_files) = (files(&want), files(&got));
+            assert_eq!(want_files.len(), 9);
+            assert_eq!(got_files.iter().map(|f| &f.0).collect::<Vec<_>>(), want_files.iter().map(|f| &f.0).collect::<Vec<_>>(), "{format:?}");
+            assert!(got_files == want_files, "{format:?}: the bytes differ");
+            let _ = fs::remove_file(&made.path);
+            let _ = fs::remove_dir_all(&want);
+            let _ = fs::remove_dir_all(&got);
+        }
+        // a cancel while the RAR is read again, for "big 2.bin" and for "big 3.bin", leaves nothing behind
+        for read in [1, 2] {
+            let past = Cell::new(false);
+            let mut progress = |p: Progress| past.set(past.get() || p.done_bytes > read * big.len() as u64 + 1000);
+            let e = convert(&src, Format::Zip, 1, &mut progress, &|| past.get()).unwrap_err();
+            assert!(e.downcast_ref::<Cancelled>().is_some(), "{read}: {e:#}");
         }
         only(&base, &[&src]);
         let _ = fs::remove_dir_all(&base);

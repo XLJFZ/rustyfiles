@@ -35,8 +35,19 @@ pub fn run() -> i32 {
     rf_win::cursor_blur::helper_main()
 }
 
-/// This process is the file manager's first one, which owns the helper while the Dock is off (set in `main` before the settings load).
+/// This process is the file manager's first one, which owns the helper while the Dock is off (set in `main` before the settings load,
+/// or by [`take_over`]).
 pub static MAIN_OWNER: AtomicBool = AtomicBool::new(false);
+
+/// This process has become the file manager's main one (`activate_main_services`): it owns the helper from now on, and starts it if a
+/// switch is on.
+///
+/// WHY (1.3.5): the first rustyfiles process can be another program's Open window. It stays as the file manager, but it did not own
+/// the helper at its start, so the blur and the shaken pointer did nothing until rustyfiles was started again.
+pub fn take_over(s: &Settings) {
+    MAIN_OWNER.store(true, Ordering::Relaxed);
+    sync(s);
+}
 
 /// Whether this process owns the helper, for these settings.
 fn owner(s: &Settings) -> bool {
@@ -228,6 +239,17 @@ mod tests {
         assert_eq!(b.crashed(), Some(Duration::from_secs(30)));
         assert_eq!(b.crashed(), None);
         assert_eq!(b.crashed(), None);
+    }
+
+    #[test]
+    fn a_process_that_becomes_the_main_one_owns_the_helper() {
+        // (both switches are off by default, so no helper starts here)
+        let s = Settings::default();
+        assert!(!s.cursor_blur && !s.cursor_shake);
+        MAIN_OWNER.store(false, Ordering::Relaxed);
+        take_over(&s);
+        let owns = MAIN_OWNER.swap(false, Ordering::Relaxed);
+        assert!(owns, "An Open window's process that stays as the file manager runs the pointer effects");
     }
 
     #[test]

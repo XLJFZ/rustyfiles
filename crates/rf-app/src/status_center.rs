@@ -203,7 +203,7 @@ fn fraction_of(done: u32, total: u32, (bytes_done, bytes_total): (u64, u64)) -> 
 
 #[cfg(any(windows, test))]
 fn glance_of(ops: &[OpState]) -> Glance {
-    let running = ops.iter().rev().find(|o| o.phase == OpPhase::Running).map(|o| (o.title.clone(), percent_of(o.done, o.total, o.bytes.get())));
+    let running = ops.iter().rev().find(|o| o.phase == OpPhase::Running).map(|o| (o.title.clone(), percent_of(o.done, o.total, o.bytes.get()).map(|p| p.min(99))));
     let failed = ops.iter().rev().find_map(|o| match &o.phase {
         OpPhase::Failed(why) => Some((o.id, why.clone())),
         _ => None,
@@ -303,7 +303,7 @@ impl Ops {
     /// The newest running operation for HyperIsland: its id, title and how far it is in percent (`None` before the first report).
     #[cfg(windows)]
     pub fn newest_running(&self) -> Option<(u64, String, Option<u32>)> {
-        self.ops.iter().rev().find(|o| o.phase == OpPhase::Running).map(|o| (o.id, o.title.clone(), percent_of(o.done, o.total, o.bytes.get())))
+        self.ops.iter().rev().find(|o| o.phase == OpPhase::Running).map(|o| (o.id, o.title.clone(), percent_of(o.done, o.total, o.bytes.get()).map(|p| p.min(99))))
     }
 
     pub fn running(&self) -> usize {
@@ -338,7 +338,7 @@ impl Ops {
         if run.is_empty() {
             return None;
         }
-        let f: f32 = run.iter().map(|o| fraction_of(o.done, o.total, o.bytes.get()).unwrap_or(0.0)).sum();
+        let f: f32 = run.iter().map(|o| fraction_of(o.done, o.total, o.bytes.get()).unwrap_or(0.0).min(0.99)).sum();
         Some(f / run.len() as f32)
     }
 
@@ -605,7 +605,7 @@ impl OpState {
             title: self.title.clone(),
             current: self.current.clone(),
             phase: self.phase.clone(),
-            frac: fraction_of(self.done, self.total, b),
+            frac: fraction_of(self.done, self.total, b).map(|f| if running { f.min(0.99) } else { f }),
             bytes: (b.1 > 0).then_some(b),
             pace,
             bars: if stage == Stage::Running { self.stats.bars(self.secs()) } else { Vec::new() },
@@ -705,6 +705,23 @@ fn shown_in<W: PartialEq>(owner: Option<W>, window: W, open: &[W]) -> bool {
     owner.is_none_or(|owner| owner == window || !open.contains(&owner))
 }
 
+/// The "in use" question, with the preview pane letting go of what it shows of these items first. `let_go` says whether it showed
+/// one of them; `ask` shows the question and says whether to try again.
+///
+/// WHY (issue 8326): the pane let go only when the delete began. It could show the file again while the question stood, and
+/// "Try again" then failed for as long as it was pressed, with the other program closed: only "Skip" and a new delete worked.
+/// The first time the pane was what held it, the delete is tried again without a question.
+fn ask_after_letting_go(once: &AtomicBool, let_go: impl Fn() -> bool, ask: impl FnOnce() -> bool) -> bool {
+    if let_go() && !once.swap(true, Ordering::Relaxed) {
+        return true;
+    }
+    let again = ask();
+    if again {
+        let_go();
+    }
+    again
+}
+
 /// [`start_with`] giving the operation's id (0 when there is no Status Center), for
 /// [`set_result`].
 pub fn start_with_id(
@@ -792,22 +809,29 @@ fn start_tracked(
     }));
     let htx = tx.clone();
     let held_cancel = tracker.cancel.clone();
+    let let_go_once = AtomicBool::new(false);
     tracker.in_use = Some(Box::new(move |items, held| {
-        let (rtx, rrx) = std::sync::mpsc::channel();
-        if htx.unbounded_send(Ev::InUse(items.to_vec(), held, rtx)).is_err() {
-            return false;
-        }
-        asking.store(true, Ordering::Relaxed);
-        // no reply (the window went away) or the operation cancelled meanwhile = do not try again
-        let again = loop {
-            match rrx.recv_timeout(Duration::from_millis(200)) {
-                Ok(again) => break again,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !held_cancel.load(Ordering::Relaxed) => {}
-                Err(_) => break false,
+        let let_go = || rf_win::preview_host::release_paths(items, Duration::from_secs(2));
+        ask_after_letting_go(&let_go_once, let_go, || {
+            let (rtx, rrx) = std::sync::mpsc::channel();
+            if htx.unbounded_send(Ev::InUse(items.to_vec(), held, rtx)).is_err() {
+                return false;
             }
-        };
-        asking.store(false, Ordering::Relaxed);
-        again
+            asking.store(true, Ordering::Relaxed);
+            // no reply (the window went away) or the operation cancelled meanwhile = do not try again
+            let again = loop {
+                match rrx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(again) => break again,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !held_cancel.load(Ordering::Relaxed) => {}
+                    Err(_) => break false,
+                }
+            };
+            asking.store(false, Ordering::Relaxed);
+            if again {
+                rf_win::preview_host::keep_off(items);
+            }
+            again
+        })
     }));
     let rtx = tx.clone();
     let room_cancel = tracker.cancel.clone();
@@ -1302,13 +1326,21 @@ fn copy_out_of_archive(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std
         move |t| {
             let cancel = t.cancel.clone();
             let mut prog = archive_progress(&t);
-            let real = match crate::archive_view::extract_items_asking(&sources, &ask, &|| cancel.load(Ordering::Relaxed), &mut prog) {
-                Ok(r) => r,
-                Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => return Ok(false),
-                Err(e) => return Err(e),
-            };
-            noted.note(Transfer::Copy, &real, &dest);
-            fileops::transfer_tracked(Transfer::Copy, &real, &dest, t.clone())
+            // Unpack onto the destination's own drive when possible so the free-space check measures it, not %TEMP% (issue 6749).
+            let staging = crate::archive_view::staging_dir_on(&dest);
+            let result = (|| {
+                let real = match crate::archive_view::extract_items_into_asking(&sources, staging.as_deref(), &ask, &|| cancel.load(Ordering::Relaxed), &mut prog) {
+                    Ok(r) => r,
+                    Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => return Ok(false),
+                    Err(e) => return Err(e),
+                };
+                noted.note(Transfer::Copy, &real, &dest);
+                fileops::transfer_tracked(Transfer::Copy, &real, &dest, t.clone())
+            })();
+            if let Some(dir) = staging {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            result
         },
         Some(on_done),
     );
@@ -1464,6 +1496,8 @@ fn transfer_now(
         *t.names.lock().unwrap() = replay.as_ref().map(|job| job.names.clone()).unwrap_or_default();
         // (asked before the move: afterwards a download is no longer in Downloads)
         let recent = if kind == Transfer::Move { crate::places::arrivals_under(&touched) } else { Vec::new() };
+        // (asked before the move: the mark beside the copies goes once they are away)
+        let only_copy = kind == Transfer::Move && crate::archive_view::of_a_waiting_cut(&sources);
         // our engine (conflicts asked in one list); Windows' engine when it is turned off
         // (a phone's folder or an FTP server on either side: only Windows' engine reaches them; so does the drag of a remote
         // client that waits for Windows' engine to tell it where its empty stand-in folder was dropped)
@@ -1501,7 +1535,7 @@ fn transfer_now(
         let (copied, went) = crate::undo::only_copied(pairs, &copies);
         if let Some(job) = replay {
             job.ended(went, copied, crate::undo::End::of(&r, &t));
-        } else {
+        } else if !only_copy {
             for op in crate::undo::of_transfer(kind, went, copied) {
                 if let crate::undo::UndoOp::Transferred { pairs, .. } = &op {
                     *marker.lock().unwrap() = pairs.first().map(|(_, made)| made.clone());
@@ -2961,8 +2995,7 @@ pub fn render_button(ops: &Entity<Ops>, anchored: bool, p: &Palette, cx: &App) -
     // the ring around the icon: the overall progress, a turning arc before the first report, the failed look in red
     let animate = crate::settings::animations();
     let ring_color = if unseen { p.danger } else { p.accent };
-    div()
-        .id("status-center")
+    rf_ui::a11y::toggle_button(div().id("status-center"), t!("Durum Merkezi"), open)
         // no tooltip while the flyout is open: it would sit on top of the flyout
         .when(!open, |d| d.tooltip(|_, cx| rf_ui::tooltip::label(t!("Durum Merkezi"), cx)))
         .relative()
@@ -3101,8 +3134,7 @@ pub fn render_flyout(ops: &Entity<Ops>, p: &Palette, top: Pixels, cx: &App) -> O
                             .items_center()
                             .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child(t!("Durum Merkezi")))
                             .child(
-                                div()
-                                    .id("sc-clear")
+                                rf_ui::a11y::button(div().id("sc-clear"), t!("Tamamlananları temizle")).aria_disabled(!any_finished)
                                     .px_2()
                                     .py_1()
                                     .rounded(theme::RADIUS_SM)
@@ -3126,9 +3158,9 @@ pub fn render_flyout(ops: &Entity<Ops>, p: &Palette, top: Pixels, cx: &App) -> O
 }
 
 fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyElement {
-    let frac = fraction_of(op.done, op.total, op.bytes.get());
-    let is_paused = op.paused.load(Ordering::Relaxed);
     let running = op.phase == OpPhase::Running;
+    let frac = fraction_of(op.done, op.total, op.bytes.get()).map(|f| if running { f.min(0.99) } else { f });
+    let is_paused = op.paused.load(Ordering::Relaxed);
     let (ops_e, op_id) = (ops.clone(), op.id);
     let (status, color, icon) = match &op.phase {
         OpPhase::Running if is_paused => (t!("Duraklatıldı").to_string(), p.text_secondary, L::Pause),
@@ -3187,6 +3219,10 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
                     let expanded = ops.read(cx).is_expanded(op_id);
                     div()
                         .id(("op-title", op.id as usize))
+                        .when(has_names, {
+                            let title = op.title.clone();
+                            move |d| rf_ui::a11y::toggle_button(d, title, expanded)
+                        })
                         .text_sm()
                         .when(!expanded, |d| d.line_clamp(2).text_ellipsis())
                         .when(has_names, |d| d.cursor_pointer())
@@ -3233,8 +3269,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
                         }))
                         .children(op.action.as_ref().filter(|_| !running || op.live).map(|(label, run)| {
                             let run = run.clone();
-                            div()
-                                .id(("op-act", op.id as usize))
+                            rf_ui::a11y::button(div().id(("op-act", op.id as usize)), label.clone())
                                 .flex_shrink_0()
                                 .h(px(24.))
                                 .flex()
@@ -3252,8 +3287,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
         )
         .when(running && !op.cloud_transfer, |d| {
             d.child(
-                div()
-                    .id(("op-pause", op.id as usize))
+                rf_ui::a11y::button(div().id(("op-pause", op.id as usize)), if is_paused { t!("Devam et") } else { t!("Duraklat") })
                     .size(px(24.))
                     .flex_shrink_0()
                     .flex()
@@ -3271,8 +3305,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
             )
         })
         .child(
-            div()
-                .id(("op-x", op.id as usize))
+            rf_ui::a11y::button(div().id(("op-x", op.id as usize)), if running { t!("İptal") } else { t!("Kapat") })
                 .size(px(24.))
                 .flex_shrink_0()
                 .flex()
@@ -3357,6 +3390,34 @@ fn fmt_duration_with(secs: f32, (sec, min, hour): (&str, &str, &str)) -> String 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_preview_lets_go_before_each_try_of_an_item_in_use() {
+        use std::cell::Cell;
+        let once = std::sync::atomic::AtomicBool::new(false);
+        let (lets, asks) = (Cell::new(0), Cell::new(0));
+        let shown = Cell::new(true);
+        let run = |answer: bool| {
+            super::ask_after_letting_go(
+                &once,
+                || {
+                    lets.set(lets.get() + 1);
+                    shown.replace(false)
+                },
+                || {
+                    asks.set(asks.get() + 1);
+                    answer
+                },
+            )
+        };
+        // the pane held it: tried again with no question
+        assert!(run(false) && asks.get() == 0);
+        // shown again: asked (only one silent try a job), and let go again before the try
+        shown.set(true);
+        assert!(run(true) && asks.get() == 1 && lets.get() == 3);
+        // skipped: nothing more
+        assert!(!run(false) && asks.get() == 2 && lets.get() == 4);
+    }
+
     #[test]
     fn a_partial_move_keeps_the_tags_of_the_folder_and_the_skipped_file() {
         let dir = std::env::temp_dir().join(format!("rf-move-tags-{}", std::process::id()));
@@ -3537,6 +3598,9 @@ mod tests {
         assert_eq!(g.failed, Some((1, "access denied".into())));
         let g = glance_of(&ops[..3]);
         assert_eq!(g.running, Some(("move".into(), Some(25))));
+        // a running operation still flushing data must not claim 100% (issue 1408)
+        let flushing = [op(10, "copy", OpPhase::Running, 4, 4)];
+        assert_eq!(glance_of(&flushing).running, Some(("copy".into(), Some(99))));
         // a download is one item until it ends: its bytes say how far it is
         assert_eq!(super::percent_of(0, 1, (170, 309)), Some(55));
         assert_eq!(super::percent_of(1, 4, (0, 0)), Some(25), "no bytes counted: by the items");
@@ -3546,8 +3610,8 @@ mod tests {
         // the newest failure wins, and a finished operation is not "running"
         let ops = [op(1, "a", OpPhase::Failed("x".into()), 0, 1), op(2, "b", OpPhase::Failed("y".into()), 0, 1), op(3, "c", OpPhase::Cancelled, 0, 1)];
         assert_eq!(glance_of(&ops), Glance { running: None, failed: Some((2, "y".into())) });
-        // done past total does not exceed 100
-        assert_eq!(glance_of(&[op(1, "z", OpPhase::Running, 9, 4)]).running, Some(("z".into(), Some(100))));
+        // done past total stays at 99 while still running (issue 1408)
+        assert_eq!(glance_of(&[op(1, "z", OpPhase::Running, 9, 4)]).running, Some(("z".into(), Some(99))));
     }
 
     #[test]
@@ -4247,8 +4311,7 @@ fn panel(ops: &Entity<Ops>, p: &Palette, cx: &App) -> Div {
                 .items_center()
                 .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child(t!("Durum Merkezi")))
                 .child(
-                    div()
-                        .id("sc-clear")
+                    rf_ui::a11y::button(div().id("sc-clear"), t!("Tamamlananları temizle")).aria_disabled(!any_finished)
                         .px_2()
                         .py_1()
                         .rounded(theme::RADIUS_SM)
@@ -4304,8 +4367,7 @@ fn update_row(p: &Palette) -> Option<AnyElement> {
                     )
                     .when(ready, |d| {
                         d.child(
-                            div()
-                                .id("sc-update-restart")
+                            rf_ui::a11y::button(div().id("sc-update-restart"), if store { t!("Microsoft Store'da aç") } else { t!("Yeniden başlat") })
                                 .px_3()
                                 .py_1()
                                 .rounded(theme::RADIUS_SM)
@@ -4385,8 +4447,7 @@ pub fn update_toast(p: &Palette, picker: bool, dismissed: Option<&str>) -> Optio
                             .child(div().text_xs().text_color(p.text_secondary).child(line)),
                     )
                     .child(
-                        div()
-                            .id("update-toast-restart")
+                        rf_ui::a11y::button(div().id("update-toast-restart"), t!("Yeniden başlat"))
                             .ml_2()
                             .px_3()
                             .py_1p5()
@@ -4403,8 +4464,7 @@ pub fn update_toast(p: &Palette, picker: bool, dismissed: Option<&str>) -> Optio
                             }),
                     )
                     .child(
-                        div()
-                            .id("update-toast-later")
+                        rf_ui::a11y::button(div().id("update-toast-later"), t!("Sonra"))
                             .px_3()
                             .py_1p5()
                             .rounded(theme::RADIUS_SM)

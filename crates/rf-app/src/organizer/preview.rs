@@ -142,8 +142,7 @@ fn checkbox_box(on: bool, p: &Palette) -> Div {
 }
 
 fn button(id: &'static str, label: &'static str, primary: bool, enabled: bool, p: &Palette) -> Stateful<Div> {
-    div()
-        .id(id)
+    rf_ui::a11y::button(div().id(id), label)
         .h(px(32.))
         .px_4()
         .flex()
@@ -223,8 +222,7 @@ impl Render for PreviewView {
                     .child(div().text_xs().text_color(p.text_secondary).child(subtitle)),
             )
             .child(
-                div()
-                    .id("pv-close")
+                rf_ui::a11y::button(div().id("pv-close"), t!("Kapat"))
                     .size(px(28.))
                     .flex()
                     .items_center()
@@ -299,8 +297,7 @@ impl Render for PreviewView {
                                     Dest::Move(d) => d.display().to_string(),
                                     Dest::Recycle => String::new(),
                                 };
-                                h_flex()
-                                    .id(("pv-row", i))
+                                rf_ui::a11y::checkbox(h_flex().id(("pv-row", i)), name.clone(), on)
                                     .w_full()
                                     .h(px(44.))
                                     .when(!full.is_empty(), |d| d.tooltip(move |_, cx| rf_ui::tooltip::text(&full, cx)))
@@ -384,8 +381,7 @@ impl Render for PreviewView {
             .child(div().text_sm().text_color(p.text_secondary).child(status))
             .when(total > 1, |d| {
                 d.child(
-                    div()
-                        .id("pv-all")
+                    rf_ui::a11y::button(div().id("pv-all"), if all_on { t!("Hiçbirini seçme") } else { t!("Tümünü seç") })
                         .px_2()
                         .py_1()
                         .rounded(theme::RADIUS_SM)
@@ -411,6 +407,8 @@ impl Render for PreviewView {
             .items_center()
             .justify_center()
             .bg(hsla(0., 0., 0., 0.35))
+            // (not only the left button, as in the rule editor: issue 6794)
+            .occlude()
             .track_focus(&self.focus)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)))

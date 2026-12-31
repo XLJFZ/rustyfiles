@@ -192,6 +192,51 @@ pub fn set_pinned(app: DockApp, pin: bool, cx: &mut App) {
     .detach();
 }
 
+/// The Properties of a pin's shortcut were opened from the dock: when the shortcut is written again in the next minutes, its pins take
+/// the icon it names now (issue 8301: "Change icon" was saved in the shortcut and the dock kept the icon the app was pinned with).
+/// WHY the file is looked at: nothing says when Windows' sheet is applied, and "Apply" may be pressed several times while it is open.
+pub fn follow_link_icon(link: PathBuf, cx: &mut App) {
+    const LOOK: std::time::Duration = std::time::Duration::from_secs(1);
+    const LOOKS: usize = 300;
+    if !link.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("url")) {
+        return;
+    }
+    let written = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    cx.spawn(async move |cx| {
+        let first = link.clone();
+        let mut seen = cx.background_executor().spawn(async move { written(&first) }).await;
+        for _ in 0..LOOKS {
+            cx.background_executor().timer(LOOK).await;
+            let (file, before) = (link.clone(), seen);
+            let (now, done) = cx
+                .background_executor()
+                .spawn(async move {
+                    let now = written(&file);
+                    if now.is_none() || now == before {
+                        return (before, None);
+                    }
+                    let name = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                    let read = file.clone();
+                    let pin = rf_win::sta::call(std::time::Duration::from_secs(5), move || rf_win::dock::pins::pinned_from_shortcut(&read, &name)).flatten();
+                    // (not readable just now, half written or the shell thread is busy: looked at again)
+                    let Some(pin) = pin else { return (before, None) };
+                    (now, Some(apply_with(|f| f.set_link_icon(&file, &pin.icon))))
+                })
+                .await;
+            seen = now;
+            match done {
+                Some(Ok(Changed::Written)) => {
+                    log::info!("dock: a pin took the new icon of its shortcut");
+                    cx.update(reload_islands);
+                }
+                Some(Err(e)) => log::warn!("dock: a pin's new icon cannot be saved: {e:?}"),
+                Some(Ok(Changed::Same)) | None => {}
+            }
+        }
+    })
+    .detach();
+}
+
 /// Gives an app's pin to the dock of one monitor only, pinning the app first when it is not pinned (`dock`: the device name of that
 /// dock's monitor, `None` for the main dock), on a worker thread; the islands read the list again when it is written. Back to every
 /// dock is [`set_pinned`].

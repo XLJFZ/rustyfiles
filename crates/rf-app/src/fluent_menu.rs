@@ -75,6 +75,9 @@ pub enum Item {
         checked: bool,
         run: Run,
         side: Option<Side>,
+        /// The row was a submenu's while the menu was open: the room of its arrow stays empty, so that the hint does not jump to the
+        /// row's end (issue 8518).
+        was_sub: bool,
     },
     Sub {
         /// Shown at the row's end, where an action shows its shortcut ("Shift" on "Show more options" in a short menu).
@@ -112,7 +115,7 @@ impl Half {
 
 impl Item {
     pub fn action(label: impl Into<SharedString>, icon: MenuIcon, run: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        Item::Action { label: label.into(), icon, hint: None, mnemonic: None, enabled: true, checked: false, run: Rc::new(run), side: None }
+        Item::Action { label: label.into(), icon, hint: None, mnemonic: None, enabled: true, checked: false, run: Rc::new(run), side: None, was_sub: false }
     }
     /// The row gets a small button at its leading edge (see [`Side`]); the level makes room for it in every row.
     pub fn side(mut self, icon: L, tip: impl Into<SharedString>, magic: bool, run: impl Fn(&mut Window, &mut App) + 'static) -> Self {
@@ -354,6 +357,33 @@ fn compact_text() -> Pixels {
 const EDGE: f32 = 8.;
 /// Bound the entire wait through merging the shell rows, including Send to (issues 1998, 4146, 4058).
 const SHELL_WAIT: Duration = Duration::from_millis(120);
+/// How much higher Windows' rows made the menu itself the last time, for each kind of menu ([`MenuView::expect_rows`]).
+static ROOM: std::sync::LazyLock<parking_lot::Mutex<LateRows>> = std::sync::LazyLock::new(Default::default);
+
+/// The kind of a menu, and the type of the files it is for (empty where that says nothing: a folder, an empty space).
+type MenuKind = (&'static str, String);
+
+/// The heights behind [`ROOM`].
+///
+/// WHY by file type too (issue 7866, on 1.3.6-beta.3): a video has more of Windows' rows than a picture, so the first menu of an mp4
+/// after one of a jpg kept the picture's room free and had to scroll.
+#[derive(Default)]
+struct LateRows {
+    of_type: BTreeMap<MenuKind, f32>,
+    last: BTreeMap<&'static str, f32>,
+}
+
+impl LateRows {
+    fn remember(&mut self, kind: &MenuKind, h: f32) {
+        self.of_type.insert(kind.clone(), h);
+        self.last.insert(kind.0, h);
+    }
+
+    /// The last height for this type of file, else the last one of the same kind of menu, else nothing.
+    fn expected(&self, kind: &MenuKind) -> f32 {
+        self.of_type.get(kind).or_else(|| self.last.get(kind.0)).copied().unwrap_or(0.)
+    }
+}
 const HOVER_DELAY: Duration = Duration::from_millis(220);
 /// Delay before closing submenus after the pointer leaves every open menu panel (issue 6491).
 const LEAVE_DELAY: Duration = Duration::from_millis(300);
@@ -384,6 +414,10 @@ pub struct MenuView {
     filled: Option<(usize, Instant)>,
     /// Rows held back until their lazy items arrive (`hold_back`): added at the end, after a line, only when something came.
     held: std::collections::HashMap<&'static str, Item>,
+    /// The kind of menu Windows' rows were asked for ([`MenuView::expect_rows`]).
+    kind: Option<MenuKind>,
+    /// The height of the rows just before Windows' rows came.
+    own_h: f32,
     hover_gen: u64,
     leave_gen: u64,
     hover_levels: RefCell<std::collections::HashSet<usize>>,
@@ -421,6 +455,8 @@ struct PopupState {
     late_shell: bool,
     /// Rows can still join the first level: a compact menu keeps its full width for them (`rows_may_join`).
     full_width: bool,
+    /// Height kept free under the rows until Windows' rows come (`room_for_late_rows`).
+    room: f32,
     /// Where the menu was opened, in screen (logical) coordinates.
     anchor: Point<Pixels>,
     /// The display the menu must stay on.
@@ -589,6 +625,8 @@ fn show_ex(
         pending_since: Default::default(),
         filled: None,
         held: Default::default(),
+        kind: None,
+        own_h: 0.,
         hover_gen: 0,
         leave_gen: 0,
         hover_levels: RefCell::new(std::collections::HashSet::new()),
@@ -663,7 +701,10 @@ fn rows_may_join(late_shell: bool, more_held: bool, in_submenu: bool) -> bool {
 /// The row of a submenu that stayed empty, as a row that does `run`: the same name, picture and place.
 fn opens_classic(row: &Item, run: Run) -> Item {
     let Item::Sub { hint, mnemonic, label, icon, .. } = row else { return row.clone() };
-    let item = Item::action(label.clone(), icon.clone(), move |w, cx| run(w, cx)).mnemonic(*mnemonic);
+    let mut item = Item::action(label.clone(), icon.clone(), move |w, cx| run(w, cx)).mnemonic(*mnemonic);
+    if let Item::Action { was_sub, .. } = &mut item {
+        *was_sub = true;
+    }
     match hint {
         Some(h) => item.hint(h.clone()),
         None => item,
@@ -686,9 +727,13 @@ fn present_menu(mut state: HostState, window: &mut Window, cx: &mut App) {
         let wins = state.wins.clone();
         let in_submenu = !cx.global::<crate::settings::Settings>().menu.effective_inline_more();
         view.update(cx, |m, _| {
-            let late_shell = m.first_shell.take().is_some() || m.classic.is_some();
+            let waited = m.first_shell.take().is_some();
+            let late_shell = waited || m.classic.is_some();
             let full_width = rows_may_join(late_shell, m.held.contains_key("more"), in_submenu);
-            m.popup = Some(PopupState { anchor, area, display, wins, late_shell, full_width });
+            let late = m.kind.as_ref().filter(|_| waited).map_or(0., |kind| ROOM.lock().expected(kind));
+            let h = popup_height(&m.root, !m.quick.is_empty(), &liquid::metrics(m.surface.glass()), m.bordered());
+            let room = room_for_late_rows(f32::from(area.bottom()), f32::from(anchor.y), h, late);
+            m.popup = Some(PopupState { anchor, area, display, wins, late_shell, full_width, room });
         });
         state.popup = true;
         cx.set_global(Host(Some(state.clone())));
@@ -1154,6 +1199,13 @@ fn made_with(surface: Popup, background: WindowBackgroundAppearance) -> WindowBa
     if surface.glass() { background } else { surface.background(false) }
 }
 
+/// Whether a level's window is an opaque card that Windows 11 rounds: the popup fill is then painted square under the rounded
+/// card, because the white clear of the opaque window showed in the corners where Windows' rounding and the card's own rounded
+/// edge do not meet (issue 4333).
+fn needs_square_fill(surface: Popup, os_corners: bool) -> bool {
+    surface == Popup::Card && os_corners
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_level(
     view: Entity<MenuView>,
@@ -1192,6 +1244,7 @@ fn open_level(
         ..Default::default()
     };
     let r = cx.open_window_sync(opts, move |w, cx| {
+        rf_win::window::set_title(crate::look::window::hwnd_of(w), &crate::t!("Menü"));
         if made_with(surface, background) != background {
             w.set_background_appearance(background);
         }
@@ -1214,7 +1267,7 @@ fn open_level(
         if !focus {
             rf_win::window::look_active(hwnd);
         }
-        cx.new(|cx| LevelView::new(view, level, surface, dark, passive, w, cx))
+        cx.new(|cx| LevelView::new(view, level, surface, dark, passive, os_corners, w, cx))
     });
     match r {
         Ok(h) => Some(h.into()),
@@ -1234,6 +1287,8 @@ struct LevelView {
     focus: FocusHandle,
     /// The glass behind this level's window, in the liquid look.
     glass: Option<PopupGlass>,
+    /// The popup fill painted square under the rounded card (see [`needs_square_fill`]).
+    square_fill: bool,
     _watch: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
@@ -1245,6 +1300,7 @@ impl LevelView {
         surface: Popup,
         dark: bool,
         passive: bool,
+        os_corners: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1276,7 +1332,8 @@ impl LevelView {
         }
         let glass = surface.glass().then(|| PopupGlass::start(crate::look::window::hwnd_of(window), dark));
         let watch = glass.is_some().then(|| glass_watch::watch(cx, |this: &mut Self| this.glass.as_mut()));
-        Self { menu, level, surface, passive, focus, glass, _watch: watch, _subs: subs }
+        let square_fill = needs_square_fill(surface, os_corners);
+        Self { menu, level, surface, passive, focus, glass, square_fill, _watch: watch, _subs: subs }
     }
 }
 
@@ -1295,9 +1352,10 @@ impl Render for LevelView {
         if self.menu.read(cx).glide_busy(level) {
             window.request_animation_frame();
         }
-        self.surface.panel(div(), p.border)
+        let fill = p.popup_fill(self.surface, self.glass.as_ref());
+        let card = self.surface.panel(div(), p.border)
             .size_full()
-            .bg(p.popup_fill(self.surface, self.glass.as_ref()))
+            .bg(fill)
             .track_focus(&self.focus)
             // (a window of its own, opened without the main window's root: the font chosen in Settings is set here, issue 913)
             .font_family(cx.global::<rf_ui::Theme>().font_family.clone())
@@ -1306,7 +1364,10 @@ impl Render for LevelView {
                 this.menu.update(cx, |m, cx| m.on_key(ev, window, cx));
             }))
             .children(rf_ui::wheel_pan::in_window(window, cx))
-            .children(panel)
+            .children(panel);
+        // The opaque window clears to white, and Windows' rounded window corners and the card's own rounded edge do not quite
+        // meet: without the square fill the white clear showed through along the corners (issue 4333).
+        div().size_full().when(self.square_fill, |d| d.bg(fill)).child(card)
     }
 }
 
@@ -1459,6 +1520,15 @@ fn root_placement(ay: f32, bottom: f32, py: f32, h: f32, shown: Option<(f32, f32
     (y, h.min((bottom - EDGE - y).max(height)))
 }
 
+/// The height a menu of height `h` opened at `py` keeps free for rows that are still coming, `late` high the last time: all of it
+/// when they would not fit under the menu, else nothing.
+///
+/// WHY (issue 7866): the top edge stays when they come (issue 1998). Near the bottom of the screen a menu with Windows' rows in it
+/// then had to scroll whenever Windows took longer than `SHELL_WAIT`, and stood higher with every row in view when it did not.
+fn room_for_late_rows(bottom: f32, py: f32, h: f32, late: f32) -> f32 {
+    if py + h + late > bottom - EDGE { late } else { 0. }
+}
+
 /// Whether the first level's window can be made taller where it stands, in place of a new window over it: the same menu with rows that
 /// came late, the same corner and width. (A new window shows its material a frame or more before its rows.)
 fn grows_in_place(have: &LevelKey, wanted: &LevelKey) -> bool {
@@ -1538,6 +1608,7 @@ impl MenuView {
         // no separator at an end or two in a row: Windows' own rows came in with separators of their own (issue 4351)
         self.root = Rc::new(without_stray_separators(root));
         self.root_gen += 1;
+        self.remember_room();
         // keep an open submenu above the inlined placeholder (e.g. Sort or Group on a slow phone background while "more" arrives at
         // the end, issue 1084), as `set_pending` does when a held-back row joins at the end
         if !keep_open_before_inlined(&self.open, at) {
@@ -1550,6 +1621,24 @@ impl MenuView {
         }
         self.glides.borrow_mut().clear();
         cx.notify();
+    }
+
+    /// Names the kind of menu Windows' rows were asked for. Menus of one kind get about as many rows each time, so the next one that
+    /// opens before its rows are there knows how much room they take. Called before the menu is on the screen.
+    /// `file_type`: the extension of the files it is for, empty where there is none.
+    pub fn expect_rows(&mut self, kind: &'static str, file_type: String) {
+        self.kind = Some((kind, file_type));
+    }
+
+    fn rows_height(&self) -> f32 {
+        let m = liquid::metrics(self.surface.glass());
+        self.root.iter().map(|i| i.height(&m)).sum()
+    }
+
+    fn remember_room(&self) {
+        if let Some(kind) = &self.kind {
+            ROOM.lock().remember(kind, (self.rows_height() - self.own_h).max(0.));
+        }
     }
 
     /// Takes the lazy submenu `key` out of the menu for now: it is added at the end (after a line) when its items arrive and are not
@@ -1565,6 +1654,13 @@ impl MenuView {
     }
 
     pub fn set_pending(&mut self, key: &'static str, p: Pending, cx: &mut Context<Self>) {
+        if key == "more" {
+            self.own_h = self.rows_height();
+            // Windows has answered: from here on the menu is as high as its rows
+            if let Some(pp) = &mut self.popup {
+                pp.room = 0.;
+            }
+        }
         if self.pending_since.remove(key).is_some()
             && let Some(&ix) = self.open.first()
             && matches!(self.root.get(ix), Some(Item::Sub { items: Sub::Pending { key: k, .. }, .. }) if *k == key)
@@ -1612,6 +1708,9 @@ impl MenuView {
                 self.hl = None;
                 self.glides.borrow_mut().clear();
             }
+        }
+        if key == "more" {
+            self.remember_room();
         }
         cx.notify();
     }
@@ -1908,8 +2007,7 @@ impl MenuView {
             let icon = q.icon;
             let tint = (!self.original_icons && self.windows_icons).then(|| explorer_icon_color(icon, p.dark)).flatten();
             row = row.child(
-                div()
-                    .id(("mq", i))
+                rf_ui::a11y::menu_button(div().id(("mq", i)), split_tip(&q.tip).0, q.enabled)
                     .when(explorer_toolbar, |d| d.flex_1())
                     .when(!explorer_toolbar, |d| d.w(px(sized(36.))))
                     .h(px(sized(if crate::settings::compact_menus() { 28. } else { 32. })))
@@ -1999,8 +2097,9 @@ impl MenuView {
                 .items_center()
                 .child(div().h(px(1.)).flex_1().mx(px(m.sep_inset)).bg(p.divider))
                 .into_any_element(),
-            Item::Action { label, icon, hint, enabled, checked, side, .. } => {
+            Item::Action { label, icon, hint, enabled, checked, side, was_sub, .. } => {
                 let enabled = *enabled;
+                let end = if *was_sub { RowEnd::Room } else { RowEnd::Plain };
                 let side = side_col.then(|| side.as_ref().filter(|_| enabled).map(|s| side_button(level, ix, s, p, cx)));
                 let content = if self.surface.glass() {
                     // the tick is in the leading column and the icon keeps its place after it
@@ -2008,7 +2107,7 @@ impl MenuView {
                         label.clone(),
                         icon.clone(),
                         hint.clone(),
-                        false,
+                        end,
                         enabled,
                         liquid::tick_slot(column, *checked),
                         side,
@@ -2022,7 +2121,7 @@ impl MenuView {
                         label.clone(),
                         if *checked { MenuIcon::Lucide(L::Check) } else { icon.clone() },
                         hint.clone(),
-                        false,
+                        end,
                         enabled,
                         liquid::TickSlot::None,
                         side,
@@ -2032,8 +2131,7 @@ impl MenuView {
                         cx,
                     )
                 };
-                div()
-                    .id(("mr", level * 1000 + ix))
+                rf_ui::a11y::menu_item(div().id(("mr", level * 1000 + ix)), label.clone(), enabled, (*checked).then_some(true), None, highlighted)
                     .h(px(m.row_h))
                     .flex_shrink_0()
                     // (the liquid highlight is the capsule behind the rows, not a fill of the row)
@@ -2043,15 +2141,14 @@ impl MenuView {
                             m.hover_row(level, ix, false, cx)
                         }
                     }))
-                    .when(enabled, |d| d.on_click(cx.listener(move |m, _, window, cx| m.activate(level, ix, window, cx))))
+                    .when(enabled, |d| d.on_click(cx.listener(move |m, _, window, cx| m.activate(level, ix, window, cx))).on_a11y_action(accesskit::Action::Click, { let e = cx.entity(); move |_, window, cx| e.update(cx, |m, cx| m.activate(level, ix, window, cx)) }))
                     .child(content)
                     .into_any_element()
             }
             Item::Pair { left, right } => {
                 let half = |k: usize, h: &Half, cx: &mut Context<Self>| {
                     let run = h.run.clone();
-                    h_flex()
-                        .id(("mr-half", (level * 1000 + ix) * 2 + k))
+                    rf_ui::a11y::menu_item(h_flex().id(("mr-half", (level * 1000 + ix) * 2 + k)), h.label.clone(), true, None, None, false)
                         .flex_1()
                         .min_w_0()
                         .h(px(if m.hl_h > 0.0 { m.hl_h } else { m.row_h - 4.0 }))
@@ -2095,8 +2192,7 @@ impl MenuView {
                     .child(r)
                     .into_any_element()
             }
-            Item::Sub { label, icon, hint, .. } => div()
-                .id(("mr", level * 1000 + ix))
+            Item::Sub { label, icon, hint, .. } => rf_ui::a11y::menu_item(div().id(("mr", level * 1000 + ix)), label.clone(), true, None, Some(self.open.get(level) == Some(&ix)), highlighted)
                 .h(px(m.row_h))
                 .flex_shrink_0()
                 .when(!self.surface.glass(), |d| d.rounded(px(4.)).when(highlighted, |d| d.bg(p.menu_hover_fill())))
@@ -2106,11 +2202,14 @@ impl MenuView {
                     }
                 }))
                 .on_click(cx.listener(move |m, _, window, cx| m.activate(level, ix, window, cx)))
+                .on_a11y_action(accesskit::Action::Click, { let e = cx.entity(); move |_, window, cx| e.update(cx, |m, cx| m.activate(level, ix, window, cx)) })
+                // (Expand only opens the submenu: a click on "Compress" or "Extract" runs the command)
+                .on_a11y_action(accesskit::Action::Expand, { let e = cx.entity(); move |_, window, cx| e.update(cx, |m, cx| m.activate_as(level, ix, true, window, cx)) })
                 .child(row_content(
                     label.clone(),
                     icon.clone(),
                     hint.clone(),
-                    true,
+                    RowEnd::Arrow,
                     true,
                     liquid::tick_slot(column, false),
                     side_col.then_some(None),
@@ -2142,7 +2241,7 @@ fn explorer_icon_color(icon: L, dark: bool) -> Option<Hsla> {
 }
 
 fn placeholder(text: &str) -> Item {
-    Item::Action { label: text.to_string().into(), icon: MenuIcon::None, hint: None, mnemonic: None, enabled: false, checked: false, run: Rc::new(|_, _| {}), side: None }
+    Item::Action { label: text.to_string().into(), icon: MenuIcon::None, hint: None, mnemonic: None, enabled: false, checked: false, run: Rc::new(|_, _| {}), side: None, was_sub: false }
 }
 
 /// Every side button as a row of its own, right under its row (Settings › General › "Variants as buttons beside their command" off), in
@@ -2151,14 +2250,14 @@ fn expand_sides(items: Vec<Item>) -> Vec<Item> {
     let mut out = Vec::with_capacity(items.len() + 2);
     for item in items {
         match item {
-            Item::Action { label, icon, hint, mnemonic, enabled, checked, run, side: Some(s) } => {
-                out.push(Item::Action { label, icon, hint, mnemonic, enabled, checked, run, side: None });
-                out.push(Item::Action { label: s.tip, icon: MenuIcon::Lucide(s.icon), hint: s.keys, mnemonic: None, enabled, checked: false, run: s.run, side: None });
+            Item::Action { label, icon, hint, mnemonic, enabled, checked, run, side: Some(s), was_sub } => {
+                out.push(Item::Action { label, icon, hint, mnemonic, enabled, checked, run, side: None, was_sub });
+                out.push(Item::Action { label: s.tip, icon: MenuIcon::Lucide(s.icon), hint: s.keys, mnemonic: None, enabled, checked: false, run: s.run, side: None, was_sub: false });
             }
             // (a pair row's halves are rows of their own too: the right one first, as they stood before)
             Item::Pair { left, right } => {
-                out.push(Item::Action { label: right.label, icon: MenuIcon::Lucide(right.icon), hint: None, mnemonic: None, enabled: true, checked: false, run: right.run, side: None });
-                out.push(Item::Action { label: left.label, icon: MenuIcon::Lucide(left.icon), hint: None, mnemonic: None, enabled: true, checked: false, run: left.run, side: None });
+                out.push(Item::Action { label: right.label, icon: MenuIcon::Lucide(right.icon), hint: None, mnemonic: None, enabled: true, checked: false, run: right.run, side: None, was_sub: false });
+                out.push(Item::Action { label: left.label, icon: MenuIcon::Lucide(left.icon), hint: None, mnemonic: None, enabled: true, checked: false, run: left.run, side: None, was_sub: false });
             }
             Item::Sub { hint, mnemonic, label, icon, items: Sub::Items(inner), click } => {
                 out.push(Item::Sub { hint, mnemonic, label, icon, items: Sub::Items(Rc::new(expand_sides((*inner).clone()))), click })
@@ -2211,8 +2310,7 @@ fn side_button(level: usize, ix: usize, s: &Side, p: &Palette, cx: &mut Context<
         }
         layer.into_any_element()
     });
-    div()
-        .id(("menu-side", id))
+    rf_ui::a11y::menu_button(div().id(("menu-side", id)), s.tip.clone(), true)
         .relative()
         .size(px(SIDE_BUTTON))
         .rounded(px(6.))
@@ -2232,13 +2330,23 @@ fn side_button(level: usize, ix: usize, s: &Side, p: &Palette, cx: &mut Context<
         .into_any_element()
 }
 
+/// What stands at a row's end, after its hint.
+#[derive(Clone, Copy, PartialEq)]
+enum RowEnd {
+    Plain,
+    /// The arrow of a submenu.
+    Arrow,
+    /// The arrow's room, empty.
+    Room,
+}
+
 /// `side`: `None` when the level has no side column, `Some(None)` for a row of such a level without a button of its own.
 #[allow(clippy::too_many_arguments)]
 fn row_content(
     label: SharedString,
     icon: MenuIcon,
     hint: Option<SharedString>,
-    sub: bool,
+    end: RowEnd,
     enabled: bool,
     tick: liquid::TickSlot,
     side: Option<Option<AnyElement>>,
@@ -2288,7 +2396,8 @@ fn row_content(
         .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(label))
         .children(end_side.map(|b| div().flex_shrink_0().flex().items_center().justify_center().child(b)))
         .children(hint.map(|h| div().flex_shrink_0().text_xs().text_color(p.text_secondary).child(h)))
-        .when(sub, |d| d.child(Icon::new(L::ChevronRight).size(px(sized(12.))).text_color(p.text_secondary)))
+        .when(end == RowEnd::Arrow, |d| d.child(Icon::new(L::ChevronRight).size(px(sized(12.))).text_color(p.text_secondary)))
+        .when(end == RowEnd::Room, |d| d.child(div().w(px(sized(12.))).flex_shrink_0()))
         .into_any_element()
 }
 
@@ -2382,7 +2491,8 @@ impl MenuView {
             // a bordered panel's border sits outside its content (the in-window fallback) or inside its window (the
             // popups): only the popups need the extra 2 px, and the in-window menus keep `level_height` (issue 1877)
             let bordered = self.bordered() && self.popup.is_some() && std::env::var_os("RF_INWINDOW_MENU").is_none();
-            let wanted = popup_height(items, quick, &m, bordered);
+            let room = self.popup.as_ref().filter(|_| lv == 0).map_or(0., |pp| pp.room);
+            let wanted = popup_height(items, quick, &m, bordered) + room;
             let mut h = wanted.min(max_h);
             let w = self.level_width(lv);
             let (x, y) = match out.last() {
@@ -2477,8 +2587,7 @@ impl MenuView {
         } else {
             list.into_any_element()
         };
-        v_flex()
-            .id(("menu-level", lv))
+        rf_ui::a11y::menu(v_flex().id(("menu-level", lv)), crate::t!("Menü"))
             .w_full()
             .px(px(m.pad_x))
             .py(px(m.pad_y))
@@ -2514,6 +2623,8 @@ impl Render for MenuView {
             panels.push(
                 Popup::Card.panel(div(), p.border)
                     .id(("menu", lv))
+                    // the rows behind get no hover (or tooltip) from a pointer on the menu
+                    .occlude()
                     .absolute()
                     .left(px(x))
                     .top(px(y))
@@ -2662,7 +2773,7 @@ mod tests {
         assert!(now.selectable());
         let m = liquid::metrics(false);
         assert_eq!(now.height(&m), row.height(&m), "the rows under it stay where they are");
-        assert!(matches!(now, Item::Action { label, hint: Some(hint), .. } if label == "Show more options" && hint == "Shift"));
+        assert!(matches!(now, Item::Action { label, hint: Some(hint), was_sub: true, .. } if label == "Show more options" && hint == "Shift"));
     }
 
     #[test]
@@ -2688,6 +2799,36 @@ mod tests {
         assert_eq!(root_placement(-914., 0., -100., 260., Some((-268., 260.))), (-268., 260.));
         assert_eq!(root_placement(0., 914., 501., 300., Some((501., 90.))), (501., 300.));
         assert_eq!(root_placement(0., 1400., 501., 411., Some((501., 370.))), (501., 411.), "room below: no scroll bar");
+    }
+
+    /// Issue 7866: an mp4 after a jpg.
+    #[test]
+    fn late_rows_are_remembered_for_each_type_of_file() {
+        let of = |t: &str| ("files", t.to_string());
+        let mut rows = super::LateRows::default();
+        assert_eq!(rows.expected(&of("mp4")), 0.);
+        rows.remember(&of("mp4"), 512.);
+        rows.remember(&of("jpg"), 320.);
+        assert_eq!(rows.expected(&of("mp4")), 512., "The picture's menu in between changes nothing");
+        assert_eq!(rows.expected(&of("jpg")), 320.);
+        assert_eq!(rows.expected(&of("txt")), 320., "A type not seen yet: as the last menu of a file");
+        assert_eq!(rows.expected(&("folders", String::new())), 0.);
+    }
+
+    #[test]
+    fn a_menu_near_the_bottom_opens_where_late_rows_fit_without_scrolling() {
+        use super::{room_for_late_rows, root_placement};
+        // The menu of issue 7866: two rows of its own, sixteen of Windows', a click 180 above the bottom of the screen.
+        let (own, late) = (110., 512.);
+        let room = room_for_late_rows(1080., 900., own, late);
+        let (y, height) = root_placement(0., 1080., 900., own + room, None);
+        assert_eq!((y, height), (450., 622.), "It opens higher, with room for them");
+        let with_rows = root_placement(0., 1080., 900., own + late, Some((y, height)));
+        assert_eq!(with_rows, (y, height), "The rows fill that room, and the menu neither moves nor scrolls");
+        assert_eq!(root_placement(0., 1080., 900., own + 96., Some((y, height))), (450., 206.), "With fewer rows it gets shorter and its top stays");
+
+        assert_eq!(room_for_late_rows(1080., 300., own, late), 0., "They fit under a menu opened higher up, which grows as before");
+        assert_eq!(room_for_late_rows(1080., 1000., own, 0.), 0., "No rows came the last time");
     }
 
     #[test]
@@ -2841,6 +2982,19 @@ mod tests {
         assert!(!windows_rounds(Popup::Card, false, 22631));
         assert!(!windows_rounds(Popup::Acrylic, false, 22631));
         assert!(!windows_rounds(Popup::Plain, false, 19045));
+    }
+
+    /// Issue 4333: an opaque card menu (Solid with ClearType text on Windows 11) clears its window to white, and the white showed
+    /// along the corners between Windows' rounded window and the card's own rounded edge. The square fill covers it; a see-through
+    /// card, the square plain menu and the system materials need none.
+    #[test]
+    fn only_the_opaque_card_menu_fills_behind_its_rounded_corners() {
+        use super::needs_square_fill;
+        use rf_ui::look::Popup;
+        assert!(needs_square_fill(Popup::Card, true));
+        assert!(!needs_square_fill(Popup::Card, false));
+        assert!(!needs_square_fill(Popup::Plain, true));
+        assert!(!needs_square_fill(Popup::Acrylic, true));
     }
 
     /// Issue 1877: the opaque panel's `border_1` sits inside its popup window, so a window opened at `level_height`

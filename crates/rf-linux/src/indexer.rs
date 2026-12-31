@@ -16,6 +16,8 @@ pub fn start(_roots: Vec<PathBuf>, _dir: PathBuf) {
     let ready = crate::on_path("baloosearch6") && crate::on_path("timeout");
     STATUS.store(if ready { 1 } else { 2 }, Ordering::Release);
 }
+/// (KDE's index follows the drives itself)
+pub fn drives_arrived(_letters: &[char], _roots: Vec<PathBuf>, _dir: &Path) {}
 pub fn stop() { STATUS.store(0, Ordering::Release); }
 /// (the index is KDE's: no saved one of ours goes out of date)
 pub fn forget_made_otherwise(_dir: &Path, _left_out: &[String]) {}

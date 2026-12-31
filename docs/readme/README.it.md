@@ -90,6 +90,7 @@
 > non sono miei, e il download offerto da rustyfiles.org non era il nostro file. Nessuno di rustyfiles ti chiederà mai di incollare un comando
 > in PowerShell o nella finestra Esegui per installarlo o ripararlo: un commento o un messaggio che lo fa è malware. GitHub mostra lo SHA-256
 > di ogni file di una versione accanto al file, e le note di ogni versione terminano con le analisi di VirusTotal.
+> rustyfiles non ha gruppi né canali su Telegram: chi offre lì una "beta" non siamo noi. Fuori da GitHub ci trovi su [Discord](https://discord.gg/rustyfiles), [X](https://x.com/rustyfilesapp), [Reddit](https://www.reddit.com/r/rustyfilesapp/) e [YouTube](https://www.youtube.com/@rustyfilesapp).
 
 <p align="center">
   <a href="https://trendshift.io/repositories/346358?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-346358"><img alt="rustyfiles su Trendshift: repository del giorno" src="https://trendshift.io/api/badge/trendshift/repositories/346358/daily" width="250" height="55"></a>
@@ -467,7 +468,7 @@ se qualcosa va storto, e la disinstallazione rimette tutto com'era.
   <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, con il pulsante del centro di controllo o con `rustyfiles --snip`; la sua
   notifica può copiare il testo presente nell'immagine, letto dall'OCR di Windows.
 - **HyperMouse** (disattivato per impostazione predefinita): il movimento del puntatore ha una scia sfocata, e il puntatore
-  si ingrandisce quando agiti il mouse.
+  si ingrandisce quando agiti il mouse. La sfocatura di movimento è ispirata a un'idea di [zox](https://github.com/Tcpzox).
 - **Luminosità per ogni monitor.** Windows ha un cursore solo per lo schermo di un portatile; il centro di controllo
   del Dock ne ha uno per ogni monitor. I monitor esterni vengono regolati tramite DDC/CI, che quasi tutti i
   monitor da scrivania degli ultimi quindici anni supportano via DisplayPort, HDMI e DVI. Se un monitor non
@@ -682,6 +683,7 @@ beta sullo stesso nucleo, e un porting per Linux sta crescendo sul ramo main. Se
 ## Presente in
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/), come alternativa a Esplora file
+- [TechSpot Downloads](https://www.techspot.com/downloads/7958-rustyfiles.html)
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity), nella sezione Productivity
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager), nella sezione File manager
 - [Scoop](https://scoop.sh), dal suo bucket (vedi [Installazione](#installazione))

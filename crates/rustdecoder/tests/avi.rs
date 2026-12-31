@@ -118,6 +118,30 @@ fn h264_mp3_with_b_frames() {
     check_clip("a_h264_mp3_b.avi", H264_B, &["-c:a", "libmp3lame", "-b:a", "128k"], |c| matches!(c, Codec::Mp3), (48000, 1), true);
 }
 
+/// A recorder that drops a frame writes an empty chunk for it, and an AVI made of a video without a steady frame rate has them too.
+#[test]
+fn h264_with_dropped_frames_keeps_its_time() {
+    if !have_ffmpeg() {
+        eprintln!("skipped: ffmpeg not found");
+        return;
+    }
+    // (nothing new for a second, one second in)
+    for (name, video) in [("a_h264_gap.avi", H264), ("a_h264_gap_b.avi", H264_B)] {
+        let clip = make_av(name, &[video, &["-vf", "select=not(between(n\\,30\\,59))", "-fps_mode", "vfr"]].concat(), &["-c:a", "pcm_s16le"], &[]);
+        let movie = open(&clip);
+        let v = movie.video().unwrap();
+        assert_eq!(v.samples.len(), 60, "{name}");
+        assert!(v.samples.iter().all(|s| s.dts <= s.pts), "{name}: {:?}", v.samples);
+        let mut shown: Vec<f64> = v.samples.iter().map(|s| v.seconds(s.pts)).collect();
+        shown.sort_by(f64::total_cmp);
+        assert_eq!(shown[0], 0.0, "{name}");
+        assert!((shown[59] - 89.0 / 30.0).abs() < 0.001, "{name}: the last picture at {}", shown[59]);
+        let steps: Vec<f64> = shown.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(steps.iter().filter(|&&s| (s - 1.0 / 30.0).abs() < 0.001).count(), 58, "{name}: {steps:?}");
+        assert!(steps.iter().any(|&s| (s - 31.0 / 30.0).abs() < 0.001), "{name}: {steps:?}");
+    }
+}
+
 /// 8-bit sound is unsigned in AVI, Matroska and QuickTime's `raw `, and signed in `sowt` and `twos`: taken for the other, it is noise.
 #[test]
 fn pcm_8_bit_sounds_as_in_ffmpeg() {

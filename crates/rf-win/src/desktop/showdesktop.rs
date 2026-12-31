@@ -6,7 +6,7 @@
 //! against the user's windows.
 
 use rf_core::desktop::cover::Hwnd;
-use rf_core::desktop::cover::showdesktop::{Action, Now, State, Win};
+use rf_core::desktop::cover::showdesktop::{Action, Kind, Now, State, Win, is_candidate};
 
 /// What the driver needs of the system.
 pub trait WindowOps {
@@ -31,11 +31,14 @@ pub trait WindowOps {
 pub struct Driver<O: WindowOps> {
     pub ops: O,
     state: State,
+    /// The remembered batch was minimized by Explorer's Minimize All, so its undo is the restore. A batch we minimized
+    /// ourselves is restored by us: Explorer's undo would undo someone else's minimize instead.
+    explorer_batch: bool,
 }
 
 impl<O: WindowOps> Driver<O> {
     pub fn new(ops: O) -> Driver<O> {
-        Driver { ops, state: State::default() }
+        Driver { ops, state: State::default(), explorer_batch: false }
     }
 
     /// Something we minimized has not been brought back.
@@ -73,20 +76,74 @@ impl<O: WindowOps> Driver<O> {
         }
     }
 
-    /// Win+D.
+    /// Win+D and the dock's Show desktop strip over our own cover.
     pub fn toggle_show_desktop(&mut self) {
         let z = self.ops.z_order();
         let now = self.ops.now(self.state.remembered());
         let action = self.state.toggle_show_desktop(&z, &now);
+        self.explorer_batch = false;
+        self.run(action);
+        self.settled();
+    }
+
+    /// The same toggle decided from the screen, for Explorer's desktop: the caller carries the action out with Explorer's
+    /// Minimize All / Undo Minimize All, which are not toggles, so a stale flag inside Explorer cannot invert the click.
+    /// The state here remembers the batch, so the restore happens only when nothing changed since our minimize. The second
+    /// value says whether Explorer's Minimize All can carry a minimize out: it leaves a window without a minimize box up
+    /// (the game launcher of issue 1811), so when such a window is up and the click minimizes, we carry it out ourselves,
+    /// as over our own cover, and restore the batch ourselves too. Such a window over an Explorer batch that is already
+    /// down does not block the restore click.
+    pub fn decide_toggle_show_desktop(&mut self) -> (Action, bool) {
+        let z = self.ops.z_order();
+        let now = self.ops.now(self.state.remembered());
+        let minimizable_up = z.iter().any(|w| is_candidate(w, Kind::MinimizeAll));
+        let without_box_up = z.iter().any(|w| is_candidate(w, Kind::ShowDesktop) && !w.minimizable);
+        let ours = without_box_up && (minimizable_up || self.state.remembered().is_empty());
+        let action = if ours {
+            self.state.toggle_show_desktop(&z, &now)
+        } else {
+            self.state.toggle_show_desktop_minimizable_only(&z, &now)
+        };
+        if let Action::Minimize { windows, .. } = &action {
+            if !windows.is_empty() {
+                // a fresh batch is Explorer's to undo; windows added to a batch that is already down are a second Minimize
+                // All inside Explorer, whose undo may bring back only those, so the whole list is restored by us instead
+                self.explorer_batch = !ours && self.state.remembered() == windows.as_slice();
+            }
+        }
+        (action, !ours)
+    }
+
+    /// Whether the remembered batch is Explorer's to undo. Peeked, not taken: the minimize click must leave it standing
+    /// for the restore click, which clears it with [`Driver::clear_explorer_batch`] once the undo is asked for.
+    pub fn explorer_batch(&self) -> bool {
+        self.explorer_batch
+    }
+
+    /// The batch is no longer Explorer's to undo: it was restored, or we carried the action out ourselves.
+    pub fn clear_explorer_batch(&mut self) {
+        self.explorer_batch = false;
+    }
+
+    /// Carries an action out ourselves, when Explorer did not answer.
+    pub fn apply(&mut self, action: Action) {
         self.run(action);
         self.settled();
     }
 
     /// Win+M.
     pub fn minimize_all(&mut self) {
+        self.explorer_batch = false;
         let z = self.ops.z_order();
         let action = self.state.minimize_all(&z);
         self.run(action);
+        self.settled();
+    }
+
+    /// Explorer carried the minimize out, so the driver did not: wait for it to settle, then tell the rules which
+    /// windows did not go (issue 7448), or the next click would take a stayed window for one brought back by hand.
+    pub fn settled_after_explorer(&mut self, windows: &[Hwnd]) {
+        self.ops.wait_for(windows, true);
         self.settled();
     }
 
@@ -98,6 +155,7 @@ impl<O: WindowOps> Driver<O> {
 
     /// Shift+Win+M.
     pub fn undo_minimize_all(&mut self) {
+        self.explorer_batch = false;
         let now = self.ops.now(self.state.remembered());
         let action = self.state.undo(&now);
         self.run(action);
@@ -114,16 +172,36 @@ pub fn explorer_running() -> bool {
     mode::detect() == mode::ShellMode::Beside
 }
 
-/// Explorer's own Show Desktop (what Win+D does there): every program goes, including those with no minimize box, whose window the
-/// desktop is put above. Done again, it brings them back. Only with Explorer as the shell; call from a thread of its own (COM).
-pub fn explorer_toggle_desktop() -> windows::core::Result<()> {
+/// Explorer's own Minimize All: every program with a minimize box goes, and it is not a toggle, so it can never bring
+/// windows back instead. Over Explorer's desktop the toggle is decided from the screen (see
+/// [`Driver::decide_toggle_show_desktop`]) and carried out with this and its undo, instead of Explorer's ToggleDesktop,
+/// whose remembered state goes stale. Only with Explorer as the shell; call from a thread of its own (COM).
+pub fn explorer_minimize_all() -> windows::core::Result<()> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
-    use windows::Win32::UI::Shell::{IShellDispatch4, Shell};
+    use windows::Win32::UI::Shell::{IShellDispatch, Shell};
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let shell: IShellDispatch4 = CoCreateInstance(&Shell, None, CLSCTX_INPROC_SERVER)?;
-        shell.ToggleDesktop()
+        let shell: IShellDispatch = CoCreateInstance(&Shell, None, CLSCTX_INPROC_SERVER)?;
+        shell.MinimizeAll()
     }
+}
+
+/// The undo of Explorer's Minimize All, for the toggle's restore click. Only ever called when our own last click did the
+/// minimizing and nothing changed since, so it cannot undo a minimize of someone else's.
+pub fn explorer_undo_minimize_all() -> windows::core::Result<()> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
+    use windows::Win32::UI::Shell::{IShellDispatch, Shell};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let shell: IShellDispatch = CoCreateInstance(&Shell, None, CLSCTX_INPROC_SERVER)?;
+        shell.UndoMinimizeALL()
+    }
+}
+
+/// Whether a window stays out of Show Desktop and Minimize All as our own shell or dock window.
+/// Main file manager windows still minimize even when they share the worker's process.
+fn is_own_non_file_manager(same_process: bool, is_cover: bool, is_file_manager: bool) -> bool {
+    (same_process && !is_file_manager) || is_cover
 }
 
 /// The real system. COMPILED, NEVER RUN: it would minimize and restore the user's windows.
@@ -159,7 +237,9 @@ impl WindowOps for SystemOps {
                     tool_window: !app && (ex & WS_EX_TOOLWINDOW.0 != 0 || owned),
                     minimizable: style & WS_MINIMIZEBOX.0 != 0,
                     minimized: unsafe { IsIconic(w) }.as_bool(),
-                    ours: pid == own_pid || super::cover::is_cover(h),
+                    // Main file manager windows can share the Show Desktop worker's process (Role::Main),
+                    // so only desktop covers and other windows of this process stay excluded (#7753).
+                    ours: is_own_non_file_manager(pid == own_pid, super::cover::is_cover(h), crate::window::is_file_manager(h)),
                     shell: crate::dock::fullscreen::is_shell_class(&class),
                     // (the same measure as the Dock's running apps and Alt+Tab use, see `switcher::rules::is_speck`)
                     speck: crate::window::rect(h).is_some_and(|(r, _)| crate::switcher::rules::is_speck(r[2] - r[0], r[3] - r[1])),
@@ -228,22 +308,35 @@ impl WindowOps for SystemOps {
     }
 }
 
-/// Puts `top_to_bottom` in that order, each right under the one before it, and activates the first. Windows that are gone or hung
-/// are passed over (`SWP_ASYNCWINDOWPOS`: a window that does not answer holds nothing up).
+/// Puts `top_to_bottom` in that order and activates the first. Windows that are gone or hung are passed over
+/// (`SWP_ASYNCWINDOWPOS`: a window that does not answer holds nothing up).
 pub fn order_now(top_to_bottom: &[Hwnd]) {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        HWND_TOP, IsWindow, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SetForegroundWindow};
     let hwnds: Vec<HWND> = top_to_bottom.iter().map(|&h| HWND(h as *mut _)).filter(|&h| unsafe { IsWindow(Some(h)) }.as_bool()).collect();
     let Some(&top) = hwnds.first() else { return };
+    stack(&hwnds);
+    let _ = unsafe { SetForegroundWindow(top) };
+}
+
+/// Puts the windows under one another, the always-on-top ones and the others each among themselves.
+///
+/// WHY APART (issue 8032): Windows changes a window that is placed next to one of the other kind. A normal window right under an
+/// always-on-top one, with another such window (the Dock) further down, becomes always-on-top itself and stays so until its program
+/// is started again; an always-on-top one placed under a normal one stops being it. `HWND_TOP` keeps each in its own kind.
+fn stack(top_to_bottom: &[windows::Win32::Foundation::HWND]) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOP, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, WS_EX_TOPMOST,
+    };
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-    unsafe {
-        let _ = SetWindowPos(top, Some(HWND_TOP), 0, 0, 0, 0, flags);
-        for pair in hwnds.windows(2) {
-            let _ = SetWindowPos(pair[1], Some(pair[0]), 0, 0, 0, 0, flags);
+    let (above, normal): (Vec<_>, Vec<_>) =
+        top_to_bottom.iter().partition(|&&h| unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0);
+    for kind in [above, normal] {
+        let mut under = HWND_TOP;
+        for h in kind {
+            let _ = unsafe { SetWindowPos(h, Some(under), 0, 0, 0, 0, flags) };
+            under = h;
         }
-        let _ = SetForegroundWindow(top);
     }
 }
 
@@ -275,6 +368,27 @@ mod tests {
         SystemOps.wait_for(&[h], true);
         assert!(started.elapsed() < std::time::Duration::from_millis(500), "nobody waits for it to be minimized");
         let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
+    /// Issue 8032: a game window beside an always-on-top one came back always-on-top itself.
+    #[test]
+    fn a_window_keeps_its_kind_when_the_order_is_set() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GetWindowLongPtrW, WINDOW_EX_STYLE, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
+        };
+        // (never shown: made without WS_VISIBLE)
+        let made = |ex: WINDOW_EX_STYLE| {
+            unsafe { CreateWindowExW(ex, windows::core::w!("STATIC"), None, WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, None, None, None, None) }.expect("a window")
+        };
+        let is_topmost = |h| unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
+        // the Dock's stand-in: an always-on-top window that is not in the list and stands below `above`
+        let dock = made(WS_EX_TOPMOST);
+        let (above, normal, below, last) = (made(WS_EX_TOPMOST), made(WINDOW_EX_STYLE(0)), made(WS_EX_TOPMOST), made(WINDOW_EX_STYLE(0)));
+        stack(&[above, normal, below, last]);
+        assert_eq!([above, normal, below, last].map(is_topmost), [true, false, true, false]);
+        for h in [dock, above, normal, below, last] {
+            let _ = unsafe { DestroyWindow(h) };
+        }
     }
 
     /// A fake desktop: windows with a state, and a log of what was done to them.
@@ -370,6 +484,22 @@ mod tests {
     }
 
     #[test]
+    fn a_new_window_up_means_minimize_not_restore() {
+        let mut d = Driver::new(Fake::new(&[10, 20]));
+        d.toggle_show_desktop();
+        assert_eq!(d.ops.log(), ["min 10", "min 20", "desktop up"]);
+        // a new window appeared while the desktop was showing: the click puts it away, it does not restore the others
+        d.ops.z.borrow_mut().insert(0, Win { hwnd: 30, visible: true, cloaked: false, tool_window: false, minimizable: true, minimized: false, ours: false, shell: false, speck: false });
+        d.toggle_show_desktop();
+        assert_eq!(d.ops.log()[3..], ["min 30", "desktop up"]);
+        assert!(d.ops.z_order().iter().all(|w| w.minimized));
+        // nothing up now and the batch unchanged: the next click brings them all back
+        d.toggle_show_desktop();
+        assert!(d.ops.z_order().iter().all(|w| !w.minimized));
+        assert!(!d.showing());
+    }
+
+    #[test]
     fn minimize_all_leaves_the_desktop_alone_and_its_undo_restores() {
         let mut d = Driver::new(Fake::new(&[1, 2]));
         d.minimize_all();
@@ -397,6 +527,91 @@ mod tests {
         let mut d = Driver::new(f);
         d.minimize_all();
         assert_eq!(d.ops.log(), ["min 1"]);
+    }
+
+    #[test]
+    fn main_file_manager_window_is_not_excluded_from_show_desktop() {
+        assert!(!is_own_non_file_manager(true, false, true), "a main file manager window in the same process should minimize");
+        assert!(is_own_non_file_manager(true, true, true), "a desktop cover should stay excluded");
+        assert!(is_own_non_file_manager(true, false, false), "other windows in the same process should stay excluded");
+        assert!(is_own_non_file_manager(false, true, false), "desktop covers in another process should stay excluded");
+        assert!(!is_own_non_file_manager(false, false, false), "another app's window should minimize");
+        assert!(!is_own_non_file_manager(false, false, true), "a main file manager window in another process should minimize");
+    }
+
+    #[test]
+    fn an_explorer_batch_stays_explorers_until_the_restore_click() {
+        let mut d = Driver::new(Fake::new(&[10, 20]));
+        // the minimize click over Explorer's desktop: decided here, carried out by Explorer, so the flag stands
+        let (action, by_explorer) = d.decide_toggle_show_desktop();
+        assert!(matches!(action, Action::Minimize { ref windows, .. } if windows == &[10, 20]));
+        assert!(by_explorer);
+        assert!(d.explorer_batch(), "peeking on the minimize click must not clear the flag");
+        d.ops.set(10, |w| w.minimized = true);
+        d.ops.set(20, |w| w.minimized = true);
+        // the restore click still sees whose batch it is, and clears it once the undo is asked for
+        let (action, _) = d.decide_toggle_show_desktop();
+        assert!(matches!(action, Action::Restore { ref windows, .. } if windows == &[20, 10]));
+        assert!(d.explorer_batch());
+        d.clear_explorer_batch();
+        assert!(!d.explorer_batch());
+    }
+
+    #[test]
+    fn a_window_added_to_an_explorer_batch_is_restored_with_the_whole_list_by_us() {
+        let mut d = Driver::new(Fake::new(&[10, 20]));
+        let _ = d.decide_toggle_show_desktop();
+        d.ops.set(10, |w| w.minimized = true);
+        d.ops.set(20, |w| w.minimized = true);
+        // a new window appeared over the shown desktop: the click puts it away with the batch, but a second Minimize All
+        // inside Explorer would make its undo bring back only that one, so the batch stops being Explorer's to undo
+        d.ops.z.borrow_mut().insert(0, Win { hwnd: 30, visible: true, cloaked: false, tool_window: false, minimizable: true, minimized: false, ours: false, shell: false, speck: false });
+        let (action, by_explorer) = d.decide_toggle_show_desktop();
+        assert!(matches!(action, Action::Minimize { ref windows, .. } if windows == &[30]));
+        assert!(by_explorer);
+        assert!(!d.explorer_batch());
+        d.ops.set(30, |w| w.minimized = true);
+        let (action, _) = d.decide_toggle_show_desktop();
+        assert!(matches!(action, Action::Restore { ref windows, .. } if windows == &[20, 10, 30]));
+        assert!(!d.explorer_batch(), "the restore is ours, over the whole list");
+    }
+
+    #[test]
+    fn over_explorer_a_window_without_a_minimize_box_is_put_away_by_us() {
+        // the game launcher of issue 1811 as the only window up: Explorer's Minimize All would leave it and the click
+        // would do nothing, so the minimize and its restore are ours, as over our own cover
+        let f = Fake::new(&[99]);
+        f.set(99, |w| w.minimizable = false);
+        let mut d = Driver::new(f);
+        let (action, by_explorer) = d.decide_toggle_show_desktop();
+        assert!(matches!(action, Action::Minimize { ref windows, .. } if windows == &[99]));
+        assert!(!by_explorer);
+        assert!(!d.explorer_batch());
+        d.apply(action);
+        assert_eq!(d.ops.log(), ["min 99", "desktop up"]);
+        d.toggle_show_desktop();
+        assert_eq!(d.ops.log()[2..], ["desktop down", "restore 99", "order [99]"]);
+        // beside ordinary windows the same: the whole click is ours, so nothing is left up
+        let f = Fake::new(&[10, 99]);
+        f.set(99, |w| w.minimizable = false);
+        let mut d = Driver::new(f);
+        let (action, by_explorer) = d.decide_toggle_show_desktop();
+        assert!(matches!(action, Action::Minimize { ref windows, .. } if windows == &[10, 99]));
+        assert!(!by_explorer);
+        assert!(!d.explorer_batch());
+    }
+
+    #[test]
+    fn a_window_without_a_minimize_box_over_an_explorer_batch_does_not_block_the_restore() {
+        let mut d = Driver::new(Fake::new(&[10, 20]));
+        let _ = d.decide_toggle_show_desktop();
+        d.ops.set(10, |w| w.minimized = true);
+        d.ops.set(20, |w| w.minimized = true);
+        // the launcher appeared over the shown desktop: the click is still the restore, and it is Explorer's undo
+        d.ops.z.borrow_mut().insert(0, Win { hwnd: 99, visible: true, cloaked: false, tool_window: false, minimizable: false, minimized: false, ours: false, shell: false, speck: false });
+        let (action, _) = d.decide_toggle_show_desktop();
+        assert!(matches!(action, Action::Restore { ref windows, .. } if windows == &[20, 10]));
+        assert!(d.explorer_batch());
     }
 
     #[test]

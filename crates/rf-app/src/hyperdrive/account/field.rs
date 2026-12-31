@@ -34,7 +34,7 @@ impl Render for Field {
                 .text_sm().text_color(p.text_secondary).child(q.help.clone()));
         }
         if self.guide {
-            form = form.child(div().id("hyperdrive-guide").cursor_pointer().text_sm().text_color(p.accent)
+            form = form.child(rf_ui::a11y::link(div().id("hyperdrive-guide"), t!("rclone'un Google Drive kılavuzunu aç")).cursor_pointer().text_sm().text_color(p.accent)
                 .child(t!("rclone'un Google Drive kılavuzunu aç"))
                 .on_click(|_, _, cx| {
                     cx.background_spawn(async {

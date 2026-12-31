@@ -1004,9 +1004,15 @@ impl Render for MenuView {
                         None if !code.is_empty() => div().text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).child(code).into_any_element(),
                         None => Icon::new(L::Keyboard).size(icon::LG).text_color(text).into_any_element(),
                     };
-                    h_flex()
-                        .id(SharedString::from(format!("island-menu-{row:?}")))
-                        .relative()
+                    rf_ui::a11y::menu_item(
+                        h_flex().id(SharedString::from(format!("island-menu-{row:?}"))),
+                        if lang.is_empty() { name.clone() } else if name.is_empty() { lang.clone() } else { format!("{lang} {name}") },
+                        true,
+                        Some(active),
+                        None,
+                        self.hot == Some(row),
+                    )
+                    .relative()
                         .h(px(METHOD_H))
                         .flex_shrink_0()
                         .px(px(12.))
@@ -1023,8 +1029,7 @@ impl Render for MenuView {
                         .into_any_element()
                 }
                 // (the foot of the list: the settings, as plain text, as Windows' own)
-                Item::Row(row @ Row::MoreKeyboard) => h_flex()
-                    .id(SharedString::from(format!("island-menu-{row:?}")))
+                Item::Row(row @ Row::MoreKeyboard) => rf_ui::a11y::menu_item(h_flex().id(SharedString::from(format!("island-menu-{row:?}"))), label(row).1, true, None, None, self.hot == Some(row))
                     .h(px(ROW_H))
                     .flex_shrink_0()
                     .px(px(12.))
@@ -1062,8 +1067,7 @@ impl Render for MenuView {
                         (Some(false), _) | (None, None) => div().size(px(16.)).into_any_element(),
                         (None, Some(g)) => Icon::new(g).size(icon::MD).text_color(text).into_any_element(),
                     };
-                    h_flex()
-                        .id(SharedString::from(format!("island-menu-{row:?}")))
+                    rf_ui::a11y::menu_item(h_flex().id(SharedString::from(format!("island-menu-{row:?}"))), text_of.clone(), true, tick, None, self.hot == Some(row))
                         .h(px(ROW_H))
                         .flex_shrink_0()
                         .px(px(10.))

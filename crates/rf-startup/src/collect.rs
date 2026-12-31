@@ -80,8 +80,8 @@ impl RunningSet {
 
     /// Whether a process runs for `program` (a path): `Yes` by image path, `Maybe` when only a process of that file name whose path
     /// could not be read is there, `No` otherwise. `NotChecked` when the question has no useful answer.
-    pub fn state_of(&self, program: &str, found: bool) -> Running {
-        if !found || program.is_empty() || !running_check_is_meaningful(program) {
+    pub fn state_of(&self, program: &str, args: &str, found: bool) -> Running {
+        if !found || program.is_empty() || !running_check_is_meaningful(program, args) {
             return Running::NotChecked;
         }
         if self.paths.contains(&path_key(program)) {
@@ -222,7 +222,7 @@ fn registry_entry(
         Presence::Missing
     };
     let program = if found { m.files.long_path(&program) } else { program };
-    let running = running.state_of(&program, found);
+    let running = running.state_of(&program, &args, found);
     let runonce = (source.kind() == SourceKind::RunOnce).then(|| runonce::parse_name(name).0);
     StartupEntry {
         source,
@@ -270,7 +270,7 @@ fn folder_entry(m: &Machine, running: &RunningSet, source: Source, ordinal: usiz
     let is_lnk = f.name.to_lowercase().ends_with(".lnk");
     if !is_lnk {
         // any other file is started as it is: an .exe by itself, a .bat or .url through its association
-        e.running = running.state_of(&e.program, true);
+        e.running = running.state_of(&e.program, &e.args, true);
         return e;
     }
     match m.shortcuts.read(&f.path) {
@@ -298,7 +298,7 @@ fn folder_entry(m: &Machine, running: &RunningSet, source: Source, ordinal: usiz
                 e.command = if args.is_empty() { quote_if_needed(&target) } else { format!("{} {}", quote_if_needed(&target), args) };
                 e.expanded = e.command.clone();
                 let target = if there { m.files.long_path(&target) } else { target };
-                e.running = running.state_of(&target, there);
+                e.running = running.state_of(&target, &args, there);
                 e.program = target;
                 e.args = args;
             }
@@ -790,6 +790,31 @@ mod tests {
         for e in &list[1..] {
             assert_eq!((e.program.as_str(), e.presence, e.running), ("", Presence::Missing, Running::NotChecked));
         }
+    }
+
+    #[test]
+    fn a_steam_game_is_not_taken_for_running_because_steam_runs() {
+        let steam = r"C:\Program Files (x86)\Steam\steam.exe";
+        let mut w = World::new(&[steam]);
+        w.reg.put(
+            Hive::CurrentUser,
+            View::Native,
+            RUN,
+            vec![
+                sz("Steam", &format!("\"{steam}\" -silent")),
+                sz("BongoCat", r#""c:\program files (x86)\steam\steam.exe" steam://rungameid/3419430"#),
+            ],
+        );
+        w.folders.user = Some(vec![file("Game.lnk")]);
+        w.shortcuts.by_path.insert(
+            r"C:\Startup\Game.lnk".into(),
+            ShortcutData { target: steam.into(), args: "steam://rungameid/1".into(), working_dir: String::new(), show: 1, run_as_admin: false },
+        );
+        w.processes.0 = vec![steam.into()];
+        let list = w.collect();
+        assert_eq!(list.iter().map(|e| e.running).collect::<Vec<_>>(), vec![Running::Yes, Running::NotChecked, Running::NotChecked]);
+        let plan = super::super::plan::build(&list, &Default::default());
+        assert_eq!(super::super::plan::launched_sources(&list, &plan), vec![Source::RunUser, Source::StartupFolderUser], "both games start, Steam itself does not start twice");
     }
 
     #[test]

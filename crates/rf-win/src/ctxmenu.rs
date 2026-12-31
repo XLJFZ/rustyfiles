@@ -57,6 +57,10 @@ pub struct ExtraItem {
     pub enabled: bool,
 }
 
+/// Folder background commands that Windows also offers under New (issue 7936).
+pub const MENU_NEW_FOLDER: u32 = 5;
+pub const MENU_NEW_TEXT: u32 = 6;
+
 /// A row of a submenu of our own ([`ExtraSub`]).
 #[derive(Debug, Clone)]
 pub enum SubRow {
@@ -83,6 +87,10 @@ pub struct ExtraSub {
     pub label: String,
     pub rows: Vec<SubRow>,
 }
+
+/// A caller-supplied predicate for the shell's visible row labels. The app supplies its own
+/// command-key normalization; rf-win does not know about the app's settings.
+pub type HiddenLabelFilter = dyn Fn(&str) -> bool + Send;
 
 const EXTRA_BASE: u32 = 0x9000;
 
@@ -463,11 +471,12 @@ pub fn show_for_items(
     screen: (i32, i32),
     extended: bool,
     extra: &[ExtraItem],
+    hidden: Option<&HiddenLabelFilter>,
 ) -> anyhow::Result<MenuOutcome> {
     let target = ShellTarget::Items(items.to_vec());
     let watch = crate::menuskip::watch(&target);
     let cm = menu_for_items(owner, items)?;
-    run_menu(owner, &cm, watch, working_dir(&target).as_deref(), items, screen, extended, Place::Items, extra, &[])
+    run_menu(owner, &cm, watch, working_dir(&target).as_deref(), items, screen, extended, Place::Items, extra, &[], hidden)
 }
 
 /// Menu for one item (used by the sidebar).
@@ -477,12 +486,13 @@ pub fn show_for_one(
     screen: (i32, i32),
     extended: bool,
     extra: &[ExtraItem],
+    hidden: Option<&HiddenLabelFilter>,
 ) -> anyhow::Result<MenuOutcome> {
     let target = ShellTarget::One(item.to_path_buf());
     let watch = crate::menuskip::watch(&target);
     let cm = menu_for_one(owner, item)?;
     // no inline rename from the sidebar
-    run_menu(owner, &cm, watch, working_dir(&target).as_deref(), &[item.to_path_buf()], screen, extended, Place::Other, extra, &[])
+    run_menu(owner, &cm, watch, working_dir(&target).as_deref(), &[item.to_path_buf()], screen, extended, Place::Other, extra, &[], hidden)
 }
 
 /// Background (empty space) menu of a folder.
@@ -492,8 +502,9 @@ pub fn show_for_background(
     screen: (i32, i32),
     extended: bool,
     extra: &[ExtraItem],
+    hidden: Option<&HiddenLabelFilter>,
 ) -> anyhow::Result<MenuOutcome> {
-    show_for_background_with(owner, dir, screen, extended, extra, &[])
+    show_for_background_with(owner, dir, screen, extended, extra, &[], hidden)
 }
 
 /// [`show_for_background`] with submenus of our own at the top.
@@ -504,10 +515,11 @@ pub fn show_for_background_with(
     extended: bool,
     extra: &[ExtraItem],
     subs: &[ExtraSub],
+    hidden: Option<&HiddenLabelFilter>,
 ) -> anyhow::Result<MenuOutcome> {
     let watch = crate::menuskip::watch(&ShellTarget::Background(dir.to_path_buf()));
     let (cm, _site) = menu_for_background(owner, dir)?;
-    run_menu(owner, &cm, watch, Some(dir), &[], screen, extended, Place::Other, extra, subs)
+    run_menu(owner, &cm, watch, Some(dir), &[], screen, extended, Place::Other, extra, subs, hidden)
 }
 
 /// The empty desktop's classic menu, with rows and submenus of our own at the top; `dir` is the folder its commands run in.
@@ -518,10 +530,11 @@ pub fn show_for_desktop(
     extended: bool,
     extra: &[ExtraItem],
     subs: &[ExtraSub],
+    hidden: Option<&HiddenLabelFilter>,
 ) -> anyhow::Result<MenuOutcome> {
     let watch = crate::menuskip::watch(&ShellTarget::Desktop(dir.to_path_buf()));
     let (cm, _site) = menu_for_desktop(owner)?;
-    run_menu(owner, &cm, watch, Some(dir), &[], screen, extended, Place::Desktop, extra, subs)
+    run_menu(owner, &cm, watch, Some(dir), &[], screen, extended, Place::Desktop, extra, subs, hidden)
 }
 
 // ---------- the shell menu as data (rendered by the app's own Fluent menu) ----------
@@ -846,36 +859,93 @@ fn needs_state_wait(items: &[ShellItem]) -> bool {
     })
 }
 
-/// Copies the `enabled` and `checked` of the rows of `fresh` (same menu read again) onto `items`, by command id.
-fn apply_states(items: &mut [ShellItem], fresh: &[ShellItem]) {
-    for i in items.iter_mut() {
-        if i.id != 0 {
-            if let Some(f) = fresh.iter().find(|f| f.id == i.id) {
-                i.enabled = f.enabled;
-                i.checked = f.checked;
-            }
+/// Refreshes `enabled` and `checked` of `items` directly from the live `hmenu`.
+///
+/// WHY: polling with `read_menu` re-sent `WM_INITMENUPOPUP` to every submenu, expanded submenus that `build_deferring` left for
+/// later, and queried every verb and icon again on every tick. A permanently disabled row (such as OneDrive's "Folder color")
+/// repeated all of that for the entire wait.
+unsafe fn refresh_states(
+    hmenu: windows::Win32::UI::WindowsAndMessaging::HMENU,
+    items: &mut [ShellItem],
+    deferred: &[(u32, windows::Win32::UI::WindowsAndMessaging::HMENU)],
+) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetMenuItemCount, GetMenuItemInfoW, MENUITEMINFOW, MFS_DISABLED, MFT_SEPARATOR, MIIM_CHECKMARKS, MIIM_FTYPE,
+        MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU,
+    };
+    use windows::core::PWSTR;
+    let has_expanded_sub = items.iter().any(|it| !it.children.is_empty());
+    let mut matched = vec![false; items.len()];
+    let n = unsafe { GetMenuItemCount(Some(hmenu)) };
+    for i in 0..n.max(0) {
+        let mut mii = MENUITEMINFOW {
+            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_SUBMENU | MIIM_CHECKMARKS,
+            ..Default::default()
+        };
+        if unsafe { GetMenuItemInfoW(hmenu, i as u32, true, &mut mii) }.is_err() || mii.fType.contains(MFT_SEPARATOR) {
+            continue;
         }
-        if !i.children.is_empty() {
-            let kids: Vec<&ShellItem> = fresh.iter().filter(|f| f.label == i.label).flat_map(|f| f.children.iter()).collect();
-            let kids: Vec<ShellItem> = kids.into_iter().cloned().collect();
-            apply_states(&mut i.children, &kids);
+        if !mii.hSubMenu.is_invalid() {
+            if !has_expanded_sub || deferred.iter().any(|&(_, sub)| sub == mii.hSubMenu) {
+                continue;
+            }
+            let mut buf = [0u16; 512];
+            let mut name = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_STRING,
+                dwTypeData: PWSTR(buf.as_mut_ptr()),
+                cch: (buf.len() - 1) as u32,
+                ..Default::default()
+            };
+            if unsafe { GetMenuItemInfoW(hmenu, i as u32, true, &mut name) }.is_err() {
+                continue;
+            }
+            let raw = String::from_utf16_lossy(&buf[..(name.cch as usize).min(buf.len())]);
+            let (label, _, _) = parse_label(&raw);
+            for item in items.iter_mut().filter(|it| !it.children.is_empty() && it.label == label) {
+                unsafe { refresh_states(mii.hSubMenu, &mut item.children, &[]) };
+            }
+        } else if (1..=0x7FFF).contains(&mii.wID) {
+            let enabled = !mii.fState.contains(MFS_DISABLED);
+            let checked = has_tick(&mii);
+            for (idx, item) in items.iter_mut().enumerate() {
+                if !matched[idx] && item.id == mii.wID {
+                    item.enabled = enabled;
+                    item.checked = checked;
+                    matched[idx] = true;
+                }
+            }
         }
     }
 }
 
-/// Lets the messages of this thread run for `ms` milliseconds, so handlers that post their work here can finish it.
-fn pump_messages_for(ms: u64) {
-    use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage};
-    let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
-    while std::time::Instant::now() < end {
+/// Lets the messages of this thread run for up to `duration`, so handlers that post their work here can finish it.
+fn pump_messages_for(duration: std::time::Duration) {
+    use windows::Win32::Foundation::WAIT_FAILED;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
+        TranslateMessage,
+    };
+    let end = std::time::Instant::now() + duration;
+    loop {
         unsafe {
             let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            while std::time::Instant::now() < end && PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        let Some(left) = end.checked_duration_since(std::time::Instant::now()) else {
+            break;
+        };
+        let wait_ms = left.as_nanos().div_ceil(1_000_000).min(u32::MAX as u128) as u32;
+        if wait_ms == 0 {
+            break;
+        }
+        if unsafe { MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) } == WAIT_FAILED {
+            break;
+        }
     }
 }
 
@@ -949,15 +1019,20 @@ fn build_ex(owner: HWND, target: &ShellTarget, extended: bool, defer: bool) -> a
         // Notepad++'s "Edit with Notepad++" stayed grey this way on some PCs (issues 1713, 1793, 2599). Poll in short steps and
         // return as soon as all greyed-out async items have updated.
         if is_win11 && !items.is_empty() && needs_state_wait(&items) {
-            const STEP_MS: u64 = 25;
+            const STEP: std::time::Duration = std::time::Duration::from_millis(25);
             // (a row that never leaves grey holds the whole menu back this long)
-            const MAX_WAIT_MS: u64 = 300;
-            let mut waited = 0;
-            while waited < MAX_WAIT_MS && needs_state_wait(&items) {
-                pump_messages_for(STEP_MS);
-                waited += STEP_MS;
-                let fresh = read_menu(&cm, cm3.as_ref(), cm2.as_ref(), hmenu, 0, None);
-                apply_states(&mut items, &fresh);
+            const MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+            let deadline = std::time::Instant::now() + MAX_WAIT;
+            while needs_state_wait(&items) {
+                let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    break;
+                };
+                if left < std::time::Duration::from_millis(1) {
+                    refresh_states(hmenu, &mut items, &deferred);
+                    break;
+                }
+                pump_messages_for(left.min(STEP));
+                refresh_states(hmenu, &mut items, &deferred);
             }
         }
         let ext = open_with_ext(target);
@@ -978,7 +1053,8 @@ pub fn invoke(owner: HWND, session: u64, id: u32, screen: (i32, i32)) -> anyhow:
     let Some(s) = take_session(session) else {
         anyhow::bail!("menu session expired");
     };
-    let r = invoke_offset(owner, &s.cm, s.dir.as_deref(), &s.items, id - 1, screen, false);
+    // (a row of New in the app's own menu, "Word document": the caller opens the new file's rename box, as for a text file, issue 7966)
+    let r = invoke_offset(owner, &s.cm, s.dir.as_deref(), &s.items, id - 1, screen, false, true);
     drop(s);
     crate::extpin::pin_loaded();
     r
@@ -1072,7 +1148,7 @@ fn invoke_default_on(owner: HWND, cm: &IContextMenu, dir: Option<&Path>) -> anyh
         let r = if id == u32::MAX || id == 0 {
             Err(anyhow::anyhow!("the shell menu has no default command"))
         } else {
-            invoke_offset(owner, cm, dir, &[], id - 1, (0, 0), false).map(|_| ())
+            invoke_offset(owner, cm, dir, &[], id - 1, (0, 0), false, false).map(|_| ())
         };
         let _ = DestroyMenu(hmenu);
         crate::extpin::pin_loaded();
@@ -1149,11 +1225,11 @@ fn new_folder_is_ours(verb: &str, items: &[PathBuf], own_rows: bool) -> bool {
 }
 
 /// The extension of the file a command makes when it is an item of the shell's New menu that makes a file, chosen in a folder's menu
-/// that the app added its own rows to (as [`new_folder_is_ours`]). Windows gives those items the extension as their verb (".txt",
+/// whose caller wants to know the new file (`tell`): the app's own menu, or Windows' with the app's rows added to it. Windows gives those items the extension as their verb (".txt",
 /// ".docx"; the folder and the shortcut wizard are "NewFolder" and "NewLink"; measured on Windows 11 26300).
-fn new_file_ext<'a>(verb: &'a str, items: &[PathBuf], own_rows: bool) -> Option<&'a str> {
+fn new_file_ext<'a>(verb: &'a str, items: &[PathBuf], tell: bool) -> Option<&'a str> {
     let ext = verb.strip_prefix('.')?;
-    (own_rows && items.is_empty() && !ext.is_empty() && !ext.contains(['.', '/', '\\'])).then_some(ext)
+    (tell && items.is_empty() && !ext.is_empty() && !ext.contains(['.', '/', '\\'])).then_some(ext)
 }
 
 /// The names of the files in `dir` that end in `.ext`, in any letter case (none when the folder cannot be read).
@@ -1181,7 +1257,7 @@ fn wallpaper_is_ours<'a>(verb: &str, items: &'a [PathBuf]) -> Option<&'a Path> {
     }
 }
 
-fn invoke_offset(owner: HWND, cm: &IContextMenu, dir: Option<&Path>, items: &[PathBuf], offset: u32, (x, y): (i32, i32), own_rows: bool) -> anyhow::Result<MenuOutcome> {
+fn invoke_offset(owner: HWND, cm: &IContextMenu, dir: Option<&Path>, items: &[PathBuf], offset: u32, (x, y): (i32, i32), own_rows: bool, tell_new_file: bool) -> anyhow::Result<MenuOutcome> {
     let verb = verb_of(cm, offset as usize);
     if verb.eq_ignore_ascii_case("rename") {
         return Ok(MenuOutcome::Rename);
@@ -1220,7 +1296,7 @@ fn invoke_offset(owner: HWND, cm: &IContextMenu, dir: Option<&Path>, items: &[Pa
     };
     // A New item that makes a file: the names before the command, to find the file it makes. Windows makes it before InvokeCommand
     // returns (measured), and names it in the user's language ("New Text Document.txt", "... (2).txt"), so it is found, not guessed.
-    let new_file = dir.zip(new_file_ext(&verb, items, own_rows)).map(|(d, ext)| (d, ext.to_owned(), names_with_ext(d, ext)));
+    let new_file = dir.zip(new_file_ext(&verb, items, tell_new_file)).map(|(d, ext)| (d, ext.to_owned(), names_with_ext(d, ext)));
     unsafe { cm.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO) }?;
     if let Some((d, ext, before)) = new_file
         && let Some(name) = made_file(&before, names_with_ext(d, &ext))
@@ -1564,6 +1640,7 @@ fn run_menu(
     place: Place,
     extra: &[ExtraItem],
     subs: &[ExtraSub],
+    hidden: Option<&HiddenLabelFilter>,
 ) -> anyhow::Result<MenuOutcome> {
     unsafe {
         let hmenu = CreatePopupMenu()?;
@@ -1578,7 +1655,14 @@ fn run_menu(
         if place == Place::Desktop {
             remove_verbs(hmenu, cm, |v| v.eq_ignore_ascii_case("display") || v.eq_ignore_ascii_case("personalize"));
         }
-        insert_extras(hmenu, extra);
+        // Unlike the Fluent menu, the native IContextMenu rows are still raw HMENU entries here.
+        // Apply the same user-hidden labels before adding our own rows. We do not alter any command
+        // IDs, so the shell still receives the offset it assigned in QueryContextMenu.
+        if let Some(hide) = hidden {
+            remove_hidden_labels(hmenu, hide);
+        }
+        let has_new = items.is_empty() && place == Place::Other && !extra.is_empty() && has_new_submenu(hmenu, |offset| verb_of(cm, offset));
+        insert_extras(hmenu, extra, has_new);
         insert_subs(hmenu, subs);
         // inalterm chosen as rustyfiles' terminal: Windows Terminal's own "Open in Terminal" goes, our row (named inalterm) stays
         // (user, 2026-12-23: "the old context menu should not show Terminal when inalterm is the default, inalterm instead")
@@ -1619,7 +1703,7 @@ fn run_menu(
         } else if id >= EXTRA_BASE {
             Ok(MenuOutcome::Custom(id - EXTRA_BASE))
         } else {
-            invoke_offset(owner, cm, dir, items, id - 1, (x, y), !extra.is_empty())
+            invoke_offset(owner, cm, dir, items, id - 1, (x, y), !extra.is_empty(), !extra.is_empty())
         };
         let _ = DestroyMenu(hmenu);
         // (submenus filled while it was open and the command itself may have loaded more)
@@ -1639,6 +1723,60 @@ pub fn extras_not_in(extra: &[ExtraItem], existing: &[String]) -> Vec<ExtraItem>
     extra.iter().filter(|it| !existing.contains(&plain_label(&it.label))).cloned().collect()
 }
 
+/// Windows fills New only when it opens. Its verb is already available, whatever the menu language (issue 7936).
+fn has_new_submenu(hmenu: HMENU, verb: impl Fn(usize) -> String) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetMenuItemCount, GetMenuItemInfoW, MENUITEMINFOW, MFS_DISABLED, MIIM_ID, MIIM_STATE, MIIM_SUBMENU};
+    // SAFETY: the live menu belongs to this thread. Only the id, state and submenu handle are requested.
+    let n = unsafe { GetMenuItemCount(Some(hmenu)) };
+    (0..n).any(|i| {
+        let mut row = MENUITEMINFOW {
+            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_ID | MIIM_STATE | MIIM_SUBMENU,
+            ..Default::default()
+        };
+        unsafe { GetMenuItemInfoW(hmenu, i as u32, true, &mut row) }.is_ok()
+            && !row.hSubMenu.is_invalid()
+            && !row.fState.contains(MFS_DISABLED)
+            && (1..=0x7FFF).contains(&row.wID)
+            && verb((row.wID - 1) as usize).eq_ignore_ascii_case("New")
+    })
+}
+
+/// Remove only matching, readable top-level shell rows. Unnamed/owner-drawn rows and submenus
+/// without a readable caption stay intact rather than guessing what a handler meant.
+/// The hidden-command list is likewise populated from top-level rows in the Fluent menu.
+fn remove_hidden_labels(hmenu: windows::Win32::UI::WindowsAndMessaging::HMENU, hide: &HiddenLabelFilter) {
+    use windows::Win32::UI::WindowsAndMessaging::{DeleteMenu, GetMenuItemCount, GetMenuStringW, MF_BYPOSITION};
+    let mut changed = false;
+    // SAFETY: the live menu belongs to this shell STA thread; reverse iteration keeps the other row
+    // positions stable. The returned command IDs and the surviving submenus are never rewritten.
+    unsafe {
+        let n = GetMenuItemCount(Some(hmenu)).max(0);
+        for pos in (0..n).rev() {
+            let mut buf = [0u16; 1024];
+            let len = GetMenuStringW(hmenu, pos as u32, Some(&mut buf), MF_BYPOSITION).max(0) as usize;
+            // Do not match a truncated label or an empty separator/owner-drawn item.
+            if len == 0 || len >= buf.len() - 1 {
+                continue;
+            }
+            if hide(&String::from_utf16_lossy(&buf[..len])) {
+                changed |= DeleteMenu(hmenu, pos as u32, MF_BYPOSITION).is_ok();
+            }
+        }
+        if changed {
+            // Removing a whole command group must not leave doubled or dangling separators.
+            let seps = separators_of(hmenu);
+            let first = seps.iter().position(|s| !s);
+            let last = seps.iter().rposition(|s| !s);
+            for (i, &sep) in seps.iter().enumerate().rev() {
+                if sep && (first.is_none_or(|f| i < f) || last.is_none_or(|l| i > l) || (i > 0 && seps[i - 1])) {
+                    let _ = DeleteMenu(hmenu, i as u32, MF_BYPOSITION);
+                }
+            }
+        }
+    }
+}
+
 /// The words of every row of a menu, as [`plain_label`] gives them.
 fn labels_of(hmenu: windows::Win32::UI::WindowsAndMessaging::HMENU) -> Vec<String> {
     use windows::Win32::UI::WindowsAndMessaging::{GetMenuItemCount, GetMenuStringW, MF_BYPOSITION};
@@ -1654,8 +1792,11 @@ fn labels_of(hmenu: windows::Win32::UI::WindowsAndMessaging::HMENU) -> Vec<Strin
 }
 
 /// Puts our own entries into Windows' menu (see [`extras_place`] for where), less those it already has (see [`extras_not_in`]).
-fn insert_extras(hmenu: windows::Win32::UI::WindowsAndMessaging::HMENU, extra: &[ExtraItem]) {
-    let extra = extras_not_in(extra, &labels_of(hmenu));
+fn insert_extras(hmenu: HMENU, extra: &[ExtraItem], has_new: bool) {
+    let mut extra = extras_not_in(extra, &labels_of(hmenu));
+    if has_new {
+        extra.retain(|it| !matches!(it.id, MENU_NEW_FOLDER | MENU_NEW_TEXT));
+    }
     if extra.is_empty() {
         return;
     }
@@ -1792,6 +1933,53 @@ pub fn show_simple(owner: HWND, screen: (i32, i32), items: &[ExtraItem]) -> Opti
 #[cfg(test)]
 mod tests {
 
+    #[test]
+    fn native_hidden_labels_keep_remaining_command_ids_and_clean_separators() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemID, InsertMenuW, MF_BYPOSITION, MF_SEPARATOR, MF_STRING};
+        use windows::core::PCWSTR;
+        // Real Win32 HMENU, no shell extension or file is invoked.
+        unsafe {
+            let menu = CreatePopupMenu().unwrap();
+            let rows = [
+                (0, ""), (10, "&Open"), (0, ""), (42, "MediaInfo"), (0, ""),
+                (77, "7-Zip"), (99, "MediaInfo details"), (0, ""), (0, ""),
+            ];
+            for (pos, (id, label)) in rows.into_iter().enumerate() {
+                let text = crate::wide::wide(label);
+                let flags = MF_BYPOSITION | if id == 0 { MF_SEPARATOR } else { MF_STRING };
+                InsertMenuW(menu, pos as u32, flags, id, PCWSTR(text.as_ptr())).unwrap();
+            }
+            super::remove_hidden_labels(menu, &|_| false);
+            assert_eq!(GetMenuItemCount(Some(menu)), rows.len() as i32);
+            super::remove_hidden_labels(menu, &|raw| raw == "MediaInfo");
+            assert_eq!(super::labels_of(menu), ["open", "", "7-zip", "mediainfo details"]);
+            assert_eq!(GetMenuItemID(menu, 0), 10);
+            assert_eq!(GetMenuItemID(menu, 2), 77);
+            assert_eq!(GetMenuItemID(menu, 3), 99);
+            super::remove_hidden_labels(menu, &|raw| raw == "MediaInfo");
+            assert_eq!(GetMenuItemCount(Some(menu)), 4);
+            DestroyMenu(menu).unwrap();
+        }
+    }
+
+    #[test]
+    fn native_hidden_labels_remove_only_named_parent_submenu() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemID, InsertMenuW, MF_BYPOSITION, MF_POPUP, MF_STRING};
+        use windows::core::PCWSTR;
+        unsafe {
+            let menu = CreatePopupMenu().unwrap();
+            let sub = CreatePopupMenu().unwrap();
+            let label = crate::wide::wide("Tools");
+            InsertMenuW(menu, 0, MF_BYPOSITION | MF_POPUP, sub.0 as usize, PCWSTR(label.as_ptr())).unwrap();
+            let keep = crate::wide::wide("Open");
+            InsertMenuW(menu, 1, MF_BYPOSITION | MF_STRING, 20, PCWSTR(keep.as_ptr())).unwrap();
+            super::remove_hidden_labels(menu, &|raw| raw == "Tools");
+            assert_eq!(GetMenuItemCount(Some(menu)), 1);
+            assert_eq!(GetMenuItemID(menu, 0), 20);
+            DestroyMenu(menu).unwrap();
+        }
+    }
+
     /// Issue 2544: the shell's New > Folder is the app's only in a folder's menu (no items) where the app has rows of its own.
     #[test]
     fn only_the_commands_windows_asks_about_name_the_window_in_front() {
@@ -1865,14 +2053,282 @@ mod tests {
     }
 
     #[test]
-    fn fresh_states_are_applied_by_id() {
-        let mut items = vec![leaf(1, "", false), leaf(2, "open", true)];
-        assert!(needs_state_wait(&items));
-        apply_states(&mut items, &[leaf(1, "", true), leaf(2, "open", true)]);
-        assert!(items[0].enabled && items[1].enabled);
-        assert!(!needs_state_wait(&items));
-        apply_states(&mut items, &[ShellItem { checked: true, ..leaf(1, "", true) }]);
-        assert!(items[0].checked && !items[1].checked);
+    fn refresh_states_updates_enabled_and_checked_without_touching_deferred_submenus() {
+        use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HGDIOBJ};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            InsertMenuItemW, MENUITEMINFOW, MFS_CHECKED, MFS_DISABLED, MFS_ENABLED, MIIM_CHECKMARKS, MIIM_ID, MIIM_STATE,
+            MIIM_STRING, MIIM_SUBMENU, SetMenuItemInfoW,
+        };
+        use windows::core::PWSTR;
+        unsafe {
+            let hmenu = CreatePopupMenu().unwrap();
+            let sub = CreatePopupMenu().unwrap();
+            let deferred_sub = CreatePopupMenu().unwrap();
+            let px = vec![0x80u8; 16 * 16 * 4];
+            let icon_bmp = CreateBitmap(16, 16, 1, 32, Some(px.as_ptr() as *const _));
+
+            let mut top_text = wide("Edit with Tool");
+            let top = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_ID | MIIM_STATE | MIIM_STRING,
+                fState: MFS_DISABLED,
+                wID: 1,
+                dwTypeData: PWSTR(top_text.as_mut_ptr()),
+                ..Default::default()
+            };
+            InsertMenuItemW(hmenu, 0, true, &top).unwrap();
+
+            let mut child_text = wide("Sub Action");
+            let child = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_ID | MIIM_STATE | MIIM_STRING,
+                fState: MFS_DISABLED,
+                wID: 2,
+                dwTypeData: PWSTR(child_text.as_mut_ptr()),
+                ..Default::default()
+            };
+            InsertMenuItemW(sub, 0, true, &child).unwrap();
+            let mut sub_text = wide("&More Tools");
+            let sub_row = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_SUBMENU | MIIM_STRING,
+                hSubMenu: sub,
+                dwTypeData: PWSTR(sub_text.as_mut_ptr()),
+                ..Default::default()
+            };
+            InsertMenuItemW(hmenu, 1, true, &sub_row).unwrap();
+
+            // A deferred submenu shares the parsed label "More Tools" and holds a disabled placeholder with id 2;
+            // refreshing states must skip the deferred HMENU so it cannot overwrite the expanded submenu's row.
+            let mut def_text = wide("More Tools");
+            let placeholder = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_ID | MIIM_STATE | MIIM_STRING,
+                fState: MFS_DISABLED,
+                wID: 2,
+                dwTypeData: PWSTR(def_text.as_mut_ptr()),
+                ..Default::default()
+            };
+            InsertMenuItemW(deferred_sub, 0, true, &placeholder).unwrap();
+            let def_row = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_SUBMENU | MIIM_STRING,
+                hSubMenu: deferred_sub,
+                dwTypeData: PWSTR(def_text.as_mut_ptr()),
+                ..Default::default()
+            };
+            InsertMenuItemW(hmenu, 2, true, &def_row).unwrap();
+
+            // A checked row with a custom checkmark bitmap (7-Zip style) is an icon, not a standard tick.
+            let mut bmp_text = wide("Custom Icon Row");
+            let bmp_row = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_ID | MIIM_STATE | MIIM_STRING | MIIM_CHECKMARKS,
+                fState: MFS_ENABLED | MFS_CHECKED,
+                wID: 3,
+                dwTypeData: PWSTR(bmp_text.as_mut_ptr()),
+                hbmpChecked: icon_bmp,
+                ..Default::default()
+            };
+            InsertMenuItemW(hmenu, 3, true, &bmp_row).unwrap();
+
+            let cm: IContextMenu = NoVerbs.into();
+            let mut deferred = Vec::new();
+            let mut items = read_menu(&cm, None, None, hmenu, 0, Some(&mut deferred));
+            assert_eq!(deferred.len(), 1);
+            assert!(needs_state_wait(&items));
+
+            // Simulate async handlers enabling both the top-level row and the expanded submenu row, and ticking row 1.
+            let enable_checked = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_STATE,
+                fState: MFS_ENABLED | MFS_CHECKED,
+                ..Default::default()
+            };
+            SetMenuItemInfoW(hmenu, 0, true, &enable_checked).unwrap();
+            let enable_only = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_STATE,
+                fState: MFS_ENABLED,
+                ..Default::default()
+            };
+            SetMenuItemInfoW(sub, 0, true, &enable_only).unwrap();
+
+            refresh_states(hmenu, &mut items, &deferred);
+
+            assert!(items[0].enabled && items[0].checked);
+            assert!(items[1].children[0].enabled && !items[1].children[0].checked);
+            assert_eq!(items[2].deferred, Some(0));
+            assert!(items[2].children.is_empty());
+            assert!(items[3].enabled && !items[3].checked, "custom checkmark bitmap must not become a standard tick");
+            assert!(!needs_state_wait(&items));
+
+            let _ = DestroyMenu(hmenu);
+            let _ = DeleteObject(HGDIOBJ(icon_bmp.0));
+        }
+    }
+
+    #[test]
+    fn refresh_states_keeps_same_id_scoped_to_its_menu_level() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            InsertMenuItemW, MENUITEMINFOW, MFS_DISABLED, MFS_ENABLED, MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU,
+        };
+        use windows::core::PWSTR;
+        unsafe {
+            let hmenu = CreatePopupMenu().unwrap();
+            let sub = CreatePopupMenu().unwrap();
+
+            let mut top_text = wide("Pin to Start");
+            let top = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_ID | MIIM_STATE | MIIM_STRING,
+                fState: MFS_ENABLED,
+                wID: 79,
+                dwTypeData: PWSTR(top_text.as_mut_ptr()),
+                ..Default::default()
+            };
+            InsertMenuItemW(hmenu, 0, true, &top).unwrap();
+
+            // Duplicate id on the same level: first-match semantics must keep the first row's enabled state.
+            let mut dup_text = wide("Duplicate Row");
+            let dup = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_ID | MIIM_STATE | MIIM_STRING,
+                fState: MFS_DISABLED,
+                wID: 79,
+                dwTypeData: PWSTR(dup_text.as_mut_ptr()),
+                ..Default::default()
+            };
+            InsertMenuItemW(hmenu, 1, true, &dup).unwrap();
+
+            let mut child_text = wide("Retrieving libraries...");
+            let child = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_ID | MIIM_STATE | MIIM_STRING,
+                fState: MFS_DISABLED,
+                wID: 79,
+                dwTypeData: PWSTR(child_text.as_mut_ptr()),
+                ..Default::default()
+            };
+            InsertMenuItemW(sub, 0, true, &child).unwrap();
+            let mut sub_text = wide("Include in library");
+            let sub_row = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_SUBMENU | MIIM_STRING,
+                hSubMenu: sub,
+                dwTypeData: PWSTR(sub_text.as_mut_ptr()),
+                ..Default::default()
+            };
+            InsertMenuItemW(hmenu, 2, true, &sub_row).unwrap();
+
+            let cm: IContextMenu = NoVerbs.into();
+            let mut items = read_menu(&cm, None, None, hmenu, 0, None);
+            refresh_states(hmenu, &mut items, &[]);
+
+            assert!(items[0].enabled);
+            assert!(items[1].enabled, "duplicate ids on one level keep first-match state");
+            assert!(!items[2].children[0].enabled, "a top-level row with the same id must not enable a disabled submenu row");
+
+            let _ = DestroyMenu(hmenu);
+        }
+    }
+
+    #[test]
+    fn pump_messages_for_dispatches_posted_menu_state_update() {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_MESSAGE, InsertMenuItemW, MENUITEMINFOW, MFS_DISABLED,
+            MFS_ENABLED, MIIM_ID, MIIM_STATE, MIIM_STRING, PostMessageW, RegisterClassW, SetMenuItemInfoW, WM_APP,
+            WNDCLASSW, WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+        use windows::core::PWSTR;
+
+        const WM_ENABLE_ROW: u32 = WM_APP + 77;
+        unsafe extern "system" fn test_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if msg == WM_ENABLE_ROW {
+                let hmenu = HMENU(wp.0 as *mut _);
+                let mii = MENUITEMINFOW {
+                    cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                    fMask: MIIM_STATE,
+                    fState: MFS_ENABLED,
+                    ..Default::default()
+                };
+                let _ = unsafe { SetMenuItemInfoW(hmenu, 0, true, &mii) };
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || unsafe {
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let class = wide("rustyfiles.CtxMenuStateTest");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(test_wndproc),
+                hInstance: hinst.into(),
+                lpszClassName: PCWSTR(class.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(class.as_ptr()),
+                PCWSTR::null(),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .unwrap();
+            let hmenu = CreatePopupMenu().unwrap();
+            let mut text = wide("Async Verb");
+            let row = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_ID | MIIM_STATE | MIIM_STRING,
+                fState: MFS_DISABLED,
+                wID: 5,
+                dwTypeData: PWSTR(text.as_mut_ptr()),
+                ..Default::default()
+            };
+            InsertMenuItemW(hmenu, 0, true, &row).unwrap();
+            let cm: IContextMenu = NoVerbs.into();
+            let mut items = read_menu(&cm, None, None, hmenu, 0, None);
+            assert!(needs_state_wait(&items));
+
+            let raw_hwnd = hwnd.0 as usize;
+            let raw_hmenu = hmenu.0 as usize;
+            let poster = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                let _ = PostMessageW(Some(HWND(raw_hwnd as *mut _)), WM_ENABLE_ROW, WPARAM(raw_hmenu), LPARAM(0));
+            });
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while needs_state_wait(&items) {
+                let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    break;
+                };
+                if left < std::time::Duration::from_millis(1) {
+                    refresh_states(hmenu, &mut items, &[]);
+                    break;
+                }
+                pump_messages_for(left.min(std::time::Duration::from_millis(25)));
+                refresh_states(hmenu, &mut items, &[]);
+            }
+            let _ = poster.join();
+            let enabled = items[0].enabled;
+            let still_waiting = needs_state_wait(&items);
+            let _ = DestroyMenu(hmenu);
+            let _ = DestroyWindow(hwnd);
+            let _ = tx.send((enabled, still_waiting));
+        });
+        let (enabled, still_waiting) = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("test thread timed out");
+        assert!(enabled, "posted message should enable the disabled row while pumping");
+        assert!(!still_waiting);
     }
     #[test]
     fn only_a_single_shortcut_is_looked_into_for_open_file_location() {
@@ -1893,6 +2349,57 @@ mod tests {
     }
 
     use super::{ExtraItem, extras_not_in, plain_label};
+
+    #[test]
+    fn the_classic_menu_keeps_our_new_rows_only_without_a_usable_new_submenu() {
+        use windows::Win32::UI::WindowsAndMessaging::{InsertMenuItemW, MENUITEMINFOW, MFS_DISABLED, MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU};
+        use windows::core::PWSTR;
+
+        let row = |id, label: &str| ExtraItem { id, label: label.into(), enabled: true };
+        let ours = [row(MENU_NEW_FOLDER, "Yeni klasör\tCtrl+Shift+N"), row(MENU_NEW_TEXT, "Yeni metin belgesi"), row(3, "Yolu kopyala")];
+        for (verb, submenu, enabled, hidden, keep) in [
+            ("NeW", true, true, false, false),
+            ("Other", true, true, false, true),
+            ("New", false, true, false, true),
+            ("New", true, false, false, true),
+            ("New", true, true, true, true),
+        ] {
+            // SAFETY: the menu owns the submenu. The label lives until both are destroyed.
+            unsafe {
+                let menu = CreatePopupMenu().unwrap();
+                let mut label = wide("新建(&W)");
+                let mut item = MENUITEMINFOW {
+                    cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                    fMask: MIIM_ID | MIIM_STATE | MIIM_STRING | MIIM_SUBMENU,
+                    dwTypeData: PWSTR(label.as_mut_ptr()),
+                    wID: 18,
+                    ..Default::default()
+                };
+                if submenu {
+                    item.hSubMenu = CreatePopupMenu().unwrap();
+                    // The placeholder Windows puts there until the submenu opens.
+                    InsertMenuW(item.hSubMenu, 0, MF_BYPOSITION | MF_STRING, 21, PCWSTR(label.as_ptr())).unwrap();
+                }
+                if !enabled {
+                    item.fState = MFS_DISABLED;
+                }
+                InsertMenuItemW(menu, 0, true, &item).unwrap();
+                if hidden {
+                    super::remove_hidden_labels(menu, &|raw| raw == "新建(&W)");
+                }
+                let has_new = has_new_submenu(menu, |offset| {
+                    assert_eq!(offset, 17);
+                    verb.into()
+                });
+                insert_extras(menu, &ours, has_new);
+                let labels = labels_of(menu);
+                DestroyMenu(menu).unwrap();
+                assert_eq!(labels.contains(&plain_label(&ours[0].label)), keep);
+                assert_eq!(labels.contains(&plain_label(&ours[1].label)), keep);
+                assert!(labels.contains(&plain_label(&ours[2].label)));
+            }
+        }
+    }
 
     /// Issue 446: Windows Terminal's "Open in &Terminal" is already in the menu, so ours ("Open in terminal") is not added again;
     /// the other rows are.
@@ -2010,7 +2517,7 @@ mod tests {
                 InsertMenuW(hmenu, i as u32, f, i + 1, PCWSTR(w.as_ptr())).unwrap();
             }
             let extra = [ExtraItem { id: 1, label: "Copy path".into(), enabled: true }, ExtraItem { id: 2, label: "Tag...".into(), enabled: true }];
-            insert_extras(hmenu, &extra);
+            insert_extras(hmenu, &extra, false);
             assert_eq!(rows(hmenu), ["Install", "Repair", "Uninstall", "-", "Copy path", "Tag...", "-", "Open with", "-", "Properties"]);
             // the desktop's own submenus: above all of it, and not a second one of a name that is there already
             let row = |id, label: &str, mark| SubRow::Item { id, label: label.into(), enabled: true, mark };
@@ -2823,7 +3330,7 @@ mod background_cascading_menus {
                         }
                     }
                     let out = match txt {
-                        Some(id) => Some(super::invoke_offset(owner, &cm, Some(&dir), &[], id - 1, (0, 0), true)?),
+                        Some(id) => Some(super::invoke_offset(owner, &cm, Some(&dir), &[], id - 1, (0, 0), false, true)?),
                         None => None,
                     };
                     let _ = DestroyMenu(hmenu);

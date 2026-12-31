@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use crate::fastcopy::{Conflict, Resolve};
+use crate::fastcopy::{Conflict, Resolve, Verify};
 use crate::fileops::{Tracker, Transfer};
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -158,7 +158,7 @@ fn check_arrival(src: &Path, dst: &mut PathBuf, replace: Option<(u64, u64)>) -> 
 
 /// A part left by an unplug or in use by another copy must survive a retry (issue 5632).
 /// Claim the name and create the private file in one step. Leave room for the number within 255 bytes.
-fn create_part(dst: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+fn create_part(dst: &Path, verify: Verify) -> std::io::Result<(PathBuf, std::fs::File)> {
     let name = dst.file_name().unwrap_or_default().to_string_lossy();
     let mut end = name.len().min(240);
     while !name.is_char_boundary(end) {
@@ -168,7 +168,7 @@ fn create_part(dst: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
     for n in 0..1000 {
         let part = if n == 0 { format!(".{stem}.rf-part") } else { format!(".{stem}.{n}.rf-part") };
         let path = dst.with_file_name(part);
-        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+        match std::fs::OpenOptions::new().read(verify != Verify::Off).write(true).create_new(true).mode(0o600).open(&path) {
             Ok(file) => return Ok((path, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -183,6 +183,49 @@ fn reached_the_disk(synced: std::io::Result<()>) -> std::io::Result<()> {
     match synced {
         Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)) => Ok(()),
         other => other,
+    }
+}
+
+/// Keeps a copy's writes close to what the destination has really taken (issue 6006). The kernel's write cache takes gigabytes at
+/// once: with a slow share or stick behind it the bar was at 100 % within seconds and then stood there, with no way to pause or
+/// cancel, until the last sync was through. Each full window is handed to the disk at once, and the one before it waited for, so at
+/// most two are on their way while a fast disk always has one to work on.
+struct WriteBehind {
+    at: u64,
+    works: bool,
+}
+
+impl WriteBehind {
+    const WINDOW: u64 = 8 << 20;
+
+    fn new() -> Self {
+        Self { at: 0, works: true }
+    }
+
+    /// `written`: how much of the file has been written so far. An error here is one of the copy: the last sync may not tell of it again.
+    fn follow(&mut self, to: &std::fs::File, written: u64) -> std::io::Result<()> {
+        const START: libc::c_uint = libc::SYNC_FILE_RANGE_WRITE;
+        const FINISH: libc::c_uint = libc::SYNC_FILE_RANGE_WAIT_BEFORE | libc::SYNC_FILE_RANGE_WRITE | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+        while self.works && written - self.at >= Self::WINDOW {
+            self.ask(to, self.at, START)?;
+            if self.at >= Self::WINDOW {
+                self.ask(to, self.at - Self::WINDOW, FINISH)?;
+            }
+            self.at += Self::WINDOW;
+        }
+        Ok(())
+    }
+
+    fn ask(&mut self, to: &std::fs::File, from: u64, flags: libc::c_uint) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a plain call on a file that stays open.
+        if unsafe { libc::sync_file_range(to.as_raw_fd(), from as libc::off64_t, Self::WINDOW as libc::off64_t, flags) } == 0 {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        // (a file system without this call: the last sync alone, as before)
+        self.works = false;
+        if e.raw_os_error() == Some(libc::ESPIPE) { Ok(()) } else { reached_the_disk(Err(e)) }
     }
 }
 
@@ -202,8 +245,9 @@ fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<bool> {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "a pipe, socket or device cannot be copied"));
     }
     let from = std::fs::File::open(src)?;
-    let (tmp, to) = create_part(dst)?;
-    let result = write_part(src, from, to, &md, run).and_then(|finished| {
+    let verify = run.tracker.verify_mode();
+    let (tmp, to) = create_part(dst, verify)?;
+    let result = write_part(src, from, to, &md, run, verify).and_then(|finished| {
         if finished {
             std::fs::rename(&tmp, dst)?;
         }
@@ -215,37 +259,172 @@ fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<bool> {
     result
 }
 
-fn write_part(src: &Path, mut from: std::fs::File, mut to: std::fs::File, md: &std::fs::Metadata, run: &mut Run) -> std::io::Result<bool> {
+/// Whether the file system `new` is on can hold a file with gaps: parts nothing was written to, which read as zeros and take no
+/// space. Asked by making a gap in the still empty file. FAT and exFAT say no, and would write the zeros out themselves.
+fn can_hold_gaps(new: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: a plain call on a file that stays open.
+    unsafe { libc::fallocate(new.as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, 0, 4096) == 0 }
+}
+
+/// The next part of `from` with data in it, at or after `at`: where it starts and ends. `None`: only a gap is left. An error means
+/// that the file system cannot tell.
+fn next_data(from: &std::fs::File, at: u64) -> std::io::Result<Option<(u64, u64)>> {
+    use std::os::fd::AsRawFd;
+    let seek = |at: u64, to: libc::c_int| {
+        // SAFETY: a plain call on a file that stays open.
+        let found = unsafe { libc::lseek64(from.as_raw_fd(), at as libc::off64_t, to) };
+        if found < 0 { Err(std::io::Error::last_os_error()) } else { Ok(found as u64) }
+    };
+    match seek(at, libc::SEEK_DATA) {
+        Ok(start) => match seek(start, libc::SEEK_HOLE)? {
+            end if start >= at && end > start => Ok(Some((start, end))),
+            // (the file changed between the two questions: a part with nothing in it would pass for the end of the file)
+            _ => Err(std::io::Error::other("the data moved")),
+        },
+        Err(e) if e.raw_os_error() == Some(libc::ENXIO) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Gives `to` the `user.` extended attributes of `from`: the tags and the comment of other file managers, the address a browser notes on a
+/// download. A move to another drive lost them. What the file system there cannot keep is left out; the copy is whole without it.
+fn copy_user_xattrs(from: &std::fs::File, to: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+    let (from, to) = (from.as_raw_fd(), to.as_raw_fd());
+    // SAFETY: plain calls on files that stay open. The names are C strings, and each buffer is given with its own length (0 asks for it).
+    let names = filled(|p, len| unsafe { libc::flistxattr(from, p.cast(), len) });
+    for name in names.split_inclusive(|b| *b == 0).filter(|n| n.starts_with(b"user.")) {
+        let Ok(name) = std::ffi::CStr::from_bytes_with_nul(name) else { continue };
+        let value = filled(|p, len| unsafe { libc::fgetxattr(from, name.as_ptr(), p.cast(), len) });
+        if unsafe { libc::fsetxattr(to, name.as_ptr(), value.as_ptr().cast(), value.len(), 0) } != 0 {
+            log::info!("copy: {name:?} is not kept: {}", std::io::Error::last_os_error());
+        }
+    }
+}
+
+/// What `call` writes into a buffer of the length it asks for; nothing when it fails.
+fn filled(call: impl Fn(*mut u8, usize) -> isize) -> Vec<u8> {
+    let mut buf = vec![0u8; usize::try_from(call(std::ptr::null_mut(), 0)).unwrap_or(0)];
+    let n = if buf.is_empty() { 0 } else { usize::try_from(call(buf.as_mut_ptr(), buf.len())).unwrap_or(0) };
+    buf.truncate(n);
+    buf
+}
+
+fn write_part(src: &Path, mut from: std::fs::File, mut to: std::fs::File, md: &std::fs::Metadata, run: &mut Run, verify: Verify) -> std::io::Result<bool> {
+    use std::io::{Seek, SeekFrom};
     let mut buf = vec![0u8; 1 << 20];
     let limit = run.tracker.limit.load(Ordering::Relaxed);
     let started = std::time::Instant::now();
     let mut copied: u64 = 0;
+    // A file that takes less space than it is long has gaps, as the disk image of a virtual machine does. Written out as zeros they
+    // made a 100 GB image with 5 GB in it fill the disk.
+    let mut gaps = md.blocks() * 512 < md.len() && can_hold_gaps(&to);
+    // (`copied` is how far into the file the copy is, gaps included)
+    let mut data_end: u64 = 0;
+    let mut written: u64 = 0;
+    let mut behind = WriteBehind::new();
     loop {
         if run.cancelled() {
             return Ok(false);
         }
-        let n = from.read(&mut buf)?;
+        if gaps && copied == data_end {
+            let next = match next_data(&from, copied) {
+                Ok(Some((start, end))) => {
+                    data_end = end;
+                    start
+                }
+                Ok(None) => {
+                    gaps = false;
+                    from.seek(SeekFrom::End(0))?.max(copied)
+                }
+                // (read it all, as a file without gaps)
+                Err(_) => {
+                    gaps = false;
+                    copied
+                }
+            };
+            from.seek(SeekFrom::Start(next))?;
+            if next > copied {
+                // (the length first: a gap at the end has nothing written after it)
+                to.set_len(next)?;
+                to.seek(SeekFrom::Start(next))?;
+                run.drop_bytes(next - copied);
+                copied = next;
+            }
+        }
+        let want = if gaps { (data_end - copied).min(buf.len() as u64) as usize } else { buf.len() };
+        let n = from.read(&mut buf[..want])?;
         if n == 0 {
             break;
         }
         to.write_all(&buf[..n])?;
         copied += n as u64;
+        written += n as u64;
+        behind.follow(&to, copied)?;
         run.add_chunk(n as u64, src);
         // the speed limit from Settings (bytes per second, 0 = none)
         if limit > 0 {
-            let should = Duration::from_secs_f64(copied as f64 / limit as f64);
+            let should = Duration::from_secs_f64(written as f64 / limit as f64);
             if let Some(wait) = should.checked_sub(started.elapsed()) {
                 std::thread::sleep(wait);
             }
         }
     }
+    // (before the permissions: a read-only file takes none)
+    copy_user_xattrs(&from, &to);
     to.set_permissions(std::fs::Permissions::from_mode(md.mode() & 0o7777))?;
     if let (Ok(a), Ok(m)) = (md.accessed(), md.modified()) {
         let _ = to.set_times(std::fs::FileTimes::new().set_accessed(a).set_modified(m));
     }
     // (a full or failing disk can tell of it only here, and a move removes the original once this has succeeded)
     reached_the_disk(to.sync_all())?;
-    Ok(true)
+    if verify == Verify::Off {
+        return Ok(true);
+    }
+    // Check the part before replacing an existing file or giving up a move's source (#4582).
+    let dest = to.metadata()?;
+    let mismatch = || std::io::Error::new(std::io::ErrorKind::InvalidData, "the copy does not match the original");
+    if copied != md.len() || dest.len() != copied {
+        return Err(mismatch());
+    }
+    // Some drives set their own date. As on Windows, let the contents decide then.
+    if verify == Verify::Full || !same_copy_date(md, &dest, &to) {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::FileExt;
+        (run.tracker.on_progress)(run.total_items, run.done_items, Some(crate::fastcopy::VERIFYING.to_owned()));
+        // Ask Linux to drop the synced pages. A filesystem can ignore the hint, so always read back.
+        // SAFETY: the open file owns the descriptor throughout the call.
+        unsafe { libc::posix_fadvise(to.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED); }
+        let mut other = vec![0; copied.min(buf.len() as u64) as usize];
+        let mut at = 0;
+        while at < copied {
+            if run.cancelled() {
+                return Ok(false);
+            }
+            let n = (copied - at).min(buf.len() as u64) as usize;
+            from.read_exact_at(&mut buf[..n], at)?;
+            to.read_exact_at(&mut other[..n], at)?;
+            if buf[..n] != other[..n] {
+                return Err(mismatch());
+            }
+            at += n as u64;
+        }
+        if SourceVersion::of(&to.metadata()?) != SourceVersion::of(&dest) {
+            return Err(mismatch());
+        }
+    }
+    if SourceVersion::of(&from.metadata()?) != SourceVersion::of(md) {
+        return Err(std::io::Error::other("the source changed during the copy"));
+    }
+    Ok(!run.cancelled())
+}
+
+fn same_copy_date(src: &std::fs::Metadata, dst: &std::fs::Metadata, file: &std::fs::File) -> bool {
+    // exFAT drops fractions of 10 ms (#7400). Only accept the date it would have stored.
+    let rounded = src.mtime_nsec() / 10_000_000 * 10_000_000;
+    src.mtime() == dst.mtime() && (src.mtime_nsec() == dst.mtime_nsec()
+        || (rounded == dst.mtime_nsec() && on_exfat(file).unwrap_or(false)))
 }
 
 // A move to another drive (or a folder merge) copies first. Remember what was
@@ -337,6 +516,9 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run, mut copied: Option<&mut Vec<
                 return false;
             }
         }
+        if !merging && let (Ok(from), Ok(to)) = (std::fs::File::open(src), std::fs::File::open(dst)) {
+            copy_user_xattrs(&from, &to);
+        }
         // The folder's date, as its files keep theirs; last, since every item put in changes it. One that was there already has its own.
         if !merging && let (Ok(a), Ok(m)) = (md.accessed(), md.modified()) {
             let times = std::fs::FileTimes::new().set_accessed(a).set_modified(m);
@@ -377,26 +559,32 @@ fn same_place(a: &Path, b: &Path) -> bool {
     a == b || (a.file_name() == b.file_name() && folder(a).is_some_and(|f| folder(b) == Some(f)))
 }
 
+fn on_exfat(file: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    const EXFAT_SUPER_MAGIC: u32 = 0x2011bab0;
+    let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: the file stays open and fstatfs initializes fs on success.
+    unsafe {
+        if libc::fstatfs(file.as_raw_fd(), fs.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(fs.assume_init().f_type as u32 == EXFAT_SUPER_MAGIC)
+    }
+}
+
 // The temporary file was synced before the rename. On exFAT the new directory entry
 // can still be lost on unplug (issue 5632). Flush the volume holding the destination
 // and check that the final name is still reachable before giving up the source.
 fn check_move_destination(dir: &std::fs::File, dst: &Path) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
-    const EXFAT_SUPER_MAGIC: u32 = 0x2011bab0;
-    let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: the directory stays open and fstatfs initializes fs on success.
-    unsafe {
-        if libc::fstatfs(dir.as_raw_fd(), fs.as_mut_ptr()) != 0 {
+    if on_exfat(dir)? {
+        // SAFETY: the directory stays open during the call.
+        if unsafe { libc::syncfs(dir.as_raw_fd()) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        if fs.assume_init().f_type as u32 == EXFAT_SUPER_MAGIC {
-            if libc::syncfs(dir.as_raw_fd()) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // exFAT's directory fsync also requests a device flush. With syncfs alone
-            // an unplug still left just the part on disk after a successful rename (issue 5632).
-            dir.sync_all()?;
-        }
+        // exFAT's directory fsync also requests a device flush. With syncfs alone
+        // an unplug still left just the part on disk after a successful rename (issue 5632).
+        dir.sync_all()?;
     }
     std::fs::symlink_metadata(dst)?;
     Ok(())
@@ -626,6 +814,10 @@ fn delete_tree(p: &Path, run: &mut Run) -> bool {
         }
     };
     if md.is_dir() {
+        // (nothing can be taken out of a read-only folder, and Go keeps its downloads in such ones: emptying the trash does the same)
+        if md.mode() & 0o700 != 0o700 {
+            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(md.mode() & 0o7777 | 0o700));
+        }
         if let Ok(rd) = std::fs::read_dir(p) {
             for e in rd.flatten() {
                 if !delete_tree(&e.path(), run) {
@@ -723,6 +915,129 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    fn xattr(path: &Path, set: Option<&[u8]>) -> Option<Vec<u8>> {
+        use std::os::unix::ffi::OsStrExt;
+        let (path, name) = (std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap(), c"user.xdg.comment");
+        let mut buf = [0u8; 256];
+        // SAFETY: both names are C strings, and each buffer is given with its own length.
+        let n = unsafe {
+            if let Some(v) = set
+                && libc::setxattr(path.as_ptr(), name.as_ptr(), v.as_ptr().cast(), v.len(), 0) != 0
+            {
+                return None;
+            }
+            libc::getxattr(path.as_ptr(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len())
+        };
+        (n >= 0).then(|| buf[..n as usize].to_vec())
+    }
+
+    /// The comment and the tags other file managers give a file, and the address a browser notes on a download, are extended attributes.
+    #[test]
+    fn a_copy_keeps_the_comment_of_a_file_and_of_a_folder() {
+        let d = scratch("xattrs");
+        std::fs::create_dir(d.join("out")).unwrap();
+        std::fs::create_dir(d.join("trip")).unwrap();
+        std::fs::write(d.join("trip/photo.jpg"), "x").unwrap();
+        std::fs::write(d.join("trip/locked.txt"), "l").unwrap();
+        // (the temp folder can be on a file system that has none)
+        std::fs::write(d.join("trip/notes.txt"), "n").unwrap();
+        if xattr(&d.join("trip/notes.txt"), Some(b"from the beach")).is_none() || xattr(&d.join("trip"), Some(b"summer")).is_none() {
+            let _ = std::fs::remove_dir_all(&d);
+            return;
+        }
+        xattr(&d.join("trip/locked.txt"), Some(b"read-only")).unwrap();
+        std::fs::set_permissions(d.join("trip/locked.txt"), std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(transfer(Transfer::Copy, &[d.join("trip")], &d.join("out"), &tracker()).unwrap());
+        assert_eq!(xattr(&d.join("out/trip/notes.txt"), None).as_deref(), Some(&b"from the beach"[..]));
+        assert_eq!(xattr(&d.join("out/trip/locked.txt"), None).as_deref(), Some(&b"read-only"[..]));
+        assert_eq!(xattr(&d.join("out/trip"), None).as_deref(), Some(&b"summer"[..]));
+        assert_eq!(xattr(&d.join("out/trip/photo.jpg"), None), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Issue 6006: a file of several write-behind windows and a bit more arrives whole.
+    #[test]
+    fn a_file_longer_than_the_write_behind_windows_arrives_whole() {
+        let d = scratch("behind6006");
+        std::fs::create_dir(d.join("out")).unwrap();
+        let data: Vec<u8> = (0..(WriteBehind::WINDOW * 3 + 12_345) as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        std::fs::write(d.join("big"), &data).unwrap();
+        assert!(transfer(Transfer::Copy, &[d.join("big")], &d.join("out"), &tracker()).unwrap());
+        assert!(std::fs::read(d.join("out/big")).unwrap() == data);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Issue 6006: a place that cannot be synced in parts is no failed copy, and is asked only once.
+    #[test]
+    fn write_behind_gives_up_quietly_where_there_is_no_such_call() {
+        let null = std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap();
+        let mut behind = WriteBehind::new();
+        behind.follow(&null, WriteBehind::WINDOW * 3).unwrap();
+        assert!(!behind.works);
+    }
+
+    /// 64 MB long with 2 MB of data in it: at the start, across the end of a read, and followed by a gap up to the end.
+    fn file_with_gaps(path: &Path) -> Vec<u8> {
+        use std::io::{Seek, SeekFrom};
+        let mut data = vec![0u8; 64 << 20];
+        let mut f = std::fs::File::create(path).unwrap();
+        for (at, len) in [(0, 1 << 20), ((20 << 20) + 4096, 512 << 10), ((40 << 20) - (256 << 10), 512 << 10)] {
+            for (i, b) in data[at..at + len].iter_mut().enumerate() {
+                *b = (i % 251) as u8 + 1;
+            }
+            f.seek(SeekFrom::Start(at as u64)).unwrap();
+            f.write_all(&data[at..at + len]).unwrap();
+        }
+        f.set_len(data.len() as u64).unwrap();
+        f.sync_all().unwrap();
+        data
+    }
+
+    fn space_taken(path: &Path) -> u64 {
+        std::fs::metadata(path).unwrap().blocks() * 512
+    }
+
+    #[test]
+    fn a_copied_disk_image_takes_no_more_space_than_the_original() {
+        let d = scratch("gaps-copy");
+        std::fs::create_dir(d.join("out")).unwrap();
+        let data = file_with_gaps(&d.join("disk.img"));
+        let t = tracker();
+        assert!(transfer(Transfer::Copy, &[d.join("disk.img")], &d.join("out"), &t).unwrap());
+        assert!(std::fs::read(d.join("out/disk.img")).unwrap() == data, "the copy reads the same");
+        // (a temp folder that cannot hold gaps has none to keep)
+        if space_taken(&d.join("disk.img")) < 8 << 20 {
+            let space = space_taken(&d.join("out/disk.img"));
+            assert!(space < 8 << 20, "2 MB of data took {space} bytes");
+            let (done, total) = t.bytes.get();
+            assert!(done == total && done < 8 << 20, "gaps count as copied bytes: {done} of {total}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A folder merged into one of the same name is copied and then removed, as a move to another drive is.
+    #[test]
+    fn a_moved_disk_image_arrives_whole_before_the_original_goes() {
+        let d = scratch("gaps-move");
+        std::fs::create_dir_all(d.join("vm")).unwrap();
+        std::fs::create_dir_all(d.join("out/vm")).unwrap();
+        let data = file_with_gaps(&d.join("vm/disk.img"));
+        assert!(transfer(Transfer::Move, &[d.join("vm")], &d.join("out"), &tracker()).unwrap());
+        assert!(std::fs::read(d.join("out/vm/disk.img")).unwrap() == data);
+        assert!(!d.join("vm").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_empty_disk_image_keeps_its_length() {
+        let d = scratch("gaps-only");
+        std::fs::create_dir(d.join("out")).unwrap();
+        std::fs::File::create(d.join("new.img")).unwrap().set_len(5 << 20).unwrap();
+        assert!(transfer(Transfer::Copy, &[d.join("new.img")], &d.join("out"), &tracker()).unwrap());
+        assert!(std::fs::read(d.join("out/new.img")).unwrap() == vec![0u8; 5 << 20]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -872,6 +1187,97 @@ mod tests {
             assert_eq!(std::fs::read(d.join("out").join(&name)).unwrap(), b"x");
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn quick_rejects_a_short_copy_and_full_also_catches_a_changed_byte() {
+        let d = scratch("verify-copy");
+        let out = d.join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(d.join("a"), b"abc").unwrap();
+        for (mode, bytes, accepted) in [
+            (Verify::Off, &b"abc"[..], true),
+            (Verify::Quick, b"a", false),
+            (Verify::Quick, b"abd", true),
+            (Verify::Full, b"abd", false),
+            (Verify::Full, b"abc", true),
+        ] {
+            std::fs::write(out.join("a"), b"old").unwrap();
+            let part = out.join(".a.rf-part");
+            let mut t = tracker();
+            // Change the copy after the write, before the engine sets the original date.
+            t.on_progress = Box::new(move |_, done, name| {
+                if done == 0 && name.as_deref() == Some("a") {
+                    std::fs::write(&part, bytes).unwrap();
+                }
+            });
+            t.set_verify(mode);
+            let result = transfer(Transfer::Copy, &[d.join("a")], &out, &t);
+            assert_eq!(matches!(result, Ok(true)), accepted, "{mode:?} {bytes:?}");
+            assert_eq!(t.failures.lock().unwrap().len(), usize::from(!accepted));
+            assert_eq!(t.results.lock().unwrap().len(), usize::from(accepted));
+            assert_eq!(std::fs::read(out.join("a")).unwrap(), if accepted { bytes } else { b"old" });
+            assert!(!out.join(".a.rf-part").exists());
+        }
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn quick_rejects_a_source_edited_while_copying() {
+        let d = scratch("verify-source");
+        let src = d.join("a");
+        std::fs::write(&src, b"abc").unwrap();
+        let edit = src.clone();
+        let mut t = tracker();
+        t.set_verify(Verify::Quick);
+        t.on_progress = Box::new(move |_, done, name| {
+            if done == 0 && name.as_deref() == Some("a") {
+                std::fs::write(&edit, b"new").unwrap();
+                std::fs::File::open(&edit).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+            }
+        });
+        assert!(transfer(Transfer::Copy, std::slice::from_ref(&src), &d.join("out"), &t).is_err());
+        assert_eq!(std::fs::read(src).unwrap(), b"new");
+        assert!(!d.join("out/a").exists());
+        assert!(!d.join("out/.a.rf-part").exists());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_failed_or_cancelled_check_keeps_both_files_during_a_move() {
+        let d = scratch("verify-move");
+        // A folder merge copies and then removes the source even on one filesystem.
+        let src = d.join("folder");
+        let dst = d.join("out/folder");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let data = vec![7u8; (1 << 20) + 1];
+        std::fs::write(src.join("a"), &data).unwrap();
+        std::fs::write(dst.join("a"), b"old").unwrap();
+        for cancel in [false, true] {
+            let mut t = tracker();
+            let stop = t.cancel.clone();
+            let part = dst.join(".a.rf-part");
+            t.on_progress = Box::new(move |_, _, name| {
+                if name.as_deref() == Some(crate::fastcopy::VERIFYING) {
+                    if cancel {
+                        stop.store(true, Ordering::Relaxed);
+                    } else {
+                        use std::os::unix::fs::FileExt;
+                        let file = std::fs::File::options().write(true).open(&part).unwrap();
+                        file.write_all_at(&[8], 1 << 20).unwrap();
+                    }
+                }
+            });
+            t.set_verify(Verify::Full);
+            let result = transfer(Transfer::Move, std::slice::from_ref(&src), &d.join("out"), &t);
+            if cancel { assert!(matches!(result, Ok(false))) } else { assert!(result.is_err()) }
+            assert!(t.results.lock().unwrap().is_empty());
+            assert_eq!(std::fs::read(src.join("a")).unwrap(), data);
+            assert_eq!(std::fs::read(dst.join("a")).unwrap(), b"old");
+            assert!(!dst.join(".a.rf-part").exists());
+        }
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     /// A directory merge takes the copy-and-remove path even on one filesystem.
@@ -1084,6 +1490,30 @@ mod tests {
         std::fs::write(d.join("x/y/z"), b"1").unwrap();
         assert!(delete_permanent(&[d.join("x")], &tracker()).unwrap());
         assert!(!d.join("x").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Go keeps its downloads in read-only folders. (Root can delete anything, so this says something only as another user.)
+    #[test]
+    fn read_only_folders_are_deleted_and_a_link_in_them_is_not_followed() {
+        let d = scratch("delete-read-only");
+        let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        let (module, outside) = (d.join("mod"), d.join("outside"));
+        std::fs::create_dir_all(module.join("sub")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("kept.txt"), "kept").unwrap();
+        std::fs::write(module.join("sub/a.go"), "a").unwrap();
+        std::os::unix::fs::symlink(&outside, module.join("link")).unwrap();
+        for p in [&module.join("sub"), &module, &outside] {
+            mode(p, 0o555);
+        }
+        let done = delete_permanent(&[module.clone()], &tracker());
+        let left = std::fs::metadata(&outside).unwrap().mode() & 0o777;
+        mode(&outside, 0o755);
+        assert!(done.unwrap());
+        assert!(!exists(&module));
+        assert_eq!(left, 0o555, "a folder the link leads to keeps its permissions");
+        assert!(outside.join("kept.txt").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 

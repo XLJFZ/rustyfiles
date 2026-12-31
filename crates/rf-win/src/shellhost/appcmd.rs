@@ -335,6 +335,8 @@ impl Outputs for SystemOutputs {
             Ok(m) => m,
             Err(e) => {
                 log::warn!("media key: Windows' media sessions cannot be asked: {e}");
+                // (Windows 10 with no Explorer: the player's window gets the key itself, issue 7773)
+                super::player::send_to_player(action);
                 return;
             }
         };

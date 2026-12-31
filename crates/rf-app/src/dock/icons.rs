@@ -273,6 +273,11 @@ pub fn forget_shared(key: &str) {
     LOADS.lock().unwrap_or_else(|p| p.into_inner()).retain(|((k, _), w)| k != key && w.strong_count() > 0);
 }
 
+/// [`forget_shared`] for every icon: Windows' theme changed.
+pub fn forget_all_shared() {
+    LOADS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+}
+
 /// The set of pictures a [`load_levels`] gave, ready to draw. UI thread.
 pub fn to_levels(bgra: Vec<rf_win::thumbs::Bgra>) -> Option<super::icon_levels::Levels> {
     let sizes: Vec<u32> = bgra.iter().map(|b| b.width).collect();

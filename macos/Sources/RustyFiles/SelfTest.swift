@@ -1585,8 +1585,48 @@ enum SelfTest {
                 after(1) {
                     check(wc.list.displayedFolder?.rowOf(name: "a.txt") != nil, "a folder that got access shows its files when the app comes to the front")
                     wc.close()
-                    done()
+                    sharedSort(root, then: done)
                 }
+            }
+        }
+    }
+
+    /// With "Remember the sort order" on, a sort chosen in one pane shows in the other one at once.
+    private static func sharedSort(_ root: URL, then done: @escaping () -> Void) {
+        let dirs = ["sort-one", "sort-two"].map { root.appendingPathComponent($0) }
+        for d in dirs {
+            try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+            for f in ["a.txt", "b.txt"] { FileManager.default.createFile(atPath: d.appendingPathComponent(f).path, contents: Data("1".utf8)) }
+        }
+        let d = UserDefaults.standard, keys = ["rememberSort", "sortScope", "syncLayout", "folderSorts", "sortKey", "descending"], was = keys.map { d.object(forKey: $0) }
+        let grouped = withoutGroups()
+        for k in keys { d.removeObject(forKey: k) }
+        let wc = BrowserWindowController(url: dirs[0])
+        wc.toggleDualPane(nil)
+        wc.navigate(to: dirs[0])
+        let left = wc.leftList, right = wc.rightList
+        func firsts() -> [String?] { [left, right].map { $0.folder?.item(row: 0)?.name } }
+        func later(_ next: @escaping @MainActor () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { MainActor.assumeIsolated(next) } }
+        later {
+            left.sort(by: .name, ascending: false)
+            check(firsts() == ["b.txt", "a.txt"], "a sort that is not remembered stays in its pane (got \(firsts()))")
+            left.sort(by: .name, ascending: true)
+            d.set(true, forKey: "rememberSort")
+            left.sort(by: .name, ascending: false)
+            check(firsts() == ["b.txt", "b.txt"] && !right.ascending, "a sort remembered for the folder shows in both panes (got \(firsts()))")
+            right.sort(by: .name, ascending: true)
+            check(firsts() == ["a.txt", "a.txt"] && left.ascending, "and from the other pane too (got \(firsts()))")
+            wc.navigate(to: dirs[1])
+            later {
+                left.sort(by: .name, ascending: false)
+                check(firsts() == ["b.txt", "a.txt"], "a pane with another folder keeps that folder's sort (got \(firsts()))")
+                d.set("all", forKey: "sortScope")
+                left.sort(by: .name, ascending: false)
+                check(firsts() == ["b.txt", "b.txt"], "a sort remembered for every folder shows in a pane with another folder (got \(firsts()))")
+                wc.close()
+                for (k, v) in zip(keys, was) { if let v { d.set(v, forKey: k) } else { d.removeObject(forKey: k) } }
+                grouped()
+                done()
             }
         }
     }
@@ -1739,9 +1779,44 @@ enum SelfTest {
                 check(!menu(atX: col.minX + 40).contains(String(localized: "Disk usage")),
                       "a right-click on a name opens the item's menu")
                 wc.close()
+                tabHistory(root)
                 done()
             }
         }
+    }
+
+    /// "Continue where you left off" keeps where each tab was before and the tabs closed.
+    private static func tabHistory(_ root: URL) {
+        let dirs = ["a", "b", "c"].map { root.appendingPathComponent("tab-history").appendingPathComponent($0, isDirectory: true) }
+        for d in dirs { try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true) }
+        func name(_ w: BrowserWindowController) -> String { w.current.lastPathComponent }
+        let wc = BrowserWindowController(url: dirs[0])
+        wc.navigate(to: dirs[1])
+        wc.navigate(to: dirs[2])
+        wc.goBack(nil)
+        wc.openTab(dirs[0], activate: true)
+        wc.closeTab(nil)
+        let saved = (try? JSONEncoder().encode(wc.session)).flatMap { try? JSONDecoder().decode(Sessions.Window.self, from: $0) }
+        wc.close()
+        guard let saved else { return check(false, "a session with its history is written and read") }
+        let again = BrowserWindowController(url: root)
+        again.restore(saved.tabs, active: saved.active, history: saved)
+        let opened = name(again)
+        again.goBack(nil)
+        let before = name(again)
+        again.goForward(nil)
+        again.goForward(nil)
+        check([opened, before, name(again)] == ["b", "a", "c"], "a tab opened again goes Back and Forward to where it was (got \(opened), \(before), \(name(again)))")
+        again.reopenClosedTab(nil)
+        check(again.tabURLs.count == 2 && again.tabURLs.last?.lastPathComponent == "a", "⇧⌘T brings back a tab closed before the start")
+        // the first tab's folder is gone: the second keeps its own history
+        let gone = Sessions.Window(tabs: [dirs[0].path + "-gone", dirs[1].path], active: 0, back: [[dirs[0].path], [dirs[2].path]])
+        again.restore(gone.tabs, active: 0, history: gone)
+        again.goBack(nil)
+        check(name(again) == "c", "a tab left out takes its own history with it (got \(name(again)))")
+        again.close()
+        let old = try? JSONDecoder().decode([Sessions.Window].self, from: Data(#"[{"tabs":["/"],"active":0}]"#.utf8))
+        check(old?.first?.tabs == ["/"], "a session written before there was a history still opens")
     }
 
     /// tags show as dots beside the name while the Tags column is off, at once when given from the
@@ -2950,7 +3025,7 @@ enum SelfTest {
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         for f in ["a.txt", "taken.txt"] { fm.createFile(atPath: dir.appendingPathComponent(f).path, contents: Data("a".utf8)) }
         @MainActor func next(_ cases: ArraySlice<(ViewMode, String, String)>) {
-            guard let (mode, name, what) = cases.first else { grouped(); return done() }
+            guard let (mode, name, what) = cases.first else { grouped(); return clickRename(dir, then: done) }
             let (list, window) = dropList(dir, mode)
             var error: String?
             list.onError = { error = $0 }
@@ -2973,6 +3048,60 @@ enum SelfTest {
         }
         next([(.details, "a/b.txt", "a name with a slash"), (.columns, String(repeating: "x", count: 300) + ".txt", "a name that is too long"),
               (.tiles, "taken.txt", "another file's name")])
+    }
+
+    /// A slow second click on the name of the item selected renames it in the grid layouts too.
+    private static func clickRename(_ dir: URL, then done: @escaping () -> Void) {
+        // (the test's app is not in front, so no window of it has the keyboard)
+        final class KeyWindow: NSWindow { override var isKeyWindow: Bool { true } }
+        // the first item is a folder: opening it opens no other program
+        try? FileManager.default.createDirectory(at: dir.appendingPathComponent("folder"), withIntermediateDirectories: true)
+        @MainActor func next(_ modes: ArraySlice<ViewMode>) {
+            guard let mode = modes.first else { return done() }
+            let (list, plain) = dropList(dir, mode)
+            let window = KeyWindow(contentRect: plain.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = list.card
+            window.orderBack(nil)
+            list.card.layoutSubtreeIfNeeded()
+            window.makeFirstResponder(list.tiles)
+            var opened = 0
+            list.onOpenFolder = { _ in opened += 1 }
+            /// A click on the first item's name, or on its picture; `then` a moment later, with whether its name is edited.
+            @MainActor func click(name: Bool, times: Int = 1, then: @escaping @MainActor (Bool) -> Void) {
+                guard let tile = (list.tiles.item(at: IndexPath(item: 0, section: 0)) as? TileItem)?.tile else { return then(false) }
+                let label = tile.label, text = label.cell?.cellSize(forBounds: label.bounds) ?? .zero
+                let p = name ? label.convert(NSPoint(x: label.alignment == .center ? label.bounds.midX : text.width / 2, y: text.height / 2), to: nil)
+                    : tile.picture.convert(NSPoint(x: tile.picture.bounds.midX, y: tile.picture.bounds.midY), to: nil)
+                for count in 1...times {
+                    let events = [NSEvent.EventType.leftMouseDown, .leftMouseUp].compactMap {
+                        NSEvent.mouseEvent(with: $0, location: p, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                           context: nil, eventNumber: 0, clickCount: count, pressure: 1)
+                    }
+                    // through the window, as a click comes: to the tile under it, and from there to the grid
+                    NSApp.postEvent(events[1], atStart: false)
+                    window.sendEvent(events[0])
+                    while let up = window.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .eventTracking, dequeue: true) { window.sendEvent(up) }
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + NSEvent.doubleClickInterval + 0.3) { MainActor.assumeIsolated { then(list.isRenaming) } }
+            }
+            click(name: true) { first in
+                let picked = list.selectedNames.count == 1
+                click(name: false) { picture in
+                    click(name: true, times: 2) { double in
+                        check(opened == 1 && !double, "\(mode): a double click on the name of the item selected opens it and does not rename (opened \(opened))")
+                        click(name: true) { second in
+                            check(picked && !first && !picture && second,
+                                  "\(mode): a second click on a name renames (first click \(first), on the picture \(picture), second \(second))")
+                            window.orderOut(nil)
+                            plain.orderOut(nil)
+                            next(modes.dropFirst())
+                        }
+                    }
+                }
+            }
+        }
+        next([.tiles, .cards, .list])
     }
 
     /// The keys that edit text stay with a name being edited: as menu shortcuts they came to the files first, and

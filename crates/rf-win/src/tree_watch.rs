@@ -32,8 +32,26 @@ pub fn watch_tree(dir: &Path, debounce: Duration, on_change: impl Fn(TreeChanges
         Rescan,
     }
     let (tx, rx) = crossbeam_channel::unbounded::<Ev>();
+    // as in [`crate::watch`]: past MAX_PATH notify needs the long form. Its reports then carry that form too, and the organizer
+    // compares them with the folder as it was given, so they are put back on it.
+    let target = if dir.as_os_str().len() >= 240 {
+        use std::os::windows::ffi::OsStringExt;
+        let mut long = crate::wide::long_path(dir);
+        long.pop(); // NUL
+        PathBuf::from(std::ffi::OsString::from_wide(&long))
+    } else {
+        dir.to_path_buf()
+    };
+    let (long, given) = (target.clone(), dir.to_path_buf());
     let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
-        Ok(ev) => {
+        Ok(mut ev) => {
+            if long != given {
+                for p in &mut ev.paths {
+                    if let Ok(rest) = p.strip_prefix(&long) {
+                        *p = given.join(rest);
+                    }
+                }
+            }
             if !matches!(ev.kind, notify::EventKind::Access(_)) {
                 let _ = tx.send(if ev.need_rescan() || ev.paths.is_empty() { Ev::Rescan } else { Ev::Paths(ev.paths) });
             }
@@ -42,7 +60,7 @@ pub fn watch_tree(dir: &Path, debounce: Duration, on_change: impl Fn(TreeChanges
             let _ = tx.send(Ev::Rescan);
         }
     })?;
-    w.watch(dir, RecursiveMode::Recursive)?;
+    w.watch(&target, RecursiveMode::Recursive)?;
     let on_change = Arc::new(on_change);
     let max_wait = debounce * 5;
     std::thread::Builder::new().name("rf-tree-watch".into()).spawn(move || {
@@ -110,5 +128,29 @@ mod tests {
         drop(w);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(found, "{:?}", got.lock().unwrap());
+    }
+
+    /// Past 260 characters the tree was not watched at all: a rule with subfolders never ran by itself.
+    #[test]
+    fn a_tree_past_260_characters_is_watched() {
+        let base = std::env::temp_dir().join(format!("rf-treewatch-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("a".repeat(120)).join("b".repeat(120));
+        std::fs::create_dir_all(dir.join("alt")).unwrap();
+        let got = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+        let g2 = got.clone();
+        let w = watch_tree(&dir, Duration::from_millis(100), move |c| g2.lock().unwrap().extend(c.paths)).map_err(|e| format!("{e:#}"));
+        std::thread::sleep(Duration::from_millis(100));
+        let file = dir.join("alt").join("x.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let start = Instant::now();
+        // (reported as it was asked for, not in the `\\?\` form: the organizer compares it with the rule's folder)
+        while w.is_ok() && !got.lock().unwrap().contains(&file) && start.elapsed() < Duration::from_secs(4) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let watched = w.map(drop);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(watched, Ok(()));
+        assert!(got.lock().unwrap().contains(&file), "{:?}", got.lock().unwrap());
     }
 }

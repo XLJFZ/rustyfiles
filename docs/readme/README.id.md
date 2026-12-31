@@ -90,6 +90,7 @@
 > bukan milik saya, dan unduhan yang ditawarkan rustyfiles.org bukan file kami. Tidak seorang pun dari rustyfiles akan meminta Anda menempelkan perintah ke
 > PowerShell atau kotak Run untuk menginstal atau memperbaikinya: komentar atau pesan yang meminta begitu adalah malware. GitHub menampilkan SHA-256 setiap file rilis
 > di sebelahnya, dan catatan setiap rilis diakhiri dengan hasil pemindaian VirusTotal.
+> rustyfiles tidak punya grup atau kanal di Telegram: grup yang menawarkan "beta" di sana bukan milik kami. Di luar GitHub, temukan kami di [Discord](https://discord.gg/rustyfiles), [X](https://x.com/rustyfilesapp), [Reddit](https://www.reddit.com/r/rustyfilesapp/), dan [YouTube](https://www.youtube.com/@rustyfilesapp).
 
 <p align="center">
   <a href="https://trendshift.io/repositories/346358?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-346358"><img alt="rustyfiles di Trendshift: repositori hari ini" src="https://trendshift.io/api/badge/trendshift/repositories/346358/daily" width="250" height="55"></a>
@@ -466,7 +467,7 @@ Explorer jika ada yang salah, dan mencopot pemasangan mengembalikan semuanya.
   <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, tombol di pusat kontrol, atau `rustyfiles --snip`;
   notifikasinya bisa menyalin teks dalam gambar, dibaca oleh OCR bawaan Windows.
 - **HyperMouse** (mati secara bawaan): gerakan penunjuk tampak kabur, dan penunjuk membesar
-  saat Anda menggoyangkan mouse.
+  saat Anda menggoyangkan mouse. Efek kabur gerakan ini terinspirasi dari ide [zox](https://github.com/Tcpzox).
 - **Kecerahan untuk setiap monitor.** Windows hanya punya penggeser untuk layar bawaan laptop; pusat kontrol
   Dock punya satu untuk tiap monitor. Monitor eksternal diatur lewat DDC/CI, yang didukung hampir semua
   monitor desktop keluaran lima belas tahun terakhir melalui DisplayPort, HDMI, dan DVI. Jika sebuah monitor tidak
@@ -683,6 +684,7 @@ pertama di atas inti yang sama, dan port Linux sedang tumbuh di main. Laporan bu
 ## Terdaftar di
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/), sebagai alternatif File Explorer
+- [TechSpot Downloads](https://www.techspot.com/downloads/7958-rustyfiles.html)
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity), di bagian Productivity
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager), di bagian File manager
 - [Scoop](https://scoop.sh), dari bucket miliknya sendiri (lihat [Instalasi](#install))

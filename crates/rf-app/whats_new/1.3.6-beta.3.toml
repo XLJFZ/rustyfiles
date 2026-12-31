@@ -1,0 +1,58 @@
+# The "What's new" page of 1.3.6-beta.3 (src/whats_new.rs), for someone coming from 1.3.6-beta.2. One file per release, betas included; a
+# new file is listed in `FILES` there. `icon` is a name from the `icon_named` table, `action` (optional) a Settings page from `action_place`.
+version = "1.3.6-beta.3"
+
+[title]
+en = "What's new in 1.3.6 beta 3"
+tr = "1.3.6 beta 3'te neler yeni"
+
+[subtitle]
+en = "A small beta of fixes, with 44 pull requests from 25 contributors since beta 2."
+tr = "Düzeltmelerle dolu küçük bir beta; beta 2'den bu yana 25 katkıcıdan 44 PR."
+
+[[card]]
+icon = "panel-bottom"
+action = "dock"
+[card.title]
+en = "The Dock uses less of your processor"
+tr = "Dock işlemcinizi daha az kullanıyor"
+[card.text]
+en = "A Dock that hides itself rests while it is away, and it no longer keeps the processor busy when a program run as administrator is in front."
+tr = "Kendini gizleyen Dock görünmezken dinleniyor; yönetici olarak çalışan bir program öndeyken de artık işlemciyi meşgul etmiyor."
+
+[[card]]
+icon = "keyboard"
+[card.title]
+en = "More Windows key shortcuts work"
+tr = "Daha çok Windows tuşu kısayolu çalışıyor"
+[card.text]
+en = "With rustyfiles as the Windows shell, Win+H asks for voice typing, Win+Space reaches the window you type in, and Win+. and Win+V open even when another program holds the Windows key."
+tr = "rustyfiles Windows kabuğuyken Win+H sesle yazmayı istiyor, Win+Boşluk yazdığınız pencereye ulaşıyor; Win+. ve Win+V, Windows tuşunu başka bir program tutsa da açılıyor."
+
+[[card]]
+icon = "sparkles"
+action = "desktop"
+[card.title]
+en = "The desktop is itself from the first second"
+tr = "Masaüstü ilk saniyeden yerli yerinde"
+[card.text]
+en = "Icons stand at their places right after sign-in, and the desktop stays when another program stops a shutdown."
+tr = "Simgeler oturum açılır açılmaz yerlerinde duruyor; başka bir program kapanmayı durdurursa masaüstü de yerinde kalıyor."
+
+[[card]]
+icon = "archive"
+[card.title]
+en = "Fewer files stuck in use"
+tr = "Kullanımda takılan dosya daha az"
+[card.text]
+en = "The preview pane lets go of a file when you rename it, and when you press Try again on a delete."
+tr = "Önizleme bölmesi, bir dosyayı yeniden adlandırdığınızda ve silerken Yeniden dene'ye bastığınızda o dosyayı bırakıyor."
+
+[[card]]
+icon = "eye"
+[card.title]
+en = "Start and the notifications answer sooner"
+tr = "Başlat ve bildirimler daha çabuk"
+[card.text]
+en = "Notifications open at once. Start shows shortcuts under the names Windows gives them, and Alt+F4 on the desktop starts on Shut down."
+tr = "Bildirimler hemen açılıyor. Başlat kısayolları Windows'un gösterdiği adlarla listeliyor, masaüstünde Alt+F4 de Bilgisayarı kapat seçili açılıyor."

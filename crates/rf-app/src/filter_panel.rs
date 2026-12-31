@@ -83,10 +83,7 @@ fn chips(id: &'static str) -> Stateful<Div> {
 fn pick(id: ElementId, sign: Option<AnyElement>, name: impl Into<SharedString>, on: bool, p: &Palette, run: impl Fn(&mut Window, &mut App) + 'static) -> Stateful<Div> {
     let name = name.into();
     let hover = p.hover;
-    h_flex()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(name.clone())
+    rf_ui::a11y::toggle_button(h_flex().id(id), name.clone(), on)
         .h(px(26.))
         .px_2()
         .gap_1p5()

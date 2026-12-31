@@ -30,7 +30,18 @@ pub enum InputEvent {
     Focus,
     Blur,
     Change,
+    /// The text has a Korean syllable in it that the input method is still composing, or had one until Backspace took it apart.
+    /// `Change` follows when it is done. Only for search boxes, which then read `search_text`: a field that checks its text or writes
+    /// into it waits for `Change`.
+    Composing,
     PressEnter { secondary: bool, shift: bool },
+}
+
+impl InputEvent {
+    /// Whether a search box has something new to search for.
+    pub fn changes_search(&self) -> bool {
+        matches!(self, InputEvent::Change | InputEvent::Composing)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -55,6 +66,10 @@ pub struct InputState {
     masked: bool,
     menu_enabled: bool,
     composition: Option<Composition>,
+    /// Waits until the typing rests, then sends `Composing`.
+    settling: Option<Task<()>>,
+    /// `Composing` was sent since the last `Change`.
+    told: bool,
     undo: Vec<Value>,
     redo: Vec<Value>,
     /// What the last edit took out of the text; `None` when that is not known (undo, several carets).

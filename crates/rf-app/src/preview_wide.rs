@@ -223,8 +223,7 @@ impl Preview {
         }
         let path2 = path.to_path_buf();
         Some(
-            div()
-                .id("hash-btn")
+            rf_ui::a11y::button(div().id("hash-btn"), t!("Hash hesapla (MD5, SHA…)"))
                 .px_3()
                 .py_1p5()
                 .rounded(theme::RADIUS_SM)

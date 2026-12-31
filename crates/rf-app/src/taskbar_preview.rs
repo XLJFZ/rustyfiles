@@ -161,8 +161,7 @@ impl Render for BarPreview {
                     .into_any_element(),
             };
             row = row.child(
-                v_flex()
-                    .id(("task", ix))
+                rf_ui::a11y::toggle_button(v_flex().id(("task", ix)), title.clone(), active)
                     .w(px(44.))
                     .h(px(44.))
                     .items_center()

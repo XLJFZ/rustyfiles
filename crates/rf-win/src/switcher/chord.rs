@@ -16,6 +16,11 @@
 //! modifier's release is never swallowed: the system would think the key is still down. `mask_alt` says Alt is being released after
 //! keys were swallowed: a lone Alt release lights up the menu bar of the program in front, so the hook must send one harmless key
 //! (a key no program has, such as `VK_E8`) between the last swallowed key and the release.
+//!
+//! ALT+SHIFT IS ALSO WINDOWS' KEYBOARD LANGUAGE. Windows changes the language when Alt and Shift go down and one of them comes up with
+//! no other key between, and it never sees the Tab of Alt+Shift+Tab, because the hook swallows it. So the same harmless key goes in
+//! for Shift too: with the first key swallowed under Shift (well before the release), and at Shift's release when Shift was only
+//! pressed and let go over the open switcher. Alt+Shift with no switcher is not touched and changes the language as ever.
 
 /// The keys the chord cares about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +41,8 @@ pub enum Key {
     Close,
     /// Either Alt key.
     Alt,
+    /// Either Shift key: never swallowed, looked at only for the mask key (see the top of this file).
+    Shift,
     /// Any other key (not swallowed, not used).
     Other,
 }
@@ -110,6 +117,7 @@ pub enum Effect {
 pub struct Reaction {
     pub swallow: bool,
     pub effect: Option<Effect>,
+    /// The hook must send its harmless key now: Alt or Shift is coming up after keys that Windows never saw.
     pub mask_alt: bool,
 }
 
@@ -136,6 +144,8 @@ pub struct Chord {
     swallowed: u16,
     /// A key was swallowed while Alt was down: the next Alt release needs the mask key.
     tainted: bool,
+    /// The mask key has gone in since Shift went down: holding Shift and pressing Tab again (or its auto repeat) needs no other.
+    shift_masked: bool,
 }
 
 impl Default for Chord {
@@ -146,7 +156,7 @@ impl Default for Chord {
 
 impl Chord {
     pub fn new() -> Chord {
-        Chord { state: State::Closed, swallowed: 0, tainted: false }
+        Chord { state: State::Closed, swallowed: 0, tainted: false, shift_masked: false }
     }
 
     pub fn is_open(&self) -> bool {
@@ -174,17 +184,23 @@ impl Chord {
         self.swallowed & key.bit() != 0
     }
 
-    fn swallow_down(&mut self, key: Key, alt: bool) {
+    /// Keeps the swallowed press, and says whether the mask key has to go in with it (the first one under Alt+Shift).
+    fn swallow_down(&mut self, key: Key, alt: bool, shift: bool) -> bool {
         self.swallowed |= key.bit();
         if alt {
             self.tainted = true;
         }
+        alt && shift && !std::mem::replace(&mut self.shift_masked, true)
     }
 
     /// One key event.
     pub fn feed(&mut self, k: KeyInput) -> Reaction {
         if k.injected {
             return Reaction::NOTHING;
+        }
+        if k.key == Key::Shift {
+            let masked = std::mem::take(&mut self.shift_masked);
+            return Reaction { mask_alt: !k.down && !masked && self.is_open_held(), ..Reaction::NOTHING };
         }
         // a release: Alt's own decides, other keys follow their press
         if !k.down {
@@ -210,8 +226,8 @@ impl Chord {
                     _ => return Reaction::NOTHING,
                 };
                 self.state = State::Open { held: true };
-                self.swallow_down(k.key, true);
-                Reaction::swallowed(Effect::Open { scope, backwards: k.shift })
+                let mask_alt = self.swallow_down(k.key, true, k.shift);
+                Reaction { mask_alt, ..Reaction::swallowed(Effect::Open { scope, backwards: k.shift }) }
             }
             State::Open { .. } => {
                 let effect = match k.key {
@@ -224,13 +240,13 @@ impl Chord {
                     Key::Escape => Effect::Cancel,
                     Key::Close => Effect::Close,
                     // Alt pressed again (auto repeat) or any other key: not ours
-                    Key::Alt | Key::Other => return Reaction::NOTHING,
+                    Key::Alt | Key::Shift | Key::Other => return Reaction::NOTHING,
                 };
-                self.swallow_down(k.key, k.alt);
+                let mask_alt = self.swallow_down(k.key, k.alt, k.shift);
                 if matches!(effect, Effect::Choose | Effect::Cancel) {
                     self.state = State::Closed;
                 }
-                Reaction::swallowed(effect)
+                Reaction { mask_alt, ..Reaction::swallowed(effect) }
             }
         }
     }
@@ -277,6 +293,62 @@ mod tests {
         let mut c = Chord::new();
         let r = c.feed(alt_tab().with_shift());
         assert_eq!(r.effect, Some(Effect::Open { scope: Scope::AllWindows, backwards: true }));
+    }
+
+    /// Windows changes the keyboard language when Alt and Shift come up with nothing between: it must see a key between them, and
+    /// before Shift comes up. One is enough for as long as Shift is held.
+    #[test]
+    fn stepping_back_with_shift_puts_the_mask_key_in_before_shift_comes_up() {
+        for first in [Key::Tab, Key::Grave] {
+            let mut c = Chord::new();
+            c.feed(KeyInput::down(Key::Alt));
+            assert_eq!(c.feed(KeyInput::down(Key::Shift).with_alt()), Reaction::NOTHING, "Shift itself is Windows' to see");
+            let press = KeyInput::down(first).with_alt().with_shift();
+            assert!(c.feed(press).mask_alt, "{first:?}: the first key swallowed under Alt+Shift");
+            assert!(!c.feed(press).mask_alt, "its auto repeat needs no other");
+            assert_eq!(c.feed(KeyInput::up(Key::Shift).with_alt()), Reaction::NOTHING, "already masked");
+            // Shift again in the same hold of Alt, this time with an arrow key
+            c.feed(KeyInput::down(Key::Shift).with_alt());
+            assert!(c.feed(KeyInput::down(Key::Left).with_alt().with_shift()).mask_alt);
+            c.feed(KeyInput::up(Key::Shift).with_alt());
+            assert!(!c.feed(KeyInput::down(Key::Right).with_alt()).mask_alt, "no Shift, no language to keep");
+            assert!(c.feed(KeyInput::up(Key::Alt)).mask_alt, "Alt's own release is masked as before");
+        }
+    }
+
+    #[test]
+    fn shift_alone_over_the_open_switcher_is_masked_at_its_release() {
+        let mut c = Chord::new();
+        c.feed(alt_tab());
+        c.feed(KeyInput::up(Key::Tab));
+        assert!(!c.feed(KeyInput::down(Key::Shift).with_alt()).mask_alt);
+        let r = c.feed(KeyInput::up(Key::Shift).with_alt());
+        assert_eq!(r, Reaction { mask_alt: true, ..Reaction::NOTHING }, "never swallowed, nothing chosen");
+        assert!(c.is_open_held());
+    }
+
+    /// Alt+Shift is how many people change the language: with no switcher it stays Windows', in either order (issue 3569).
+    #[test]
+    fn alt_shift_without_the_switcher_still_changes_the_language() {
+        let all_plain = |c: &mut Chord| {
+            for keys in [[Key::Alt, Key::Shift], [Key::Shift, Key::Alt]] {
+                for up in [keys, [keys[1], keys[0]]] {
+                    let seq = [KeyInput::down(keys[0]), KeyInput::down(keys[1]), KeyInput::up(up[0]), KeyInput::up(up[1])];
+                    assert!(fed(c, &seq).iter().all(|r| *r == Reaction::NOTHING));
+                }
+            }
+        };
+        let mut c = Chord::new();
+        all_plain(&mut c);
+        fed(&mut c, &[alt_tab().with_shift(), KeyInput::up(Key::Tab), KeyInput::up(Key::Shift), KeyInput::up(Key::Alt)]);
+        all_plain(&mut c);
+        // opened by a command, no Alt chord: Alt+Shift over it is the user's own too
+        c.open_by_command();
+        all_plain(&mut c);
+        // Escape put the switcher away, Alt is still down: from here on Shift is Windows' again
+        let mut c = Chord::new();
+        fed(&mut c, &[alt_tab(), KeyInput::down(Key::Escape).with_alt()]);
+        assert!(fed(&mut c, &[KeyInput::down(Key::Shift), KeyInput::up(Key::Shift)]).iter().all(|r| *r == Reaction::NOTHING));
     }
 
     #[test]
@@ -451,7 +523,7 @@ mod tests {
         is_copy::<Chord>();
         is_copy::<Reaction>();
         // every key has its own bit in a 16-bit set
-        let all = [Key::Tab, Key::Grave, Key::Left, Key::Right, Key::Up, Key::Down, Key::Enter, Key::Escape, Key::Alt, Key::Other];
+        let all = [Key::Tab, Key::Grave, Key::Left, Key::Right, Key::Up, Key::Down, Key::Enter, Key::Escape, Key::Close, Key::Alt, Key::Shift, Key::Other];
         let mut seen = 0u16;
         for k in all {
             assert_eq!(seen & k.bit(), 0, "{k:?} shares a bit");

@@ -133,7 +133,10 @@ fn open(w: &Want, cx: &mut App) -> Option<Strip> {
     // Exactly the strip and nothing around it: the toolkit opened the pop-up taller than asked (about 39 px for 10) and Windows drew its
     // 1 px frame along the bottom, a grey line through the middle of the bar (seen on both monitors). The window is put at the rectangle,
     // its frame's colour is none, and its region is the rectangle, which also cuts off whatever the system draws around it.
-    rf_win::window::place_quietly(hwnd, [rect.left, rect.top, rect.right, rect.bottom]);
+    // The window keeps Windows' invisible frame (8 px left, right and below at 100 %): without room for it the snow stopped 8 px before
+    // both ends of the bar (Discord, 2026-12-30).
+    let outer = rf_win::dock::panel::outer_for_client(rect, rf_win::dock::panel::frame_insets(hwnd));
+    rf_win::window::place_quietly(hwnd, [outer.left, outer.top, outer.right, outer.bottom]);
     rf_win::window::set_border_color(hwnd, 0xFFFF_FFFE);
     rf_win::dock::hit::set_region(hwnd, &[rf_win::dock::hit::Part::Rect(Rect::new(0, 0, rect.width(), rect.height()))]);
     rf_win::window::set_click_through(hwnd);

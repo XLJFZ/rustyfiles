@@ -20,6 +20,12 @@ pub(crate) fn item_names(paths: &[PathBuf]) -> Vec<String> {
     paths.iter().map(|p| rf_core::history::display_name(p)).collect()
 }
 
+/// The names the list shows for a shell folder's items (a phone's): the names the file list shows. Their paths are parsing names
+/// whose last part is a shell id (`{B970C630-0000-0000-0000-000000000000}`), so [`item_names`] would list those.
+pub(crate) fn shell_item_names(items: &[rf_win::shellfolder::ShellChild]) -> Vec<String> {
+    items.iter().map(|c| c.name.clone()).collect()
+}
+
 /// What the target box holds, made into the folder to copy or move into: its edges trimmed and quotes taken off. `None` when it is
 /// empty. Pure.
 pub(crate) fn target_from_text(text: &str) -> Option<PathBuf> {
@@ -33,6 +39,16 @@ fn is_shell_target(p: &Path) -> bool {
     rf_core::hyperdrive::is_cloud(p) || p.to_string_lossy().starts_with("::") || rf_win::ftp::is_remote(p)
 }
 
+/// The most names the list shows; the rest are counted in a last row ("and 12 more"), as the Status Center's cards count them.
+const LIST_MOST: usize = 100;
+
+/// The rows of the list: at most `most` names, and how many are left out. Pure.
+pub(crate) fn listed(names: &[String], most: usize) -> (Vec<String>, usize) {
+    let shown: Vec<String> = names.iter().take(most).cloned().collect();
+    let left = names.len() - shown.len();
+    (shown, left)
+}
+
 /// Whether a typed target says where it is by itself: a whole path of a disk or a share, or a shell place. Pure.
 pub(crate) fn is_whole_target(p: &Path) -> bool {
     p.is_absolute() || is_shell_target(p)
@@ -42,6 +58,8 @@ pub(crate) fn is_whole_target(p: &Path) -> bool {
 struct Confirm {
     target: Option<Entity<InputState>>,
     names: Vec<SharedString>,
+    /// How many items the list leaves out (past [`LIST_MOST`]).
+    left: usize,
     /// The keyboard's place when there is no box (a delete): inside the dialog, so its Enter and Esc reach it.
     focus: FocusHandle,
     _sub: Option<Subscription>,
@@ -64,8 +82,15 @@ impl Render for Confirm {
             .border_color(p.border)
             .bg(p.content_bg)
             .py_1();
+        // (each row keeps its height and the list scrolls: a row that truncates its text may shrink in a flex column, so with more
+        // names than the 220 px hold the rows were squeezed to a pixel each and the names showed as dashes, e.g. a Delete of 22 items)
         for name in &self.names {
-            list = list.child(div().px_2().py(px(2.)).text_sm().text_color(p.text).truncate().child(name.clone()));
+            list = list.child(div().flex_shrink_0().px_2().py(px(2.)).text_sm().text_color(p.text).truncate().child(name.clone()));
+        }
+        if self.left > 0 {
+            list = list.child(
+                div().flex_shrink_0().px_2().py(px(2.)).text_sm().text_color(p.text_tertiary).child(t!("ve {n} öğe daha").replace("{n}", &self.left.to_string())),
+            );
         }
         v_flex().w_full().gap_2().track_focus(&self.focus).children(target).child(list)
     }
@@ -86,6 +111,7 @@ fn body(names: Vec<String>, target_text: Option<String>, made: Rc<RefCell<Option
             window.focus(&handle, cx);
         }
         *made.borrow_mut() = target.clone();
+        let (names, left) = listed(&names, LIST_MOST);
         let names: Vec<SharedString> = names.into_iter().map(SharedString::from).collect();
         let view = cx.new(|cx| {
             let sub = target.as_ref().map(|i| {
@@ -96,7 +122,7 @@ fn body(names: Vec<String>, target_text: Option<String>, made: Rc<RefCell<Option
                     }
                 })
             });
-            Confirm { target, names, focus: cx.focus_handle(), _sub: sub }
+            Confirm { target, names, left, focus: cx.focus_handle(), _sub: sub }
         });
         let (keys, enter) = (view.clone(), view.clone());
         Body {
@@ -115,15 +141,16 @@ fn body(names: Vec<String>, target_text: Option<String>, made: Rc<RefCell<Option
 }
 
 /// F5 / F6: asks where `paths` go (`target` is what the box holds at first, the other pane's folder) and, when OK is pressed, calls
-/// `run` with the folder. A folder of a disk that is not there yet is made first, on a worker.
-pub(crate) fn show_transfer(kind: Transfer, paths: Vec<PathBuf>, target: String, window: &mut Window, cx: &mut App) {
+/// `run` with the folder. A folder of a disk that is not there yet is made first, on a worker. `names`: what the list shows for each
+/// item, the names the file list shows (a phone's items have shell ids for the last part of their paths).
+pub(crate) fn show_transfer(kind: Transfer, paths: Vec<PathBuf>, names: Vec<String>, target: String, window: &mut Window, cx: &mut App) {
     let n = crate::i18n::items(paths.len());
     let (title, message) = match kind {
         Transfer::Copy => (t!("Kopyala"), t!("{items} şuraya kopyalansın:").replace("{items}", &n)),
         Transfer::Move => (t!("Taşıma"), t!("{items} şuraya taşınsın:").replace("{items}", &n)),
     };
     let made: Rc<RefCell<Option<Entity<InputState>>>> = Rc::default();
-    let form = body(item_names(&paths), Some(target), made.clone());
+    let form = body(names, Some(target), made.clone());
     let ok = Button::new(t!("Tamam"), Kind::Primary, move |_, _, cx| {
         let Some(input) = made.borrow().clone() else { return Ok(()) };
         let text = input.read(cx).value().to_string();
@@ -209,9 +236,28 @@ mod tests {
         assert!(!is_whole_target(Path::new(r"sub\folder")));
     }
 
+    /// A long list shows its first names and counts the rest.
+    #[test]
+    fn a_long_list_counts_what_it_leaves_out() {
+        let names: Vec<String> = (0..22).map(|i| format!("IMG_{i:04}.jpg")).collect();
+        assert_eq!(super::listed(&names, 100), (names.clone(), 0));
+        let (shown, left) = super::listed(&names, 8);
+        assert_eq!((shown.len(), left), (8, 14));
+        assert_eq!(shown[0], "IMG_0000.jpg");
+    }
+
     #[test]
     fn the_list_names_each_item_by_its_last_part() {
         let names = item_names(&[PathBuf::from(r"C:\a\report.txt"), PathBuf::from(r"C:\a\Photos")]);
         assert_eq!(names, vec!["report.txt".to_string(), "Photos".to_string()]);
+    }
+
+    /// A phone's item is listed by the name the file list shows, not by the last part of its parsing name.
+    #[test]
+    fn a_phone_item_is_listed_by_its_shown_name() {
+        let parsing = r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\?\usb#vid_04e8\SID-{10001,,1}\{EF5D3DB3}\{81246A98}\{B970C630-0000-0000-0000-000000000000}";
+        let item = rf_win::shellfolder::ShellChild { name: "20250328_105620.jpg".into(), parsing: parsing.into(), is_folder: false, fs_path: None, size: Some(12345), modified_ms: None, created_ms: None };
+        assert_eq!(super::shell_item_names(std::slice::from_ref(&item)), vec!["20250328_105620.jpg".to_string()]);
+        assert_eq!(item_names(&[PathBuf::from(parsing)]), vec!["{B970C630-0000-0000-0000-000000000000}".to_string()], "what the path alone gives");
     }
 }

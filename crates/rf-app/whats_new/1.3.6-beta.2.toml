@@ -1,0 +1,76 @@
+# The "What's new" page of 1.3.6-beta.2 (src/whats_new.rs), for someone coming from 1.3.6-beta.1. One file per release, betas included; a
+# new file is listed in `FILES` there. `icon` is a name from the `icon_named` table, `action` (optional) a Settings page from `action_place`.
+version = "1.3.6-beta.2"
+
+[title]
+en = "What's new in 1.3.6 beta 2"
+tr = "1.3.6 beta 2'de neler yeni"
+
+[subtitle]
+en = "Mostly fixes, with 174 pull requests from 53 contributors since beta 1."
+tr = "Çoğu düzeltme; beta 1'den bu yana 53 katkıcıdan 174 PR."
+
+[[card]]
+icon = "refresh"
+[card.title]
+en = "The Recycle Bin opens again"
+tr = "Geri Dönüşüm Kutusu yeniden açılıyor"
+[card.text]
+en = "In beta 1, opening it closed rustyfiles when more than one drive had deleted files. Folders with some Greek file names no longer do that either."
+tr = "Beta 1'de, birden çok sürücüde silinmiş dosya varken kutuyu açmak rustyfiles'ı kapatıyordu. Bazı Yunanca dosya adları olan klasörler de artık kapatmıyor."
+
+[[card]]
+icon = "panel-bottom"
+action = "dock"
+[card.title]
+en = "The wheel does more on the Dock"
+tr = "Tekerlek Dock'ta daha çok iş yapıyor"
+[card.text]
+en = "The right island turns into a volume bar while you scroll, and the wheel over an app changes that app's volume. Switches add brightness and the clipboard history."
+tr = "Siz kaydırırken sağ ada bir ses çubuğuna dönüşüyor; uygulamanın üzerinde tekerlek o uygulamanın sesini değiştiriyor. Anahtarlarla parlaklık ve pano geçmişi de ekleniyor."
+
+[[card]]
+icon = "sparkles"
+action = "desktop"
+[card.title]
+en = "Desktop names are easier to read"
+tr = "Masaüstündeki adlar daha kolay okunuyor"
+[card.text]
+en = "Each name stands on a soft, darkened piece of your wallpaper, so it stays clear on bright pictures too."
+tr = "Her ad, duvar kâğıdınızın yumuşak ve koyulaştırılmış bir parçasının üzerinde duruyor; parlak resimlerde de okunuyor."
+
+[[card]]
+icon = "archive"
+[card.title]
+en = "Your files are safer"
+tr = "Dosyalarınız daha güvende"
+[card.text]
+en = "Copies that stop halfway, server downloads, undo and changes inside a ZIP no longer replace or lose a file that was there."
+tr = "Yarıda kalan kopyalar, sunucudan indirmeler, geri alma ve ZIP içindeki değişiklikler artık orada duran bir dosyanın yerine geçmiyor ya da onu kaybettirmiyor."
+
+[[card]]
+icon = "hard-drive"
+[card.title]
+en = "Very long paths work"
+tr = "Çok uzun yollar çalışıyor"
+[card.text]
+en = "Properties, previews, video and sound conversion, tags, Duplicates and the organizer work past 260 characters."
+tr = "Özellikler, önizlemeler, video ve ses dönüştürme, etiketler, Yinelenenler ve düzenleyici 260 karakterden uzun yollarda da çalışıyor."
+
+[[card]]
+icon = "keyboard"
+[card.title]
+en = "Better as the Windows shell"
+tr = "Windows kabuğu olarak daha iyi"
+[card.text]
+en = "Ctrl+Esc opens Start, Win+X opens the system menu, Start takes a path such as %appdata%, and programs hear that they may show notifications."
+tr = "Ctrl+Esc Başlat'ı, Win+X sistem menüsünü açıyor; Başlat %appdata% gibi bir yolu kabul ediyor ve programlar bildirim gösterebileceklerini öğreniyor."
+
+[[card]]
+icon = "zap"
+[card.title]
+en = "Pictures and big folders are quicker"
+tr = "Resimler ve büyük klasörler daha hızlı"
+[card.text]
+en = "Big PNG and Photoshop files appear sooner in the preview pane, and large folders sort and filter faster."
+tr = "Büyük PNG ve Photoshop dosyaları önizleme bölmesinde daha çabuk görünüyor; büyük klasörler daha hızlı sıralanıp süzülüyor."

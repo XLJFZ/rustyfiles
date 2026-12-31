@@ -9,6 +9,7 @@
 //! host when opening or switching away from a previewed PDF (issue 471).
 
 use std::cell::RefCell;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 
@@ -622,6 +623,22 @@ fn mf_create() -> Option<MfpCreate> {
     })
 }
 
+/// Gives the player `path` as a source read from a byte stream of the file, which does take the `\\?\` form.
+fn give_stream(mp: &windows::Win32::Media::MediaFoundation::IMFPMediaPlayer, path: &Path) -> windows_core::Result<()> {
+    use windows::Win32::Media::MediaFoundation::*;
+    let (long, name) = (crate::wide::long_path(path), wide(path));
+    // SAFETY: both strings end in a zero; the objects live as long as the player needs them
+    unsafe {
+        let stream = MFCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_NONE, PCWSTR(long.as_ptr()))?;
+        let (mut kind, mut source) = (MF_OBJECT_INVALID, None);
+        // (of the name only the ending is used, to tell the kind of file)
+        MFCreateSourceResolver()?.CreateObjectFromByteStream(&stream, PCWSTR(name.as_ptr()), MF_RESOLUTION_MEDIASOURCE.0 as u32, None, &mut kind, &mut source)?;
+        let mut item = None;
+        mp.CreateMediaItemFromObject(source.as_ref(), true, 0, Some(&mut item))?;
+        mp.SetMediaItem(item.as_ref())
+    }
+}
+
 /// Plays `path` with our own player; `rect` (screen pixels) shows its video over the pane,
 /// `None` plays without a visible window (audio). Re-pressing play on the same file resumes.
 /// Call on the shell STA thread.
@@ -644,7 +661,10 @@ pub fn media_play_from(owner: isize, path: &Path, rect: Option<RECT>, start: Opt
             emit(MediaEvent::Failed(path.to_path_buf()));
             return;
         };
+        // (past 260 characters MFPlay takes no path, with `\\?\` or without: the player is made empty and given the file after)
+        let long = path.as_os_str().encode_wide().count() >= 260;
         let w = wide(path);
+        let url = if long { PCWSTR::null() } else { PCWSTR(w.as_ptr()) };
         let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
         let events: IMFPMediaPlayerCallback = PlayerEvents { path: path.to_path_buf() }.into();
         // SAFETY: the documented MFPCreateMediaPlayer signature; `raw` receives an owned reference, `events` lives as long as the
@@ -654,7 +674,7 @@ pub fn media_play_from(owner: isize, path: &Path, rect: Option<RECT>, start: Opt
         // Shutdown, every player re-created on this host renders black and never starts (the
         // timeline stays put). Opting out keeps MFPlay rendering into our own window on every play.
         // The flag is a no-op outside Remote Desktop Services.
-        let hr = unsafe { create(PCWSTR(w.as_ptr()), windows_core::BOOL(0), MFP_OPTION_NO_REMOTE_DESKTOP_OPTIMIZATION, events.as_raw(), hwnd, &mut raw) };
+        let hr = unsafe { create(url, windows_core::BOOL(0), MFP_OPTION_NO_REMOTE_DESKTOP_OPTIMIZATION, events.as_raw(), hwnd, &mut raw) };
         if hr.is_err() || raw.is_null() {
             log::info!("media player: can't open {} ({hr:?})", path.display());
             emit(MediaEvent::Failed(path.to_path_buf()));
@@ -662,6 +682,13 @@ pub fn media_play_from(owner: isize, path: &Path, rect: Option<RECT>, start: Opt
         }
         // SAFETY: a non-null IMFPMediaPlayer pointer whose reference we now own
         let mp = unsafe { IMFPMediaPlayer::from_raw(raw) };
+        if long && let Err(e) = give_stream(&mp, path) {
+            log::info!("media player: can't open {} ({e:?})", path.display());
+            // SAFETY: the player made above, not kept anywhere else
+            let _ = unsafe { mp.Shutdown() };
+            emit(MediaEvent::Failed(path.to_path_buf()));
+            return;
+        }
         HOST.with(|h| {
             if let Some(x) = h.borrow_mut().as_mut() {
                 x.player = Some(Player { path: path.to_path_buf(), mp, pending_play: 0, asked: None, start_at: start, _events: events });
@@ -1020,7 +1047,7 @@ pub fn show(owner: isize, path: &Path, rect: RECT, colors: &Colors) -> bool {
 /// Like [`show`], cancelling without attaching if [`begin_show`], [`detach_for_hide`], or
 /// [`detach_from`] advanced the generation while the handler was loading (issue 471).
 pub fn show_gen(epoch: u64, owner: isize, path: &Path, rect: RECT, colors: &Colors) -> bool {
-    if GEN.load(Ordering::SeqCst) != epoch || !owner_can_show(owner) || stopped_answering(path) {
+    if GEN.load(Ordering::SeqCst) != epoch || !owner_can_show(owner) || stopped_answering(path) || kept_off(path) {
         return false;
     }
     let Some(hwnd) = ensure_host_window(HostKind::Handler) else { return false };
@@ -1315,7 +1342,10 @@ fn load_from(hwnd: HWND, path: &Path, copy: Option<&windows::Win32::System::Com:
             ph.cast::<IInitializeWithStream>().ok()?.Initialize(copy, STGM_READ.0).ok()?;
             ok = true;
         } else if let Ok(init) = ph.cast::<IInitializeWithStream>() {
-            if let Ok(stream) = SHCreateStreamOnFileEx(PCWSTR(wpath.as_ptr()), (STGM_READ | STGM_SHARE_DENY_NONE).0, 0, false, None) {
+            // (the `\\?\` form for the stream alone: past 260 characters a plain path is not found here and the pane stayed empty;
+            // the shell's item below takes only the plain one)
+            let long = crate::wide::long_path(path);
+            if let Ok(stream) = SHCreateStreamOnFileEx(PCWSTR(long.as_ptr()), (STGM_READ | STGM_SHARE_DENY_NONE).0, 0, false, None) {
                 ok = init.Initialize(&stream, STGM_READ.0).is_ok();
             }
         }
@@ -1399,6 +1429,23 @@ pub fn release_paths(paths: &[PathBuf], limit: std::time::Duration) -> bool {
         log::info!("preview: let go of the file it showed before it is deleted");
     }
     released
+}
+
+/// How long [`keep_off`] holds: long enough for the pane's next frames after a question closed and for the try itself.
+const KEEP_OFF: std::time::Duration = std::time::Duration::from_secs(5);
+
+static KEPT_OFF: std::sync::Mutex<Option<(Vec<PathBuf>, std::time::Instant)>> = std::sync::Mutex::new(None);
+
+/// `paths` are not loaded into the preview for a moment. Call before [`release_paths`] when an operation on them is tried again.
+///
+/// WHY (issue 8326): the preview is hidden while a question stands over it and comes back in the frame after the answer. That could
+/// be just after `release_paths` had looked and found nothing: the file was then opened again under the second try, every time.
+pub fn keep_off(paths: &[PathBuf]) {
+    *KEPT_OFF.lock().unwrap() = Some((paths.to_vec(), std::time::Instant::now()));
+}
+
+fn kept_off(path: &Path) -> bool {
+    KEPT_OFF.lock().unwrap().as_ref().is_some_and(|(paths, since)| since.elapsed() < KEEP_OFF && paths.iter().any(|p| path.starts_with(p)))
 }
 
 /// The host window, its currently attached owner, and the latest owner with a pending show —
@@ -1577,6 +1624,61 @@ mod mf_tests {
             if let Some(old) = HOST.with(|h| h.borrow_mut().take()) {
                 destroy_host(old);
             }
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// MFPlay was given the path, and past 260 characters it takes none: a video or a sound only said it could not be played.
+    #[test]
+    fn a_file_past_260_characters_plays() {
+        use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::thread::spawn(move || {
+            crate::shell::ensure_com();
+            let (tx, rx) = std::sync::mpsc::channel();
+            set_media_events(move |e| {
+                let _ = tx.send(e);
+            });
+            let base = std::env::temp_dir().join(format!("rf-media-long-{}", std::process::id()));
+            let deep = base.join("a".repeat(120)).join("b".repeat(120));
+            std::fs::create_dir_all(&deep).unwrap();
+            // half a second of silence, 8 kHz
+            let mut wav = [b"RIFF".as_slice(), &8036u32.to_le_bytes(), b"WAVEfmt ", &[16, 0, 0, 0, 1, 0, 1, 0, 0x40, 0x1F, 0, 0, 0x80, 0x3E, 0, 0, 2, 0, 16, 0], b"data"].concat();
+            wav.extend(8000u32.to_le_bytes());
+            wav.resize(wav.len() + 8000, 0);
+            let plays = |file: &Path| {
+                std::fs::write(file, &wav).unwrap();
+                media_play(0, file, None);
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                let plays = loop {
+                    let mut msg = MSG::default();
+                    while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                        unsafe { DispatchMessageW(&msg) };
+                    }
+                    if rx.try_recv().is_ok() || std::time::Instant::now() > until {
+                        break false;
+                    }
+                    if media_state().is_some_and(|s| s.position > 0.0) {
+                        break true;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                };
+                hide();
+                plays
+            };
+            // (a machine with no sound device plays neither)
+            let (short, long) = (plays(&base.join("a.wav")), plays(&deep.join("a.wav")));
+            set_media_events(|_| {});
+            if let Some(old) = HOST.with(|h| h.borrow_mut().take()) {
+                destroy_host(old);
+            }
+            let _ = std::fs::remove_dir_all(&base);
+            if !short {
+                eprintln!("no sound can be played here, skipped");
+                return;
+            }
+            assert!(long, "it was said not to play");
         })
         .join()
         .unwrap();
@@ -1918,6 +2020,39 @@ mod mf_tests {
         }
         run_sta(Box::new(|| {}));
     }
+
+    /// The stream a handler reads was asked for with a plain path: past 260 characters the pane stayed empty.
+    #[test]
+    fn a_file_past_260_characters_is_previewed() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW};
+
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("rf-preview-long-{}", std::process::id()));
+        let deep = base.join("a".repeat(120)).join("b".repeat(120));
+        std::fs::create_dir_all(&deep).unwrap();
+        let (short, long) = (base.join("a.txt"), deep.join("a.txt"));
+        std::fs::write(&short, b"hello").unwrap();
+        std::fs::write(&long, b"hello").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::sta::run_preview(move |_| {
+            let shown = [short, long].map(|path| unsafe {
+                let window = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_OVERLAPPEDWINDOW, 0, 0, 400, 300, None, None, None, None).unwrap();
+                let rect = RECT { left: 0, top: 0, right: 300, bottom: 200 };
+                let handler = load_from(window, &path, None, rect, &Colors { background: 0xFFFFFF, text: 0x000000 });
+                let shown = handler.is_some();
+                if let Some(h) = handler {
+                    let _ = h.Unload();
+                }
+                let _ = DestroyWindow(window);
+                shown
+            });
+            let _ = tx.send(shown);
+        });
+        let shown = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+        // (a PC with no text previewer shows neither)
+        assert_eq!(shown[1], shown[0], "short {}, long {}", shown[0], shown[1]);
+    }
 }
 
 #[cfg(test)]
@@ -2199,5 +2334,19 @@ mod lookup_tests {
             lookup_handler_with("pdf", &half_braced),
             HandlerLookup::Unregistered { ext: "pdf".into(), clsid: "{3A84F9C2-6164-485C-A7D9-4B27F8AC009E".into() }
         );
+    }
+}
+
+#[cfg(test)]
+mod keep_off_tests {
+    use super::*;
+
+    #[test]
+    fn a_file_tried_again_is_not_loaded_for_a_moment() {
+        keep_off(&[PathBuf::from(r"C:\docs\a.pdf"), PathBuf::from(r"C:\old")]);
+        assert!(kept_off(Path::new(r"C:\docs\a.pdf")) && kept_off(Path::new(r"C:\old\in\b.docx")));
+        assert!(!kept_off(Path::new(r"C:\docs\a.pdf.pdf")) && !kept_off(Path::new(r"C:\docs")), "another file, the folder around it");
+        KEPT_OFF.lock().unwrap().as_mut().unwrap().1 -= KEEP_OFF;
+        assert!(!kept_off(Path::new(r"C:\docs\a.pdf")), "over");
     }
 }

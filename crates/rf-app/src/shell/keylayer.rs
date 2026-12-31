@@ -104,17 +104,28 @@ pub fn combos_wanted(win_key: bool, mode: Option<ShellMode>) -> bool {
     win_key && mode == Some(ShellMode::Shell)
 }
 
+/// The mode the registered hotkeys go by: with no Explorer they are ours only in a session where rustyfiles is the shell (`ours`: the
+/// guard started this host as one). WHY (issue 8455): beside Explorer the mode is `Shell` too for the moment Explorer takes to start
+/// again. The chords were registered in that moment, Explorer could not register its own when it came back, and they were given up a
+/// moment later: Win+D, Win+Shift+S and the like then answered nowhere until Explorer was started once more with rustyfiles closed.
+fn hotkeys_mode(mode: Option<ShellMode>, ours: bool) -> Option<ShellMode> {
+    mode.filter(|m| ours || *m != ShellMode::Shell)
+}
+
 /// The chords of the Windows key that are also held as registered hotkeys while no Explorer is the shell, with the key of each. WHY: the
 /// keyboard hook sees no key pressed over a program running as administrator, and with no Explorer nothing answers most of them there.
 /// When the hook does see the chord it swallows the key, and Windows never matches the hotkey, so the two never both answer. Windows
 /// 11 gave E, D, R, S and N on 2026-12-27; A, I, X and Tab were held already with no Explorer running (error 1409). Those stay as
-/// they are, and are asked for all the same: another Windows may have them free.
-fn backup_chords(shell: bool, search: bool, control_centre: bool, notifications: bool, digits: bool) -> Vec<(u32, Combo)> {
+/// they are, and are asked for all the same: another Windows may have them free. Win+. and Win+V are among them since PowerToys' "Grab
+/// and Move" kept the Windows key from our hook: the emoji panel stayed shut and a "." was typed. `win_v` is off while Win+V is left to
+/// other programs.
+fn backup_chords(shell: bool, search: bool, control_centre: bool, notifications: bool, digits: bool, win_v: bool) -> Vec<(u32, Combo)> {
     use rf_win::winkey::machine as m;
     if !shell {
         return Vec::new();
     }
-    let mut v = vec![(m::VK_E, Combo::Explorer), (m::VK_D, Combo::Desktop), (m::VK_R, Combo::Run), (m::VK_I, Combo::Settings), (m::VK_X, Combo::SystemMenu), (m::VK_TAB, Combo::TaskView)];
+    let mut v = vec![(m::VK_E, Combo::Explorer), (m::VK_D, Combo::Desktop), (m::VK_R, Combo::Run), (m::VK_I, Combo::Settings), (m::VK_X, Combo::SystemMenu), (m::VK_TAB, Combo::TaskView), (m::VK_OEM_PERIOD, Combo::InputPanel(View::Emoji)), (m::VK_H, Combo::InputPanel(View::Dictation)), (m::VK_SPACE, Combo::NextLayout)];
+    v.extend(win_v.then_some((m::VK_V, Combo::InputPanel(View::Clipboard))));
     v.extend(search.then_some((m::VK_S, Combo::Search)));
     v.extend(control_centre.then_some((m::VK_A, Combo::ControlCentre)));
     v.extend(notifications.then_some((m::VK_N, Combo::Notifications)));
@@ -138,7 +149,7 @@ fn hold_backup_chords(chords: &[(u32, Combo)], cx: &mut App) {
         });
         cx.spawn(async move |cx| {
             while let Some(vk) = rx.next().await {
-                let Some((_, combo)) = backup_chords(true, true, true, true, true).into_iter().find(|c| c.0 == vk) else { continue };
+                let Some((_, combo)) = backup_chords(true, true, true, true, true, true).into_iter().find(|c| c.0 == vk) else { continue };
                 log::info!("keys: a registered hotkey answered (the keyboard hook did not see the chord)");
                 cx.update(|cx| on_posted(Posted::WinCombo(combo), cx));
             }
@@ -164,6 +175,17 @@ pub fn snip_backup_wanted(role: Role, win_key: bool, mode: Option<ShellMode>, s:
         }
         None => false,
     }
+}
+
+/// Whether Win+X is ours beside Explorer: the taskbar we hide is where Explorer opens its own menu, so the chord did nothing there
+/// (issue 8067). Depends on the Windows key part and hidden taskbar, not on `dock_own_start`. With no Explorer it is among the chords
+/// of [`combos_wanted`].
+fn system_menu_wanted(role: Role, dock_enabled: bool, mode: Option<ShellMode>, s: &Settings) -> bool {
+    role == Role::Dock
+        && dock_enabled
+        && mode == Some(ShellMode::Beside)
+        && crate::dock::parts::runs(s, Part::WinKey)
+        && crate::dock::parts::runs(s, Part::Taskbar)
 }
 
 /// Whether Windows' own Alt+Tab switcher should handle the foreground window instead of ours.
@@ -214,6 +236,8 @@ pub trait Actions {
     /// Asks Windows to open ITS Start (a tap of the Windows key, sent as an injected event, which the layer ignores). The way out when
     /// our panel could not open after the layer had already kept Windows' Start shut for this tap.
     fn windows_start(&mut self);
+    /// Whether Windows' own Start (or its search) is the window in front.
+    fn windows_start_in_front(&mut self) -> bool;
     /// Opens the switcher for the opening numbered `seq`. False when it could not be opened.
     fn open_switcher(&mut self, scope: Scope, backwards: bool, seq: u16) -> bool;
     /// Win+E: a rustyfiles file window.
@@ -266,6 +290,11 @@ pub fn handle(p: Posted, log_only: bool, shared: &Shared, a: &mut dyn Actions) {
         Posted::StartTap => {
             if log_only {
                 a.log("start: would toggle (log only)");
+            } else if a.windows_start_in_front() {
+                // Windows' Start can be up all the same (it opens over some games, issue 8240). The mask key kept this tap from
+                // closing it, and ours opened behind it: there was no way out with the keyboard. The tap goes to Windows.
+                a.windows_start();
+                a.log("start: Windows' own Start was in front; the tap went to Windows, which closes it");
             } else if a.toggle_start() {
                 a.log("start: toggled");
             } else {
@@ -514,6 +543,10 @@ impl Actions for GpuiActions<'_> {
         rf_win::dock::triggers::start_menu();
     }
 
+    fn windows_start_in_front(&mut self) -> bool {
+        is_windows_start(&rf_win::window::describe(rf_win::window::foreground()))
+    }
+
     fn open_switcher(&mut self, scope: Scope, backwards: bool, seq: u16) -> bool {
         let shared = self.shared.clone();
         let req = OpenRequest {
@@ -586,6 +619,8 @@ impl Actions for GpuiActions<'_> {
     fn show_input_panel(&mut self, view: View) {
         let ours = match view {
             View::Emoji => emoji_enabled(self.cx),
+            // voice typing is Windows' own panel: there is no panel of ours for it (issue 8314)
+            View::Dictation => false,
             View::Clipboard => crate::clip_panel::status(self.cx) == crate::clip_panel::Status::Ready,
         };
         crate::emoji_panel::toggle(view, ours, self.shared.clone(), self.cx);
@@ -676,14 +711,45 @@ pub(crate) fn toggle_show_desktop() {
 }
 
 fn toggle_show_desktop_once(driver: &mut rf_win::desktop::showdesktop::Driver<rf_win::desktop::showdesktop::SystemOps>) {
+    use rf_core::desktop::cover::showdesktop::Action;
     // Keep toggles on one worker: Explorer's operation and ours both invert desktop state, so overlapping requests can undo each
     // other out of order (issue 1811).
-    let driver_busy = driver.showing();
+    // Over Explorer's own desktop (no cover of ours): the toggle is decided from what is on the screen, in the driver, but
+    // carried out by Explorer's Minimize All and its undo. Explorer's own ToggleDesktop decides from its remembered state,
+    // which goes stale when windows are minimized or restored by other means, and then the first click brought every window
+    // back instead of showing the desktop (a user report, 2026-12-18). Minimize All is not a toggle, and the undo is asked
+    // for only when our own last click did the minimizing and nothing changed since. A program with no minimize box stays up
+    // through Minimize All, where ToggleDesktop put the desktop above it (issue 1811), so a minimize with such a window up
+    // is carried out by the driver itself; over a batch that is already down it does not block the restore click.
+    let driver_busy = driver.showing() && !driver.explorer_batch();
     if !driver_busy && !rf_win::desktop::cover::has_covers() && rf_win::desktop::showdesktop::explorer_running() {
-        match rf_win::desktop::showdesktop::explorer_toggle_desktop() {
-            Ok(()) => return,
-            Err(e) => log::info!("show desktop: Explorer's did not answer ({e}), ours instead"),
+        let (action, by_explorer) = driver.decide_toggle_show_desktop();
+        // (the flag is only peeked here: taking it on the minimize click would clear it before the restore click could ask
+        // Explorer for the undo; it is cleared once the batch is restored or carried out by us instead)
+        let asked = match &action {
+            Action::Minimize { windows, .. } if !windows.is_empty() && by_explorer => Some(rf_win::desktop::showdesktop::explorer_minimize_all()),
+            Action::Minimize { windows, .. } if !windows.is_empty() => None,
+            Action::Restore { windows, .. } if !windows.is_empty() && driver.explorer_batch() => Some(rf_win::desktop::showdesktop::explorer_undo_minimize_all()),
+            Action::Restore { windows, .. } if !windows.is_empty() => None,
+            _ => return,
+        };
+        match asked {
+            Some(Ok(())) => {
+                if let Action::Minimize { windows, .. } = &action {
+                    driver.settled_after_explorer(windows);
+                }
+                if matches!(action, Action::Restore { .. }) {
+                    driver.clear_explorer_batch();
+                }
+            }
+            Some(Err(e)) => {
+                log::info!("show desktop: Explorer's did not answer ({e}), ours instead");
+                driver.clear_explorer_batch();
+                driver.apply(action);
+            }
+            None => driver.apply(action),
         }
+        return;
     }
     driver.toggle_show_desktop();
 }
@@ -938,6 +1004,7 @@ fn apply(cx: &mut App, role: Role) {
     let mode = if role == Role::Dock { super::live::current() } else { probes.mode };
     let dock_enabled = dock_in_charge(role, crate::dock::parts::host_wanted(s), probes.dock_answers);
     let win_e = win_e_wanted(role, probes.default_fm, dock_enabled);
+    let system_menu = system_menu_wanted(role, dock_enabled, mode, s);
     let task_manager = task_manager_wanted(role, s.hypertask_key, probes.hypertask, dock_enabled);
     let search_tap = search_tap_wanted(role, s, dock_enabled);
     // (desktop only: there is no Dock to show the volume, so Windows' pop-up stays)
@@ -951,7 +1018,7 @@ fn apply(cx: &mut App, role: Role) {
         cx.set_global(PanelOwner { _claim: claim });
     }
     let owner = cx.has_global::<PanelOwner>();
-    if !win && !alt && !win_e && !task_manager && !search_tap && !volume && !owner {
+    if !win && !alt && !win_e && !system_menu && !task_manager && !search_tap && !volume && !owner {
         stop_because(cx, "no shortcuts wanted");
         if role == Role::Dock { note_hook(win, alt, true); }
         return;
@@ -965,7 +1032,8 @@ fn apply(cx: &mut App, role: Role) {
     // (the same chord as a registered hotkey: the hook does not see keys pressed over a program running as administrator, and beside
     // Explorer with desktop cover and hidden taskbar Explorer leaves Win+Shift+S unregistered, issue 6350; not while left to other
     // programs, design 6.11)
-    let snip_backup = cx.try_global::<Settings>().is_some_and(|s| snip_backup_wanted(role, win, mode, s));
+    let hotkeys = hotkeys_mode(mode, super::started_as_shell());
+    let snip_backup = cx.try_global::<Settings>().is_some_and(|s| snip_backup_wanted(role, win, hotkeys, s));
     crate::snip::set_backup_hotkey(snip_backup, cx);
     // (Alt+` left to the program in front: issue 4712)
     let grave_left = cx.try_global::<Settings>().is_some_and(|s| s.dock_switcher_leave_grave);
@@ -973,8 +1041,8 @@ fn apply(cx: &mut App, role: Role) {
     // (a window manager's workspaces on Win+1 .. Win+0: discussion 1622)
     let leave_digits = cx.try_global::<Settings>().is_some_and(|s| s.dock_leave_digits);
     let answers = cx.global::<KeysHost>().shared.is_some() && !cx.global::<KeysHost>().log_only;
-    let dock_shell = combos && dock_enabled && answers;
-    hold_backup_chords(&backup_chords(dock_shell, win_search, own_cc, own_notes, digits_wanted(role, win, dock_enabled, leave_digits)), cx);
+    let dock_shell = combos_wanted(win, hotkeys) && role == Role::Dock && dock_enabled && answers;
+    hold_backup_chords(&backup_chords(dock_shell, win_search, own_cc, own_notes, digits_wanted(role, win, dock_enabled, leave_digits), !win_v_left), cx);
     let host = cx.global_mut::<KeysHost>();
     let Some(shared) = &host.shared else { return };
     shared.set_combos(combos);
@@ -989,6 +1057,7 @@ fn apply(cx: &mut App, role: Role) {
     let dock_keys = role == Role::Dock && win && dock_enabled;
     shared.set_digits(digits_wanted(role, win, dock_enabled, leave_digits));
     shared.set_search(dock_keys && win_search);
+    shared.set_system_menu(system_menu && host.installed);
     shared.set_panels(dock_keys && own_cc, dock_keys && own_notes);
     // (the chords above each have a switch of their own: only the tap comes with `search_tap`)
     shared.set_wanted((win || search_tap) && host.installed, alt && host.installed);
@@ -1000,9 +1069,13 @@ fn apply(cx: &mut App, role: Role) {
             line = line.replace("Win+E, Win+D", "Win+D");
             line = if win || alt { format!("{line}; Win+E opens rustyfiles (the default file manager)") } else { "keys: ready - Win+E opens rustyfiles (the default file manager)".to_string() };
         }
+        if system_menu {
+            let what = "Win+X opens the dock's system tools menu";
+            line = if win || alt || win_e { format!("{line}; {what}") } else { format!("keys: ready - {what}") };
+        }
         if task_manager {
             // (Ctrl+Shift+Esc needs no other switch: the line says it, whatever else is on)
-            line = if win || alt || win_e { format!("{line}; Ctrl+Shift+Esc opens HyperTask") } else { "keys: ready - Ctrl+Shift+Esc opens HyperTask".to_string() };
+            line = if win || alt || win_e || system_menu { format!("{line}; Ctrl+Shift+Esc opens HyperTask") } else { "keys: ready - Ctrl+Shift+Esc opens HyperTask".to_string() };
         }
         if emoji || history {
             let routes = match (emoji, history) {
@@ -1014,14 +1087,14 @@ fn apply(cx: &mut App, role: Role) {
                 line = line.replace("Win+. and Win+V ask for the Windows input panel", routes);
             } else {
                 line = line.replace(", Win+Shift+S, Win+. and Win+V are left to Explorer", " and Win+Shift+S are left to Explorer");
-                if win || alt || win_e || task_manager { line.push_str("; "); }
+                if win || alt || win_e || system_menu || task_manager { line.push_str("; "); }
                 line.push_str(routes);
             }
         }
         if search_tap {
             line = if win {
                 line.replace("a tap of the Windows key opens our Start panel", "a tap of the Windows key opens HyperSearch")
-            } else if alt || win_e || task_manager || emoji || history {
+            } else if alt || win_e || system_menu || task_manager || emoji || history {
                 format!("{line}; a tap of the Windows key opens HyperSearch")
             } else {
                 "keys: ready - a tap of the Windows key opens HyperSearch".to_string()
@@ -1034,17 +1107,17 @@ fn apply(cx: &mut App, role: Role) {
         }
         if volume {
             let what = "the volume keys are ours, without Windows' pop-up";
-            line = if win || alt || win_e || task_manager || emoji || history || search_tap { format!("{line}; {what}") } else { format!("keys: ready - {what}") };
+            line = if win || alt || win_e || system_menu || task_manager || emoji || history || search_tap { format!("{line}; {what}") } else { format!("keys: ready - {what}") };
         }
         if line != host.last_ready {
             log::info!("{line}");
             host.last_ready = line;
         }
         if role == Role::Dock {
-            note_hook(win, alt, true);
+            note_hook(win || system_menu, alt, true);
         }
     } else if role == Role::Dock {
-        note_hook(win, alt, false);
+        note_hook(win || system_menu, alt, false);
     }
     crate::emoji_panel::settings_changed(cx);
     crate::clip_panel::sync(cx);
@@ -1084,6 +1157,7 @@ fn stop_because(cx: &mut App, why: &str) {
     if let Some(shared) = &host.shared {
         shared.set_wanted(false, false);
         shared.set_win_e(false);
+        shared.set_system_menu(false);
         shared.set_task_manager(false);
         shared.set_volume(false);
     }
@@ -1248,6 +1322,8 @@ mod tests {
         windows_started: u32,
         /// Whether our Start panel can open.
         start_works: bool,
+        /// Whether Windows' own Start is in front.
+        windows_start_up: bool,
         opened: Vec<(Scope, bool, u16)>,
         applied: Vec<Effect>,
         closed: u32,
@@ -1278,6 +1354,9 @@ mod tests {
         }
         fn windows_start(&mut self) {
             self.windows_started += 1;
+        }
+        fn windows_start_in_front(&mut self) -> bool {
+            self.windows_start_up
         }
         fn open_switcher(&mut self, scope: Scope, backwards: bool, seq: u16) -> bool {
             self.opened.push((scope, backwards, seq));
@@ -1517,6 +1596,13 @@ mod tests {
     }
 
     #[test]
+    fn a_tap_over_windows_own_start_closes_it_and_opens_nothing_of_ours() {
+        let mut f = Fake { start_works: true, windows_start_up: true, ..Default::default() };
+        handle(Posted::StartTap, false, &shared(), &mut f);
+        assert_eq!((f.started, f.windows_started), (0, 1));
+    }
+
+    #[test]
     fn a_tap_whose_panel_could_not_open_asks_windows_for_its_start_and_does_not_say_toggled() {
         // the mask key had already kept Windows' Start shut for this tap
         let mut f = Fake { start_works: false, ..Default::default() };
@@ -1663,16 +1749,31 @@ mod tests {
         }
     }
 
+    /// Issue 8455: Explorer starting again beside us must find its own hotkeys free.
+    #[test]
+    fn no_hotkey_is_taken_while_explorer_starts_again() {
+        use super::{combos_wanted, hotkeys_mode};
+        use rf_win::shellhost::ShellMode::{Beside, Shell};
+        assert_eq!(hotkeys_mode(Some(Shell), false), None, "no Explorer for a moment, but the session is its");
+        assert_eq!(hotkeys_mode(Some(Shell), true), Some(Shell));
+        assert_eq!((hotkeys_mode(Some(Beside), false), hotkeys_mode(Some(Beside), true)), (Some(Beside), Some(Beside)));
+        assert!(!combos_wanted(true, hotkeys_mode(Some(Shell), false)));
+        assert!(!snip_backup_wanted(super::Role::Dock, true, hotkeys_mode(Some(Shell), false), &Settings::default()));
+    }
+
     #[test]
     fn the_registered_chords_are_held_only_as_the_shell_and_only_for_what_we_answer() {
         use super::backup_chords;
-        use rf_win::winkey::Combo;
-        assert!(backup_chords(false, true, true, true, true).is_empty(), "beside Explorer they are Explorer's");
+        use rf_win::winkey::{Combo, machine as m};
+        assert!(backup_chords(false, true, true, true, true, true).is_empty(), "beside Explorer they are Explorer's");
         let has = |v: &[(u32, Combo)], c| v.iter().any(|x| x.1 == c);
-        let some = backup_chords(true, false, true, false, false);
-        assert!(has(&some, Combo::ControlCentre) && has(&some, Combo::Explorer));
+        let some = backup_chords(true, false, true, false, false, false);
+        assert!(has(&some, Combo::InputPanel(View::Emoji)) && !has(&some, Combo::InputPanel(View::Clipboard)), "Win+V can be left to another program");
+        assert!(has(&some, Combo::ControlCentre) && has(&some, Combo::Explorer) && has(&some, Combo::NextLayout));
         assert!(!has(&some, Combo::Notifications) && !has(&some, Combo::Search) && !has(&some, Combo::App(0)));
-        let all = backup_chords(true, true, true, true, true);
+        let all = backup_chords(true, true, true, true, true, true);
+        assert!(all.contains(&(m::VK_OEM_PERIOD, Combo::InputPanel(View::Emoji))) && all.contains(&(m::VK_V, Combo::InputPanel(View::Clipboard))));
+        assert!(all.contains(&(m::VK_H, Combo::InputPanel(View::Dictation))), "Win+H is held too: voice typing with no Explorer");
         assert!(all.contains(&(0x31, Combo::App(0))) && all.contains(&(0x39, Combo::App(8))) && all.contains(&(0x30, Combo::App(9))), "Win+0 is the tenth app");
         let mut keys: Vec<u32> = all.iter().map(|c| c.0).collect();
         keys.sort();
@@ -1806,6 +1907,25 @@ mod tests {
         assert!(!combos_wanted(true, Some(Beside)), "Explorer answers them itself");
         assert!(!combos_wanted(true, None), "the host has not looked yet: left to Windows");
         assert!(!combos_wanted(false, Some(Shell)), "the switch is off");
+    }
+
+    #[test]
+    fn win_x_is_ours_beside_explorer_only_while_its_taskbar_is_hidden() {
+        use super::{Role, system_menu_wanted};
+        use rf_win::shellhost::ShellMode::{Beside, Shell};
+        let hidden = Settings { dock_enabled: true, shell_hide_taskbar: true, shell_win_key: true, ..Default::default() };
+        let windows_start = Settings { dock_own_start: false, ..hidden.clone() };
+        let win_key_off = Settings { shell_win_key: false, ..hidden.clone() };
+        let shown = Settings { shell_hide_taskbar: false, ..hidden.clone() };
+        let desktop_only = Settings { desktop_only: true, ..hidden.clone() };
+        assert!(system_menu_wanted(Role::Dock, true, Some(Beside), &hidden));
+        assert!(system_menu_wanted(Role::Dock, true, Some(Beside), &windows_start), "still ours with Windows' own Start kept");
+        assert!(!system_menu_wanted(Role::Dock, true, Some(Beside), &win_key_off), "Windows key part is off");
+        assert!(!system_menu_wanted(Role::Dock, true, Some(Beside), &shown), "Explorer opens its own");
+        assert!(!system_menu_wanted(Role::Dock, true, Some(Beside), &desktop_only), "no Dock in desktop-only mode");
+        assert!(!system_menu_wanted(Role::Dock, true, Some(Shell), &hidden), "one of the shell's chords there");
+        assert!(!system_menu_wanted(Role::Main, true, Some(Beside), &hidden));
+        assert!(!system_menu_wanted(Role::Dock, true, None, &hidden));
     }
 
     #[test]

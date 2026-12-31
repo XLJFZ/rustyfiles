@@ -485,9 +485,8 @@ fn build_cells(t: &DiskTree, m: Metric, kids: &[u32], w: f32, h: f32) -> Vec<Cel
 }
 
 /// A check box as the file list draws it: ticked, a dash (some of the rows), or empty.
-fn check_box(id: impl Into<ElementId>, on: bool, some: bool, p: &Palette) -> Stateful<Div> {
-    div()
-        .id(id)
+fn check_box(id: impl Into<ElementId>, on: bool, some: bool, p: &Palette, label: impl Into<SharedString>) -> Stateful<Div> {
+    rf_ui::a11y::checkbox(div().id(id), label, on)
         .size(px(16.))
         .flex_shrink_0()
         .flex()
@@ -547,8 +546,7 @@ impl Render for DiskUsageView {
                 path_row = path_row.child(Icon::new(L::ChevronRight).size(icon::XS).text_color(p.text_tertiary));
             }
             path_row = path_row.child(
-                div()
-                    .id(("crumb", i))
+                rf_ui::a11y::link(div().id(("crumb", i)), label.clone())
                     .px_1p5()
                     .py_0p5()
                     .rounded(theme::RADIUS_SM)
@@ -560,8 +558,7 @@ impl Render for DiskUsageView {
             );
         }
         let can_up = t.parent(cur).is_some();
-        let up_btn = div()
-            .id("du-up")
+        let up_btn = rf_ui::a11y::menu_button(div().id("du-up"), t!("Üst klasör"), can_up)
             .size(px(28.))
             .flex()
             .items_center()
@@ -571,8 +568,7 @@ impl Render for DiskUsageView {
             .child(Icon::new(L::ArrowUp).size(icon::MD).text_color(if can_up { p.text } else { p.text_tertiary }));
         let seg = |id: &'static str, label: &'static str, m: Metric| {
             let on = metric == m;
-            div()
-                .id(id)
+            rf_ui::a11y::toggle_button(div().id(id), label, on)
                 .px_2()
                 .py_0p5()
                 .rounded(theme::RADIUS_SM)
@@ -586,8 +582,7 @@ impl Render for DiskUsageView {
         let tab = self.tab;
         let tab_seg = |id: &'static str, label: &'static str, which: Tab| {
             let on = tab == which;
-            div()
-                .id(id)
+            rf_ui::a11y::tab(div().id(id), label, on)
                 .px_2()
                 .py_0p5()
                 .rounded(theme::RADIUS_SM)
@@ -656,8 +651,7 @@ impl Render for DiskUsageView {
             let real = images.update(cx, |c, cx| c.path_icon(folder.join(t.name(id)), cx));
             let hov = self.hover == Some(id);
             list = list.child(
-                h_flex()
-                    .id(("du-row", i))
+                rf_ui::a11y::list_item(h_flex().id(("du-row", i)), t.name(id).to_string(), sel)
                     .relative()
                     .h(theme::ROW_H)
                     .px_2()
@@ -680,7 +674,7 @@ impl Render for DiskUsageView {
                     .on_mouse_down(MouseButton::Right, cx.listener(move |v, _, window, cx| v.context_menu(id, window, cx)))
                     .on_mouse_down(MouseButton::Middle, cx.listener(move |v, _, _, cx| v.open_in_new_tab(id, cx)))
                     .child(
-                        check_box(("du-chk", i), sel, false, &p)
+                        check_box(("du-chk", i), sel, false, &p, t.name(id).to_string())
                             // (the press is the box's alone: the row under it would enter the folder)
                             .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
@@ -731,7 +725,7 @@ impl Render for DiskUsageView {
             .border_color(p.divider)
             .text_sm()
             .child(
-                check_box("du-chk-all", all, any && !all, &p).on_mouse_down(
+                check_box("du-chk-all", all, any && !all, &p, t!("Tümünü seç")).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |v, _: &MouseDownEvent, _, cx| if all { v.select_none(cx) } else { v.select_all(cx) }),
                 ),
@@ -743,8 +737,7 @@ impl Render for DiskUsageView {
             }))
             .when(any, |d| {
                 d.child(
-                    h_flex()
-                        .id("du-delete")
+                    rf_ui::a11y::button(h_flex().id("du-delete"), t!("Sil"))
                         .px_2()
                         .py_0p5()
                         .gap_1()
@@ -784,8 +777,7 @@ impl Render for DiskUsageView {
                 c.a = if lit { 1.0 } else { 0.82 };
                 c
             };
-            let mut cell = div()
-                .id(("du-cell", i))
+            let mut cell = rf_ui::a11y::list_item(div().id(("du-cell", i)), t.name(id).to_string(), selected.contains(&id))
                 .absolute()
                 .left(px(r.x))
                 .top(px(r.y))

@@ -97,6 +97,14 @@ impl Groups {
         self.lines.iter().position(|l| *l == Line::Row(place)).unwrap_or(place)
     }
 
+    /// The place of the row on a line of the list, or of the last one past its end. `None` on a heading.
+    pub fn row_at(&self, line: usize) -> Option<usize> {
+        match self.lines.get(line.min(self.lines.len().saturating_sub(1)))? {
+            Line::Row(place) => Some(*place),
+            _ => None,
+        }
+    }
+
     /// The places of the rows a selection box meets. The headings are as tall as the rows and are never part of it.
     pub fn band(&self, top: f32, bottom: f32, row_h: f32) -> Vec<usize> {
         let all: Vec<usize> = (0..self.lines.len()).collect();
@@ -113,6 +121,14 @@ mod tests {
         let mut g = Groups::default();
         g.set(vec![("PDF".into(), vec![4, 1]), ("ZIP".into(), vec![0]), ("TXT".into(), vec![3, 2])]);
         g
+    }
+
+    #[test]
+    fn a_line_gives_its_row_and_a_heading_none() {
+        let g = three();
+        let rows: Vec<_> = (0..10).map(|l| g.row_at(l)).collect();
+        assert_eq!(rows, [None, Some(0), Some(1), None, Some(2), None, Some(3), Some(4), Some(4), Some(4)]);
+        assert_eq!(Groups::default().row_at(0), None);
     }
 
     #[test]

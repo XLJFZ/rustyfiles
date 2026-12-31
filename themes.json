@@ -10,6 +10,9 @@
       "locales": {
         "ko-KR": {
           "description": "깊은 바다를 닮은 파란색 계열에 청록색 강조 색을 더했습니다. 기본은 어두운 모드이며, 밝은 모드에서는 옅은 바다 유리빛을 띱니다."
+        },
+        "fr-FR": {
+          "description": "Des bleus des profondeurs marines avec une couleur d’accentuation bleu canard, pensé d’abord pour le mode sombre ; sa version claire évoque un verre de mer pâle."
         }
       },
       "colors": [
@@ -33,6 +36,9 @@
       "locales": {
         "ko-KR": {
           "description": "차가운 회색 계열에 맑은 파란색 강조 색을 더했습니다. 기본은 밝은 모드이며, 어두운 모드에서는 슬레이트색을 띱니다."
+        },
+        "fr-FR": {
+          "description": "Des gris froids avec une couleur d’accentuation bleu franc, pensé d’abord pour le mode clair ; sa version sombre est ardoise."
         }
       },
       "colors": [
@@ -56,6 +62,9 @@
       "locales": {
         "ko-KR": {
           "description": "기본 테마보다 한 단계 어두운 중립적인 숯빛에 따뜻한 호박색 강조 색을 더했습니다. 밝은 모드에서는 따뜻한 석재색을 띱니다."
+        },
+        "fr-FR": {
+          "description": "Un anthracite neutre, un cran plus sombre que le thème par défaut, avec une couleur d’accentuation ambre chaude ; sa version claire est couleur pierre chaude."
         }
       },
       "colors": [
@@ -79,6 +88,9 @@
       "locales": {
         "ko-KR": {
           "description": "기본 테마보다 어둡지만 검은색은 아닌 푸른 먹빛에 코발트색 강조 색을 더했습니다. 밝은 모드에서는 종이 위의 잉크를 연상시킵니다."
+        },
+        "fr-FR": {
+          "description": "Une encre bleu-noir avec une couleur d’accentuation cobalt, plus sombre que le thème par défaut sans être noire ; sa version claire évoque l’encre sur le papier."
         }
       },
       "colors": [
@@ -102,6 +114,9 @@
       "locales": {
         "ko-KR": {
           "description": "짙은 자두색에 분홍빛 진홍색 강조 색을 더했습니다. 기본은 어두운 모드이며, 밝은 모드에서는 연한 장밋빛을 띱니다."
+        },
+        "fr-FR": {
+          "description": "Un prune profond avec une couleur d’accentuation rose cramoisi, pensé d’abord pour le mode sombre ; sa version claire est rose pâle."
         }
       },
       "colors": [
@@ -125,6 +140,9 @@
       "locales": {
         "ko-KR": {
           "description": "북극의 슬레이트색에 서리빛 파란색 강조 색을 더한 차분하고 대비가 낮은 테마입니다. 기본은 어두운 모드이며, 밝은 모드에서는 눈처럼 밝아집니다."
+        },
+        "fr-FR": {
+          "description": "Une teinte ardoise arctique avec une couleur d’accentuation bleu givré, calme et peu contrasté, pensé d’abord pour le mode sombre ; sa version claire est couleur neige."
         }
       },
       "colors": [
@@ -148,6 +166,9 @@
       "locales": {
         "ko-KR": {
           "description": "따뜻한 크림색 종이에 테라코타색 강조 색을 더했습니다. 기본은 밝은 모드이며, 어두운 모드에서는 세피아빛 밤을 연상시킵니다."
+        },
+        "fr-FR": {
+          "description": "Un papier crème chaud avec une couleur d’accentuation terre cuite, pensé d’abord pour le mode clair ; sa version sombre est une nuit sépia."
         }
       },
       "colors": [
@@ -171,6 +192,9 @@
       "locales": {
         "ko-KR": {
           "description": "부드러운 녹회색에 숲을 닮은 녹색 강조 색을 더했습니다. 기본은 밝은 모드이며, 어두운 모드에서는 깊은 숲을 연상시킵니다."
+        },
+        "fr-FR": {
+          "description": "Un vert-gris doux avec une couleur d’accentuation vert forêt, pensé d’abord pour le mode clair ; sa version sombre est une forêt profonde."
         }
       },
       "colors": [
@@ -194,6 +218,9 @@
       "locales": {
         "ko-KR": {
           "description": "기본 테마보다 한 단계 어두운 차가운 흑연색에 차분한 청록색 강조 색을 더했습니다. 밝은 모드에서는 옅은 회색을 띱니다."
+        },
+        "fr-FR": {
+          "description": "Un gris graphite froid, un cran plus sombre que le thème par défaut, avec une couleur d’accentuation vert de mer apaisante ; sa version claire est gris pâle."
         }
       },
       "colors": [
@@ -217,6 +244,9 @@
       "locales": {
         "ko-KR": {
           "description": "Charcoal보다 어둡고 검은색에 가깝지만 완전한 검은색은 아닌 따뜻한 색조에 은은한 금색 강조 색을 더했습니다. 밝은 모드에서는 따뜻한 상아색을 띱니다."
+        },
+        "fr-FR": {
+          "description": "Un presque noir chaud, plus sombre que Charcoal sans jamais être noir pur, avec une couleur d’accentuation or douce ; sa version claire est ivoire chaud."
         }
       },
       "colors": [
@@ -240,6 +270,9 @@
       "locales": {
         "ko-KR": {
           "description": "어두운 회색 계열 중 가장 밝은 부드러운 숯빛에 은은한 라벤더색 강조 색을 더했습니다. 밝은 모드에서는 안개 낀 듯한 연보랏빛 회색을 띱니다."
+        },
+        "fr-FR": {
+          "description": "Un anthracite doux, le plus clair des gris foncés, avec une délicate couleur d’accentuation lavande ; sa version claire est un gris lilas brumeux."
         }
       },
       "colors": [
@@ -263,6 +296,9 @@
       "locales": {
         "ko-KR": {
           "description": "밤에도 눈이 편안하도록 갈색을 띤 따뜻한 숯빛에 구릿빛 강조 색을 더했습니다. 밝은 모드에서는 라테색을 띱니다."
+        },
+        "fr-FR": {
+          "description": "Un anthracite teinté de brun avec une couleur d’accentuation cuivre, chaleureux et reposant pour les yeux la nuit ; sa version claire est couleur latte."
         }
       },
       "colors": [
@@ -286,6 +322,9 @@
       "locales": {
         "ko-KR": {
           "description": "짙은 푸른빛 검은색에 보라색 강조 색을 더했습니다. 밝은 모드에서는 차가운 연보라색을 띱니다."
+        },
+        "fr-FR": {
+          "description": "Un bleu-noir profond avec une couleur d’accentuation violette ; sa version claire est un lilas froid."
         }
       },
       "colors": [
@@ -309,6 +348,9 @@
       "locales": {
         "ko-KR": {
           "description": "색조를 띠지 않는 담백하고 중립적인 숯빛에 산뜻한 라임색 강조 색을 더했습니다. 밝은 모드에서는 중립적인 회색을 띱니다."
+        },
+        "fr-FR": {
+          "description": "Un anthracite neutre et sobre, sans aucune teinte, avec une fraîche couleur d’accentuation citron vert ; sa version claire est gris neutre."
         }
       },
       "colors": [
@@ -332,6 +374,9 @@
       "locales": {
         "ko-KR": {
           "description": "푸른빛이 도는 짙은 숯빛 회색에 하늘색 강조 색을 더했습니다. 밝은 모드에서는 차갑고 맑은 색조를 띱니다."
+        },
+        "fr-FR": {
+          "description": "Un anthracite bleu-gris avec une couleur d’accentuation bleu ciel ; sa version claire est fraîche et limpide."
         }
       },
       "colors": [
@@ -356,6 +401,9 @@
       "locales": {
         "ko-KR": {
           "description": "검은색에 가까운 배경에 따뜻한 모래색 텍스트, 차분한 연어색 강조 색, 옅은 금색 선택 영역을 적용한 HyperGlass용 테마입니다. 밝은 모드에서는 황갈색을 띱니다."
+        },
+        "fr-FR": {
+          "description": "Un presque noir avec un texte sable chaud, une couleur d’accentuation saumon discrète et des sélections or pâle, conçu pour HyperGlass ; sa version claire est beige hâlé."
         }
       },
       "colors": [
@@ -379,6 +427,9 @@
       "locales": {
         "ko-KR": {
           "description": "검은색에 가까운 단색 테마로, 부드러운 흰색 텍스트, 은색 강조 색, 차분한 회색 테두리를 사용합니다. 밝은 모드에서는 깨끗한 종이처럼 밝은 회색을 띱니다."
+        },
+        "fr-FR": {
+          "description": "Un monochrome presque noir avec un texte blanc doux, une couleur d’accentuation argent et des bordures grises discrètes ; sa version claire est un gris papier net."
         }
       },
       "colors": [
@@ -389,6 +440,144 @@
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/zed/argus-mono/argus-mono.zip",
         "sha256": "b94050765e53de33d8cf0cc4d1d31dcd0d78b0a0fbb8424098574e06ee01031c"
+      }
+    },
+    {
+      "id": "finder-sea-glass",
+      "name": "Finder Sea Glass",
+      "author": "tomwang-ai",
+      "by": "community",
+      "version": "1.0.0",
+      "appearance": "light",
+      "description": "Mist green and teal in light mode, deep sea greens in dark mode, with matching folder and document icons.",
+      "locales": {
+        "fr-FR": {
+          "description": "Vert brume et bleu canard en mode clair, verts marins profonds en mode sombre, avec des icônes de dossiers et de documents assorties."
+        }
+      },
+      "colors": [
+        "#E5F1EE",
+        "#FCFEFD",
+        "#006E68"
+      ],
+      "file": {
+        "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/zed/finder-sea-glass/finder-sea-glass.zip",
+        "sha256": "d3ca524c788424f69a1259378f557e267d1023105a74a4d6b95fa071b85b54a6"
+      }
+    },
+    {
+      "id": "finder-blue",
+      "name": "Finder Blue",
+      "author": "tomwang-ai",
+      "by": "community",
+      "version": "1.0.0",
+      "appearance": "light",
+      "description": "Uses cool greys, a blue selection and matching blue icons.",
+      "locales": {
+        "fr-FR": {
+          "description": "Utilise des gris froids, une sélection bleue et des icônes bleues assorties."
+        }
+      },
+      "colors": [
+        "#E9EDF2",
+        "#FFFFFF",
+        "#0064D9"
+      ],
+      "file": {
+        "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/zed/finder-blue/finder-blue.zip",
+        "sha256": "3059aa5c004551dcca1fde0fe2375ac170cf967d35f22a1a768b8f71f96924f2"
+      }
+    },
+    {
+      "id": "finder-graphite",
+      "name": "Finder Graphite",
+      "author": "tomwang-ai",
+      "by": "community",
+      "version": "1.0.0",
+      "appearance": "light",
+      "description": "Uses soft greys and slate blue, with matching slate icons.",
+      "locales": {
+        "fr-FR": {
+          "description": "Utilise des gris doux et un bleu ardoise, avec des icônes ardoise assorties."
+        }
+      },
+      "colors": [
+        "#ECEEF1",
+        "#FDFDFE",
+        "#3C4A5A"
+      ],
+      "file": {
+        "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/zed/finder-graphite/finder-graphite.zip",
+        "sha256": "c241d10bfb454deb838372e4cdf10d58c0e5f3c9173b1b461c5f9ef4ef264711"
+      }
+    },
+    {
+      "id": "finder-lavender",
+      "name": "Finder Lavender",
+      "author": "tomwang-ai",
+      "by": "community",
+      "version": "1.0.0",
+      "appearance": "light",
+      "description": "Uses soft violet surfaces and a lavender accent, with matching violet icons.",
+      "locales": {
+        "fr-FR": {
+          "description": "Utilise des surfaces violet doux et une couleur d’accentuation lavande, avec des icônes violettes assorties."
+        }
+      },
+      "colors": [
+        "#EEE8F6",
+        "#FEFCFF",
+        "#6944AD"
+      ],
+      "file": {
+        "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/zed/finder-lavender/finder-lavender.zip",
+        "sha256": "7ab5efdc5d4f749ae18e22d78f2673ee8f841c2e184f82ea31efea0e7e1dfeb7"
+      }
+    },
+    {
+      "id": "finder-sand",
+      "name": "Finder Sand",
+      "author": "tomwang-ai",
+      "by": "community",
+      "version": "1.0.0",
+      "appearance": "light",
+      "description": "Uses warm paper tones and an amber accent, with matching amber icons.",
+      "locales": {
+        "fr-FR": {
+          "description": "Utilise des tons de papier chauds et une couleur d’accentuation ambre, avec des icônes ambre assorties."
+        }
+      },
+      "colors": [
+        "#F1E9DA",
+        "#FFFDFA",
+        "#84531B"
+      ],
+      "file": {
+        "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/zed/finder-sand/finder-sand.zip",
+        "sha256": "a84353a2299a85b55230c3332e372437908c9848453b597df954dbc15108c305"
+      }
+    },
+    {
+      "id": "finder-rose",
+      "name": "Finder Rose",
+      "author": "tomwang-ai",
+      "by": "community",
+      "version": "1.0.0",
+      "appearance": "light",
+      "description": "Uses soft pink and berry shades, with matching rose icons.",
+      "locales": {
+        "fr-FR": {
+          "description": "Utilise des teintes rose tendre et baie, avec des icônes roses assorties."
+        }
+      },
+      "colors": [
+        "#F4E5EC",
+        "#FFFBFD",
+        "#9C3260"
+      ],
+      "file": {
+        "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/zed/finder-rose/finder-rose.zip",
+        "sha256": "f3f000d2568f46b7a2f2723d03bc1cd7bf9d9369446ecf9ffc3649de68ebc234"
       }
     },
     {

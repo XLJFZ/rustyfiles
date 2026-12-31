@@ -276,8 +276,7 @@ impl ChoiceView {
                 .when(on, |d| d.bg(p.accent))
                 .when(mark == Mark::All, |d| d.child(Icon::new(L::Check).size(icon::XS).text_color(p.accent_text)))
                 .when(mark == Mark::Some, |d| d.child(Icon::new(L::Minus).size(icon::XS).text_color(p.accent_text)));
-            let chevron = div()
-                .id(("tc-chev", n))
+            let chevron = rf_ui::a11y::toggle_button(div().id(("tc-chev", n)), node.name.clone(), open)
                 .size(px(18.))
                 .flex_shrink_0()
                 .flex()
@@ -294,8 +293,7 @@ impl ChoiceView {
                         }))
                 });
             out.push(
-                h_flex()
-                    .id(("tc-row", n))
+                rf_ui::a11y::checkbox(h_flex().id(("tc-row", n)), node.name.clone(), on)
                     .w_full()
                     .h(px(30.))
                     .pl(px(8. + 18. * node.depth as f32))
@@ -337,11 +335,10 @@ impl Render for ChoiceView {
         let summary = format!("{} / {} · {}", chosen.len(), self.tree.checked.len(), rf_core::format::size(bytes));
         let list = uniform_list("tc-list", n, cx.processor(|this, range, window, cx| this.render_rows(range, window, cx))).track_scroll(&self.scroll).flex_1().px_2();
         let small = |id: &'static str, label: SharedString| {
-            div().id(id).px_2().py_1().rounded(theme::RADIUS_SM).text_xs().cursor_pointer().bg(p.hover).hover(|s| s.bg(p.border)).child(label)
+            rf_ui::a11y::button(div().id(id), label.clone()).px_2().py_1().rounded(theme::RADIUS_SM).text_xs().cursor_pointer().bg(p.hover).hover(|s| s.bg(p.border)).child(label)
         };
         let button = |id: &'static str, label: SharedString, primary: bool| {
-            div()
-                .id(id)
+            rf_ui::a11y::button(div().id(id), label.clone())
                 .px_4()
                 .py_1p5()
                 .rounded(theme::RADIUS_SM)

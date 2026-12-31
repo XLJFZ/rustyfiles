@@ -28,17 +28,27 @@ fn is_desktop_class(class: &str) -> bool {
 }
 
 struct Walk<'a> {
-    areas: &'a [Rect],
+    docks: &'a [Vec<Rect>],
     own_pid: u32,
-    found: bool,
+    found: Vec<bool>,
 }
 
-/// Whether a window of another program lies over one of `areas` (screen device px: the dock's islands).
-pub fn window_over(areas: &[Rect]) -> bool {
-    if areas.is_empty() {
-        return false;
+/// Marks each dock one of whose rectangles `frame` lies over. True: every dock with a rectangle has its answer.
+fn mark(frame: Rect, docks: &[Vec<Rect>], found: &mut [bool]) -> bool {
+    for (areas, found) in docks.iter().zip(found.iter_mut()) {
+        *found |= areas.iter().any(|a| meets(frame, *a));
     }
-    let mut walk = Walk { areas, own_pid: std::process::id(), found: false };
+    docks.iter().zip(found.iter()).all(|(areas, found)| *found || areas.is_empty())
+}
+
+/// For each dock whether a window of another program lies over one of its rectangles (screen device px: its islands). One walk over
+/// the windows answers for the docks of all monitors: it is asked 12 times a second while they hide themselves (issue 8303).
+pub fn windows_over(docks: &[Vec<Rect>]) -> Vec<bool> {
+    let found = vec![false; docks.len()];
+    if docks.iter().all(|areas| areas.is_empty()) {
+        return found;
+    }
+    let mut walk = Walk { docks, own_pid: std::process::id(), found };
     // SAFETY: `walk` lives on this stack frame through EnumWindows, which calls back on this thread only.
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut walk as *mut Walk<'_> as isize));
@@ -47,7 +57,7 @@ pub fn window_over(areas: &[Rect]) -> bool {
 }
 
 unsafe extern "system" fn each(h: HWND, lparam: LPARAM) -> BOOL {
-    // SAFETY: lparam is the address of the `Walk` of `window_over`, alive during EnumWindows; the calls only read.
+    // SAFETY: lparam is the address of the `Walk` of `windows_over`, alive during EnumWindows; the calls only read.
     unsafe {
         let walk = &mut *(lparam.0 as *mut Walk<'_>);
         if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
@@ -77,18 +87,26 @@ unsafe extern "system" fn each(h: HWND, lparam: LPARAM) -> BOOL {
             return BOOL(1);
         }
         let frame = Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
-        if walk.areas.iter().any(|a| meets(frame, *a)) {
-            walk.found = true;
-            // (stops the walk)
-            return BOOL(0);
-        }
-        BOOL(1)
+        // (0 stops the walk)
+        BOOL(i32::from(!mark(frame, walk.docks, &mut walk.found)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_walk_answers_for_every_dock_and_stops_when_all_are_known() {
+        let at = |left: i32| Rect { left, top: 1380, right: left + 800, bottom: 1440 };
+        let docks = [vec![at(100)], vec![at(2700), at(3600)], Vec::new()];
+        let mut found = [false; 3];
+        assert!(!mark(Rect { left: 0, top: 0, right: 2560, bottom: 1440 }, &docks, &mut found), "the second monitor's dock is still open");
+        assert_eq!(found, [true, false, false]);
+        assert!(!mark(Rect { left: 0, top: 0, right: 500, bottom: 500 }, &docks, &mut found));
+        assert!(mark(Rect { left: 3700, top: 1000, right: 3900, bottom: 1440 }, &docks, &mut found));
+        assert_eq!(found, [true, true, false], "a dock with no rectangle is never covered and holds the walk up for nothing");
+    }
 
     #[test]
     fn rectangles_meet_only_when_they_share_area() {

@@ -730,6 +730,8 @@ impl Render for SwitcherView {
             let icon_side = self.layout.small_icon();
             let big = self.layout.large_icon();
             let title: SharedString = item.shown_title().map_or_else(|| t!("(adsız)").into(), SharedString::from);
+            let close_label = format!("{}: {}", t!("Pencereyi kapat"), title);
+            let card_label = title.clone();
             let picture_box = div()
                 .absolute()
                 .left(lg(pic.left - card.left))
@@ -757,8 +759,7 @@ impl Render for SwitcherView {
                 // The close button, in the card's upper right corner, on the selected card and on the card under the pointer.
                 // Its room is kept on every card, so that a title does not move when the selection does.
                 .child(
-                    div()
-                        .id(("switcher-x", i))
+                    rf_ui::a11y::button(div().id(("switcher-x", i)), close_label)
                         .size(lg(icon_side))
                         .flex_shrink_0()
                         .rounded(px(4.))
@@ -778,8 +779,7 @@ impl Render for SwitcherView {
                         })),
                 );
             root = root.child(
-                div()
-                    .id(("switcher-card", i))
+                rf_ui::a11y::option(div().id(("switcher-card", i)), card_label, is_selected)
                     .absolute()
                     .left(lg(card.left))
                     .top(lg(card.top))

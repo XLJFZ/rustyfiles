@@ -105,6 +105,26 @@ fn h264_mp2_in_mkv() {
     }
 }
 
+/// The sound of security cameras: A-law and µ-law, which Matroska keeps under the header of a WAV file.
+#[test]
+fn a_law_and_mu_law_in_mkv_sound_as_in_ffmpeg() {
+    if !have_ffmpeg() {
+        eprintln!("skipped: ffmpeg not found");
+        return;
+    }
+    for (name, codec) in [("mkv_alaw.mkv", "pcm_alaw"), ("mkv_mulaw.mkv", "pcm_mulaw")] {
+        // (loud noise, so that every step of the curve is there)
+        let clip = make_mkv(name, H264, &["-af", "aeval=random(0)*2-1:c=mono,aresample=8000", "-c:a", codec], &[]);
+        let mut dec = rustdecoder::audio::AudioDecoder::open(&clip).unwrap_or_else(|e| panic!("{name}: {e}")).expect("a sound track");
+        assert_eq!((dec.info().sample_rate, dec.info().channels), (8000, 1), "{name}");
+        assert!((dec.info().duration - 3.0).abs() < 0.05, "{name}: {} s", dec.info().duration);
+        let ours = dec.decode_all().unwrap().1;
+        let theirs = av::ffmpeg_audio(&clip);
+        assert_eq!(ours.len(), theirs.len(), "{name}: length");
+        assert!(ours == theirs, "{name}: samples");
+    }
+}
+
 #[test]
 fn vp9_opus_in_webm() {
     check_clip("webm_vp9_opus.webm", VP9, &["-c:a", "libopus", "-b:a", "64k"], &[], is_opus);
@@ -434,6 +454,46 @@ fn bytes_left_out_at_the_start_of_frames_are_put_back() {
     for encoding in [el(&[0x50, 0x34], &[]), uint_el(&[0x50, 0x33], 1)] {
         let m = mkv::read(&mut std::io::Cursor::new(encoded_file(&encoding))).unwrap();
         assert!(m.tracks.iter().all(|t| t.codec == Codec::Other && t.samples.is_empty()));
+    }
+}
+
+/// A phone's upright video is stored on its side, with a note how to turn it. Matroska has it as `ProjectionPoseRoll`, in degrees
+/// counter-clockwise.
+#[test]
+fn a_video_turned_on_a_phone_is_turned_in_matroska_too() {
+    let turned = |projection: &[Vec<u8>]| {
+        let mut f = el(&[0x1A, 0x45, 0xDF, 0xA3], &el(&[0x42, 0x82], b"matroska"));
+        let video = [uint_el(&[0xB0], 1920), uint_el(&[0xBA], 1080), el(&[0x76, 0x70], &projection.concat())].concat();
+        let track = [uint_el(&[0xD7], 1), uint_el(&[0x83], 1), el(&[0x86], b"V_MPEG4/ISO/AVC"), el(&[0xE0], &video)].concat();
+        f.extend(el(&[0x18, 0x53, 0x80, 0x67], &el(&[0x16, 0x54, 0xAE, 0x6B], &el(&[0xAE], &track))));
+        mkv::read(&mut std::io::Cursor::new(f)).unwrap().tracks[0].rotation
+    };
+    let kind = |n| uint_el(&[0x76, 0x71], n);
+    let roll = |deg: f32| el(&[0x76, 0x75], &deg.to_be_bytes());
+    let yaw = |deg: f32| el(&[0x76, 0x73], &deg.to_be_bytes());
+    assert_eq!(turned(&[]), 0);
+    assert_eq!(turned(&[kind(0), roll(-90.0)]), 90, "a phone held upright");
+    assert_eq!(turned(&[roll(90.0)]), 270);
+    assert_eq!(turned(&[roll(180.0)]), 180);
+    assert_eq!(turned(&[roll(-180.0)]), 180);
+    assert_eq!(turned(&[kind(1), roll(-90.0)]), 0, "a panorama");
+    assert_eq!(turned(&[yaw(45.0), roll(-90.0)]), 0, "looking to the side");
+}
+
+#[test]
+fn a_turned_mp4_is_turned_the_same_way_in_mkv() {
+    if !have_ffmpeg() {
+        eprintln!("skipped: ffmpeg not found");
+        return;
+    }
+    let base = make_h264_clip("mkv_turn.mp4", "keyint=30", false);
+    for (ccw, clockwise) in [(-90, 90), (90, 270), (180, 180)] {
+        let mp4 = make_rotated(&base, &format!("mkv_turn{ccw}.mp4"), ccw);
+        let mkv = temp_dir().join(format!("mkv_turn{ccw}.mkv"));
+        let made = std::process::Command::new("ffmpeg").args(["-y", "-v", "error", "-i"]).arg(&mp4).args(["-c", "copy"]).arg(&mkv).status().unwrap();
+        assert!(made.success(), "{ccw}");
+        let rotation = |clip| rustdecoder::container::read(&mut File::open(clip).unwrap()).unwrap().video().unwrap().rotation;
+        assert_eq!((rotation(&mp4), rotation(&mkv)), (clockwise, clockwise), "{ccw} degrees counter-clockwise");
     }
 }
 

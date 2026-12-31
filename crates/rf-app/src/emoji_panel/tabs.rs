@@ -11,10 +11,12 @@ pub(super) enum Tab { Emoji, Kaomoji, Symbols, Clipboard }
 impl Tab {
     pub const ALL: [Self; 4] = [Self::Emoji, Self::Kaomoji, Self::Symbols, Self::Clipboard];
 
-    pub fn shortcut(view: View) -> Self {
+    /// The tab a shortcut opens. Voice typing has no tab of ours: it is asked of Windows and never opens this panel.
+    pub fn shortcut(view: View) -> Option<Self> {
         match view {
-            View::Emoji => Self::Emoji,
-            View::Clipboard => Self::Clipboard,
+            View::Emoji => Some(Self::Emoji),
+            View::Dictation => None,
+            View::Clipboard => Some(Self::Clipboard),
         }
     }
 

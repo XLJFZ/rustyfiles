@@ -29,7 +29,7 @@
 
 use std::collections::HashMap;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, UNICODE_STRING};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
 use crate::tasklist::{self, Task};
@@ -176,20 +176,100 @@ fn ids_in_use(
     }
 }
 
-fn process_names() -> Vec<(u32, String)> {
-    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
-    let mut out = Vec::new();
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
-        let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut more = Process32FirstW(snap, &mut entry).is_ok();
-        while more {
-            out.push((entry.th32ProcessID, crate::wide::from_wide(&entry.szExeFile)));
-            more = Process32NextW(snap, &mut entry).is_ok();
+/// How often the process-name cache is cleared completely to guard against rapid PID reuse between two calls.
+const PROC_CACHE_FULL_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Default)]
+struct ProcNameCache {
+    by_pid: HashMap<u32, String>,
+    refreshed_at: Option<std::time::Instant>,
+}
+
+fn proc_name_cache() -> &'static std::sync::Mutex<ProcNameCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ProcNameCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(ProcNameCache::default()))
+}
+
+fn live_pids() -> Vec<u32> {
+    use windows::Win32::System::ProcessStatus::EnumProcesses;
+    let mut cap = 1024usize;
+    loop {
+        let mut buf = vec![0u32; cap];
+        let mut needed = 0u32;
+        let ok = unsafe { EnumProcesses(buf.as_mut_ptr(), (buf.len() * size_of::<u32>()) as u32, &mut needed) };
+        if ok.is_err() {
+            return Vec::new();
         }
-        let _ = CloseHandle(snap);
+        let count = needed as usize / size_of::<u32>();
+        if count < cap || cap >= 65_536 {
+            buf.truncate(count);
+            return buf;
+        }
+        cap *= 2;
     }
-    out
+}
+
+/// The file name of a process's program. The system answers this for any process: a service, or a program run as administrator, cannot
+/// be opened from here, and the remote desktop hosts `remote_session` looks for are services.
+fn exe_basename(pid: u32) -> String {
+    use windows::Win32::Foundation::UNICODE_STRING;
+    #[repr(C)]
+    struct ProcessIdInformation {
+        pid: usize,
+        image: UNICODE_STRING,
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQuerySystemInformation(class: u32, info: *mut std::ffi::c_void, len: u32, written: *mut u32) -> i32;
+    }
+    const SYSTEM_PROCESS_ID_INFORMATION: u32 = 88;
+    // (a path of the kernel's, "\\Device\\HarddiskVolume3\\...", may be as long as a UNICODE_STRING can say)
+    let mut buf = vec![0u16; 1024];
+    loop {
+        let mut info = ProcessIdInformation {
+            pid: pid as usize,
+            image: UNICODE_STRING { Length: 0, MaximumLength: (buf.len() * 2) as u16, Buffer: windows::core::PWSTR(buf.as_mut_ptr()) },
+        };
+        let status = unsafe { NtQuerySystemInformation(SYSTEM_PROCESS_ID_INFORMATION, (&mut info as *mut ProcessIdInformation).cast(), size_of::<ProcessIdInformation>() as u32, std::ptr::null_mut()) };
+        if status == 0 {
+            let full = String::from_utf16_lossy(&buf[..(info.image.Length as usize / 2).min(buf.len())]);
+            return full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string();
+        }
+        if buf.len() >= 32_000 {
+            return String::new();
+        }
+        const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+        if status != STATUS_INFO_LENGTH_MISMATCH {
+            return String::new();
+        }
+        buf.resize(32_000, 0);
+    }
+}
+
+fn refresh_proc_names(cache: &mut ProcNameCache, pids: &[u32], now: std::time::Instant, mut lookup: impl FnMut(u32) -> String) -> Vec<(u32, String)> {
+    if cache.refreshed_at.is_none_or(|t| now.saturating_duration_since(t) >= PROC_CACHE_FULL_REFRESH) {
+        cache.by_pid.clear();
+        cache.refreshed_at = Some(now);
+    }
+    let live: std::collections::HashSet<u32> = pids.iter().copied().filter(|&p| p != 0).collect();
+    cache.by_pid.retain(|pid, _| live.contains(pid));
+    for &pid in &live {
+        cache.by_pid.entry(pid).or_insert_with(|| lookup(pid));
+    }
+    cache.by_pid.iter().filter(|(_, exe)| !exe.is_empty()).map(|(&pid, exe)| (pid, exe.clone())).collect()
+}
+
+/// Lists `(pid, exe_basename)` for running processes using `EnumProcesses` + a PID cache.
+/// Avoids `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)`, which spends ~150-285 ms in kernel mode
+/// (`ZwQuerySystemInformation`) on systems with ~550 processes; `EnumProcesses` takes ~0.3 ms and
+/// image names are only queried for newly seen PIDs.
+pub(super) fn process_names() -> Vec<(u32, String)> {
+    let pids = live_pids();
+    if pids.is_empty() {
+        return Vec::new();
+    }
+    let mut cache = proc_name_cache().lock().unwrap_or_else(|p| p.into_inner());
+    refresh_proc_names(&mut cache, &pids, std::time::Instant::now(), exe_basename)
 }
 
 /// `NtQueryInformationProcess(ProcessUserModelId = 50)`: the explicit AppUserModelID a classic program set on its process
@@ -226,6 +306,34 @@ fn explicit_aumid_from_info(buf: &[u8], written: u32) -> Option<String> {
     let id = String::from_utf16_lossy(&units);
     let id = id.trim_end_matches('\0');
     (!id.is_empty()).then(|| id.to_string())
+}
+
+/// The command line a process was started with (ntdll's ProcessCommandLineInformation, 60, there since Windows 8.1). `None` for a
+/// process that cannot be opened, or a Windows that does not know the class. Read for pins that start the same program with other
+/// arguments (`pinargs.rs`, issue 7732); it can hold private things, so it is never kept or logged.
+pub(super) fn command_line_of(pid: u32) -> Option<String> {
+    const COMMAND_LINE: u32 = 60;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        // (asked with no room, it says how much it needs: the string's header and the text after it)
+        let mut need = 0u32;
+        NtQueryInformationProcess(h, COMMAND_LINE, std::ptr::null_mut(), 0, &mut need);
+        // (in eights, so that the header is aligned)
+        let mut buf = vec![0u64; (need as usize).max(size_of::<UNICODE_STRING>()).div_ceil(8)];
+        let room = (buf.len() * 8) as u32;
+        let status = NtQueryInformationProcess(h, COMMAND_LINE, buf.as_mut_ptr().cast(), room, &mut need);
+        let _ = CloseHandle(h);
+        if status < 0 {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), room as usize);
+        let header = &*buf.as_ptr().cast::<UNICODE_STRING>();
+        // the text is in the same buffer; anything else is not read
+        let start = (header.Buffer.0 as usize).checked_sub(bytes.as_ptr() as usize)?;
+        let text = bytes.get(start..start.checked_add(header.Length as usize)?)?;
+        let units: Vec<u16> = text.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        Some(String::from_utf16_lossy(&units))
+    }
 }
 
 /// The AppUserModelID of the package a process runs in (`None` for a program that is not packaged, or that cannot be asked).
@@ -632,5 +740,47 @@ mod tests {
         // this test's own process is not packaged and sets no explicit id
         assert_eq!(process_aumid(std::process::id()), None);
         assert_eq!(process_aumid(0), None);
+    }
+
+    /// The names must reach the programs that cannot be opened from here (services): one of them may be a remote desktop host.
+    #[test]
+    fn the_names_of_services_are_known_too() {
+        let names = process_names();
+        assert!(names.iter().any(|(pid, _)| *pid == std::process::id()));
+        assert!(names.iter().any(|(_, exe)| exe.eq_ignore_ascii_case("services.exe")), "services.exe cannot be opened without administrator rights");
+    }
+
+    #[test]
+    fn process_name_cache_queries_only_new_pids_prunes_dead_ones_and_refreshes_on_ttl() {
+        let mut cache = ProcNameCache::default();
+        let t0 = std::time::Instant::now();
+        let mut looked_up = Vec::new();
+        let out = refresh_proc_names(&mut cache, &[0, 10, 20, 30], t0, |pid| {
+            looked_up.push(pid);
+            match pid {
+                10 => "alpha.exe".into(),
+                20 => "beta.exe".into(),
+                _ => String::new(),
+            }
+        });
+        assert_eq!(out.len(), 2, "unreadable/empty names are omitted from output");
+        assert_eq!(looked_up.len(), 3, "pid 0 is skipped and each live pid is queried once");
+
+        looked_up.clear();
+        let out2 = refresh_proc_names(&mut cache, &[10, 30, 40], t0 + std::time::Duration::from_secs(1), |pid| {
+            looked_up.push(pid);
+            if pid == 40 { "gamma.exe".into() } else { panic!("cached pid {pid} should not be queried again") }
+        });
+        assert_eq!(looked_up, vec![40]);
+        assert!(!cache.by_pid.contains_key(&20), "exited pid is pruned");
+        assert!(out2.iter().any(|(p, e)| *p == 10 && e == "alpha.exe"));
+        assert!(out2.iter().any(|(p, e)| *p == 40 && e == "gamma.exe"));
+
+        looked_up.clear();
+        let _ = refresh_proc_names(&mut cache, &[10], t0 + PROC_CACHE_FULL_REFRESH, |pid| {
+            looked_up.push(pid);
+            "reused.exe".into()
+        });
+        assert_eq!(looked_up, vec![10], "cache resets after TTL to guard against PID reuse");
     }
 }

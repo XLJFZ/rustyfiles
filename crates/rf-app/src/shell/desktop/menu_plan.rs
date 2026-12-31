@@ -46,6 +46,8 @@ pub struct ItemCtx {
     pub dock_pin: bool,
     /// The same for "Pin to Start": a shortcut, while the dock's own Start is in use (issue 4730).
     pub start_pin: bool,
+    /// Ferry is running: the selection can be sent to a nearby device (issue 8104).
+    pub ferry: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +72,8 @@ pub enum ItemCmd {
     Extract,
     /// The selected picture becomes the desktop background, as in a file window.
     SetBackground,
+    /// Send the selection with Ferry: the submenu a file window has (issue 8104).
+    Ferry,
     Properties,
 }
 
@@ -132,6 +136,11 @@ pub fn item_menu(sel: &[Kind], ctx: ItemCtx) -> Vec<Row<ItemCmd>> {
     // (Windows' own row for it is under Show more options, and hands the picture to Explorer's desktop)
     if single && ctx.image && matches!(sel[0], Kind::File { dir: false, .. }) {
         open.push(Row::Cmd(SetBackground, !ctx.read_only));
+    }
+    // (issue 8104: the desktop builds its own item menu and Ferry was never added there; sending reads the
+    // files and changes nothing on the desktop, so the protected preview keeps the row too)
+    if files && ctx.ferry {
+        open.push(Row::Cmd(Ferry, true));
     }
     if one_virtual == Some(VirtualKind::RecycleBin) {
         open.push(Row::Cmd(EmptyBin, ctx.bin_full && !ctx.read_only && !ctx.bin_locked));
@@ -366,7 +375,7 @@ mod tests {
     fn cmds(rows: &[Row<ItemCmd>]) -> Vec<(ItemCmd, bool)> {
         rows.iter().filter_map(|r| if let Row::Cmd(c, e) = r { Some((*c, *e)) } else { None }).collect()
     }
-    const RW: ItemCtx = ItemCtx { read_only: false, bin_full: true, bin_locked: false, compress: true, archives: false, image: false, dock_pin: false, start_pin: false };
+    const RW: ItemCtx = ItemCtx { read_only: false, bin_full: true, bin_locked: false, compress: true, archives: false, image: false, dock_pin: false, start_pin: false, ferry: false };
 
     #[test]
     fn a_file_has_open_open_with_shortcut_path_and_properties() {
@@ -394,7 +403,7 @@ mod tests {
         assert_eq!(cmds(&item_menu(&[dir()], RW))[1], (OpenLocation, true));
         assert!(cmds(&item_menu(&[public()], RW)).contains(&(OpenLocation, true)), "a Public Desktop item is somewhere too");
         // (the protected preview looks at a folder without changing anything)
-        assert!(cmds(&item_menu(&[file()], ItemCtx { read_only: true, bin_full: false, bin_locked: false, compress: true, archives: false, image: false, dock_pin: false, start_pin: false })).contains(&(OpenLocation, true)));
+        assert!(cmds(&item_menu(&[file()], ItemCtx { read_only: true, bin_full: false, bin_locked: false, compress: true, archives: false, image: false, dock_pin: false, start_pin: false, ferry: false })).contains(&(OpenLocation, true)));
         // two items can be in two folders: no one folder holds the selection
         assert!(!cmds(&item_menu(&[file(), dir()], RW)).iter().any(|(c, _)| *c == OpenLocation));
         assert!(!cmds(&item_menu(&[file(), v(VirtualKind::ThisPc)], RW)).iter().any(|(c, _)| *c == OpenLocation));
@@ -425,7 +434,7 @@ mod tests {
 
     #[test]
     fn the_read_only_preview_makes_no_shortcut_but_still_opens_and_shows_properties() {
-        let m = cmds(&item_menu(&[file()], ItemCtx { read_only: true, bin_full: false, bin_locked: false, compress: true, archives: false, image: false, dock_pin: false, start_pin: false }));
+        let m = cmds(&item_menu(&[file()], ItemCtx { read_only: true, bin_full: false, bin_locked: false, compress: true, archives: false, image: false, dock_pin: false, start_pin: false, ferry: false }));
         assert!(m.contains(&(CreateShortcut, false)));
         assert!(m.contains(&(Open, true)) && m.contains(&(Properties, true)));
     }
@@ -465,18 +474,30 @@ mod tests {
         assert!(cmds(&item_menu(&[file()], ItemCtx { read_only: true, ..zip })).contains(&(Extract, false)), "the protected preview extracts nothing");
     }
 
+    /// Issue 8104: while Ferry runs the desktop menu offers its row for files and folders only.
+    #[test]
+    fn the_desktop_menu_offers_ferry_for_files_while_ferry_runs() {
+        let on = ItemCtx { ferry: true, ..RW };
+        assert!(cmds(&item_menu(&[file()], on)).contains(&(Ferry, true)));
+        assert!(cmds(&item_menu(&[dir()], on)).contains(&(Ferry, true)));
+        assert!(cmds(&item_menu(&[file(), public()], on)).contains(&(Ferry, true)), "several items at once");
+        assert!(!cmds(&item_menu(&[file()], RW)).iter().any(|(c, _)| *c == Ferry), "no row while Ferry is off");
+        assert!(!cmds(&item_menu(&[v(VirtualKind::ThisPc)], on)).iter().any(|(c, _)| *c == Ferry), "a system icon has no file to send");
+        assert!(!cmds(&item_menu(&[file(), v(VirtualKind::ThisPc)], on)).iter().any(|(c, _)| *c == Ferry), "not for a mixed selection either");
+    }
+
     #[test]
     fn the_recycle_bin_can_be_opened_emptied_and_asked_about() {
         let m = item_menu(&[v(VirtualKind::RecycleBin)], RW);
         assert_eq!(m, [Row::Cmd(Open, true), Row::Cmd(EmptyBin, true), Row::Sep, Row::Cmd(Properties, true), Row::Sep, Row::More]);
         // an empty bin has nothing to empty, and the protected preview does not empty it
-        assert!(cmds(&item_menu(&[v(VirtualKind::RecycleBin)], ItemCtx { read_only: false, bin_full: false, bin_locked: false, compress: true, archives: false, image: false, dock_pin: false, start_pin: false })).contains(&(EmptyBin, false)));
-        assert!(cmds(&item_menu(&[v(VirtualKind::RecycleBin)], ItemCtx { read_only: true, bin_full: true, bin_locked: false, compress: true, archives: false, image: false, dock_pin: false, start_pin: false })).contains(&(EmptyBin, false)));
+        assert!(cmds(&item_menu(&[v(VirtualKind::RecycleBin)], ItemCtx { read_only: false, bin_full: false, bin_locked: false, compress: true, archives: false, image: false, dock_pin: false, start_pin: false, ferry: false })).contains(&(EmptyBin, false)));
+        assert!(cmds(&item_menu(&[v(VirtualKind::RecycleBin)], ItemCtx { read_only: true, bin_full: true, bin_locked: false, compress: true, archives: false, image: false, dock_pin: false, start_pin: false, ferry: false })).contains(&(EmptyBin, false)));
     }
 
     #[test]
     fn a_scratch_desktops_bin_is_the_real_one_and_cannot_be_emptied_from_there() {
-        let scratch = ItemCtx { read_only: false, bin_full: true, bin_locked: true, compress: true, archives: false, image: false, dock_pin: false, start_pin: false };
+        let scratch = ItemCtx { read_only: false, bin_full: true, bin_locked: true, compress: true, archives: false, image: false, dock_pin: false, start_pin: false, ferry: false };
         let m = cmds(&item_menu(&[v(VirtualKind::RecycleBin)], scratch));
         assert!(m.contains(&(EmptyBin, false)), "shown dimmed, not usable");
         // everything else of the bin's menu still works there
@@ -528,7 +549,7 @@ mod tests {
             vec![v(VirtualKind::Network), v(VirtualKind::UserFiles)],
         ];
         for sel in sels {
-            for ctx in [RW, ItemCtx { read_only: true, bin_full: false, bin_locked: false, compress: true, archives: false, image: false, dock_pin: false, start_pin: false }] {
+            for ctx in [RW, ItemCtx { read_only: true, bin_full: false, bin_locked: false, compress: true, archives: false, image: false, dock_pin: false, start_pin: false, ferry: false }] {
                 let m = item_menu(&sel, ctx);
                 assert!(matches!(m.first(), Some(Row::Cmd(Open, true))), "{sel:?}");
                 assert_eq!(m.last(), Some(&Row::More));
@@ -540,7 +561,7 @@ mod tests {
 
     #[test]
     fn the_quick_buttons_follow_who_owns_the_item() {
-        let q = |sel: &[Kind], ro: bool| item_quick(sel, ItemCtx { read_only: ro, bin_full: false, bin_locked: false, compress: true, archives: false, image: false, dock_pin: false, start_pin: false });
+        let q = |sel: &[Kind], ro: bool| item_quick(sel, ItemCtx { read_only: ro, bin_full: false, bin_locked: false, compress: true, archives: false, image: false, dock_pin: false, start_pin: false, ferry: false });
         assert_eq!(q(&[file()], false), Quick { cut: true, copy: true, rename: true, delete: true });
         assert_eq!(q(&[file(), dir()], false), Quick { cut: true, copy: true, rename: false, delete: true }, "rename is for one");
         assert_eq!(q(&[public()], false), Quick { cut: false, copy: true, rename: false, delete: true }, "the Public Desktop is copied, and deleted only for everyone");

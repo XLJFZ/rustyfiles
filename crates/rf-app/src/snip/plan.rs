@@ -226,10 +226,17 @@ impl SessionWatch {
     /// to one of them it is not another program coming in front).
     #[cfg(test)]
     pub fn check(&mut self, elapsed_ms: u64, foreground_now: isize, ours: bool, screen_now: [i32; 5]) -> Option<EndReason> {
-        self.check_drag(elapsed_ms, foreground_now, ours, false, screen_now)
+        self.check_drag(elapsed_ms, foreground_now, ours, false, false, screen_now)
     }
 
-    pub fn check_drag(&mut self, elapsed_ms: u64, foreground_now: isize, ours: bool, dragging: bool, screen_now: [i32; 5]) -> Option<EndReason> {
+    /// The window in front as last taken: the caller asks about a window once, not at every look.
+    pub fn foreground(&self) -> isize {
+        self.foreground
+    }
+
+    /// `popup`: the window in front is a menu or panel of another rustyfiles process (the Dock's). It closes by itself when the snip
+    /// begins, and what comes to the front then is the program the user was in: the overlay was gone half a second after it appeared.
+    pub fn check_drag(&mut self, elapsed_ms: u64, foreground_now: isize, ours: bool, popup: bool, dragging: bool, screen_now: [i32; 5]) -> Option<EndReason> {
         if screen_now != self.screen {
             return Some(EndReason::DisplaysChanged);
         }
@@ -241,7 +248,7 @@ impl SessionWatch {
         }
         if elapsed_ms < FOREGROUND_GRACE_MS || self.baseline_ours || dragging {
             self.foreground = foreground_now;
-            self.baseline_ours = false;
+            self.baseline_ours = popup;
             return None;
         }
         (foreground_now != self.foreground).then_some(EndReason::ForegroundChanged)
@@ -465,14 +472,26 @@ mod tests {
         let screen = [0, 0, 1920, 1080, 1];
         // started with one of rustyfiles' own panels in front: the first external window after grace becomes the baseline
         let mut w = SessionWatch::new_with_ours(0x10, true, screen);
-        assert_eq!(w.check_drag(FOREGROUND_GRACE_MS + 100, 0x20, false, false, screen), None);
-        assert_eq!(w.check_drag(FOREGROUND_GRACE_MS + 200, 0x20, false, false, screen), None);
+        assert_eq!(w.check_drag(FOREGROUND_GRACE_MS + 100, 0x20, false, false, false, screen), None);
+        assert_eq!(w.check_drag(FOREGROUND_GRACE_MS + 200, 0x20, false, false, false, screen), None);
         // a different external window later still cancels when not dragging
-        assert_eq!(w.check_drag(FOREGROUND_GRACE_MS + 300, 0x30, false, false, screen), Some(EndReason::ForegroundChanged));
+        assert_eq!(w.check_drag(FOREGROUND_GRACE_MS + 300, 0x30, false, false, false, screen), Some(EndReason::ForegroundChanged));
         // an active drag adopts foreground handoffs instead of tearing down the selection
         let mut d = SessionWatch::new(0x10, screen);
-        assert_eq!(d.check_drag(FOREGROUND_GRACE_MS + 50, 0x20, false, true, screen), None);
-        assert_eq!(d.check_drag(FOREGROUND_GRACE_MS + 100, 0x20, false, false, screen), None);
+        assert_eq!(d.check_drag(FOREGROUND_GRACE_MS + 50, 0x20, false, false, true, screen), None);
+        assert_eq!(d.check_drag(FOREGROUND_GRACE_MS + 100, 0x20, false, false, false, screen), None);
+    }
+
+    #[test]
+    fn a_menu_of_the_dock_that_closes_does_not_take_the_overlay_with_it() {
+        let screen = [0, 0, 1920, 1080, 1];
+        // (the Dock is a process of its own, so its menu is not "ours")
+        let mut w = SessionWatch::new_with_ours(0x10, false, screen);
+        for ms in [30, 200, FOREGROUND_GRACE_MS + 30] {
+            assert_eq!(w.check_drag(ms, 0x10, false, true, false, screen), None);
+        }
+        assert_eq!(w.check_drag(FOREGROUND_GRACE_MS + 100, 0x20, false, false, false, screen), None, "the menu closed, the program is in front again");
+        assert_eq!(w.check_drag(FOREGROUND_GRACE_MS + 200, 0x30, false, false, false, screen), Some(EndReason::ForegroundChanged), "another program still ends it");
     }
 
     #[test]

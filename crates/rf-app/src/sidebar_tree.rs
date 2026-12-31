@@ -247,8 +247,12 @@ pub struct SidebarTree {
     pin: Option<PathBuf>,
     /// The user's profile folder, asked once (the first root).
     home: Option<PathBuf>,
-    /// The open folder and the follow setting the model was last told about.
-    followed: Option<(Option<PathBuf>, bool)>,
+    /// The open folder, the follow setting and whether the other branches close with it, as the model was last told.
+    followed: Option<(Option<PathBuf>, bool, bool)>,
+    /// The other branches are about to close (see `close_others_soon`).
+    closing: Option<gpui::Task<()>>,
+    /// The other branches have just closed after a click in the tree: the open folder's row and where its top was, to keep it there.
+    hold: Option<(NodeId, f32)>,
     /// The open place was Home at the last frame (issue 3186: see [`scroll_to_top_for_home`]).
     was_home: bool,
     /// Set when Home has just opened: the sidebar goes back to its top at the next paint, unless the pointer is over it.
@@ -538,6 +542,8 @@ impl SidebarTree {
             pin,
             home: dirs::home_dir(),
             followed: None,
+            closing: None,
+            hold: None,
             was_home: false,
             to_top: false,
             typed: Default::default(),
@@ -611,11 +617,21 @@ impl SidebarTree {
         // Only one tree should expand and scroll for each navigation.
         let follow = s.sidebar_tree_follow && !shown_elsewhere;
         let mut changed = self.model.set_filter(filter);
-        let key = (cur.map(Path::to_path_buf), follow);
+        let close = follow && self.closes_others(cx);
+        let key = (cur.map(Path::to_path_buf), follow, close);
         if self.followed.as_ref() != Some(&key) {
             self.followed = Some(key);
             let reqs = self.model.follow(cur, self.now(), follow);
             self.start_loads(reqs, cx);
+            self.closing = None;
+            if close {
+                // (files held over a folder open it: the rows must not move before they are dropped)
+                if cx.has_active_drag() {
+                    self.close_others_soon(cx);
+                } else {
+                    self.model.close_others(self.now());
+                }
+            }
             changed = true;
         }
         if changed {
@@ -750,6 +766,42 @@ impl SidebarTree {
         cx.global::<crate::settings::Settings>().sidebar_tree_follow
     }
 
+    /// Whether going to a folder closes the branches that do not lead to it (issue 6866). A pinned folder's own tree is left alone.
+    fn closes_others(&self, cx: &App) -> bool {
+        let s = cx.global::<crate::settings::Settings>();
+        s.sidebar_tree_follow && s.sidebar_tree_close_others && self.pin.is_none()
+    }
+
+    /// Closes the branches that do not lead to the open folder once a second click can no longer come: closed at the first click, the
+    /// rows would move and the second click of a double click would open or close another folder. Files being dragged are waited for.
+    fn close_others_soon(&mut self, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        let wait = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as u64;
+        #[cfg(not(windows))]
+        let wait = 500;
+        // (the second click counts when the button comes up again: a little longer than the system's time between the two)
+        let wait = Duration::from_millis(wait + 150);
+        self.closing = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(wait).await;
+                let again = this.update(cx, |t, cx| {
+                    if cx.has_active_drag() {
+                        return true;
+                    }
+                    let was = t.model.marked_row().map(|(row, _)| (t.model.rows()[row].id, row_top(row, t.row_h, &t.taller)));
+                    if t.model.close_others(t.now()) {
+                        t.hold = was;
+                        t.after_change(cx);
+                    }
+                    false
+                });
+                if !matches!(again, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
     fn click_row(&mut self, id: NodeId, ev: &ClickEvent, cx: &mut Context<Self>) {
         let Some(path) = self.model.path_of(id).map(Path::to_path_buf) else { return };
         if ev.modifiers().control {
@@ -769,9 +821,15 @@ impl SidebarTree {
 
     /// The row is the selected one; the window navigates, and the follow step that comes with the new place finds it done.
     fn select(&mut self, id: NodeId, path: PathBuf, cx: &mut Context<Self>) {
+        // (the folder that is open already is no other folder: what was opened by hand stays)
+        let other = self.model.selected_id() != Some(id);
         self.model.select_node(id);
         let follow = self.follow_setting(cx);
-        self.followed = Some((Some(path.clone()), follow));
+        let close = self.closes_others(cx);
+        self.followed = Some((Some(path.clone()), follow, close));
+        if close && other {
+            self.close_others_soon(cx);
+        }
         cx.emit(TreeEvent::Navigate(path));
     }
 
@@ -1171,8 +1229,7 @@ impl SidebarTree {
         let deep = row.depth > TOOLTIP_PAST_LEVEL;
         if row.kind == RowKind::Error {
             let text = if info.not_found { t!("Klasör bulunamadı").to_string() } else { format!("{}: {}", t!("Açılamadı"), info.error.unwrap_or_default()) };
-            return h_flex()
-                .id(("tree-err", id as usize))
+            return rf_ui::a11y::button(h_flex().id(("tree-err", id as usize)), text.clone())
                 .h(px(self.row_h))
                 .w_full()
                 .pl(px((lead + 16. + 4.).max(0.)))
@@ -1299,6 +1356,10 @@ impl SidebarTree {
             .child(
                 div()
                     .id(("tree-chev", id as usize))
+                    .when(can_expand, {
+                        let label = info.label.to_string();
+                        move |d| rf_ui::a11y::toggle_button(d, label, expanded)
+                    })
                     .w(px(16.))
                     .h(px(row_h))
                     .flex_shrink_0()
@@ -1345,8 +1406,7 @@ impl SidebarTree {
             )
             .when_some(eject_letter, |d, letter| {
                 d.child(
-                    div()
-                        .id(("tree-eject", id as usize))
+                    rf_ui::a11y::button(div().id(("tree-eject", id as usize)), crate::i18n::t("Güvenle çıkar"))
                         .flex_shrink_0()
                         .size(px(22.))
                         .flex()
@@ -1425,6 +1485,14 @@ impl Render for SidebarTree {
         self.row_h = tree_row_h(cx.global::<crate::settings::Settings>());
         self.taller = self.taller_rows(f32::from(window.rem_size()), cx);
         let now = self.now();
+        // the row that was clicked stays under the pointer when branches above it have closed, as far as the sidebar can scroll
+        if let Some((id, was)) = self.hold.take()
+            && let Some(row) = self.model.row_index(id)
+        {
+            let at = self.scroll.offset();
+            let y = f32::from(at.y) + was - row_top(row, self.row_h, &self.taller);
+            self.scroll.set_offset(point(at.x, px(y.min(0.))));
+        }
         if let Some(row) = self.model.take_scroll_target() {
             // The sidebar is not scrolled under the pointer: following a click on a drive or a tag by scrolling took the row just clicked
             // away. Only an explicit request to reveal a pin does it (issue 7670).
@@ -1680,7 +1748,8 @@ impl Workspace {
                 let view = view.clone();
                 // (the press is the arrow's alone: it neither goes to the folder nor starts a drag of the pin; the wheel still scrolls
                 // the sidebar, issue 7480)
-                d.block_mouse_except_scroll()
+                rf_ui::a11y::toggle_button(d, tip.clone(), open)
+                    .block_mouse_except_scroll()
                     .rounded(theme::RADIUS_SM)
                     .hover(move |s| s.bg(pressed))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

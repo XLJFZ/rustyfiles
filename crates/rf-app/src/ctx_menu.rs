@@ -243,8 +243,9 @@ fn start_menu_job(target: ShellTarget, pkg_items: Vec<PathBuf>, background: bool
     // (issue 2713) must not hold them. The user's own programs and Send to are read by the
     // caller alongside (see `show_context_menu`), not here.
     let (tx_ow, open_with) = oneshot::channel();
-    let ext = rf_win::openwith::ext_for_items(&pkg_items);
     std::thread::spawn(move || {
+        // (on Linux this reads files that have no extension)
+        let ext = rf_win::openwith::ext_for_items(&pkg_items);
         let handlers = ext.as_deref().map(rf_win::openwith::handlers).unwrap_or_default();
         let _ = tx_ow.send(handlers);
     });
@@ -282,8 +283,9 @@ impl FolderView {
                 if self.selected.len() == 1 {
                     menu.items.push(Item::action(t!("Yeniden adlandır"), icon(L::TextCursorInput), act(&me, |v, w, cx| v.begin_rename(w, cx))).hint("F2"));
                 }
-                // (Shift held at the click deletes for good, as Shift+Del does: Discord 2026-12-25)
-                menu.items.push(Item::action(t!("Sil"), icon(L::Trash), act(&me, |v, w, cx| v.delete_selected(w.modifiers().shift, w, cx))).hint("Del"));
+                // (Shift held at the click deletes for good, as Shift+Del does: Discord 2026-12-25. The keyboard is asked too: the menu
+                // is a window of its own, and the main window behind it may not have heard of a Shift pressed after it opened)
+                menu.items.push(Item::action(t!("Sil"), icon(L::Trash), act(&me, |v, w, cx| v.delete_selected(shift_down() || w.modifiers().shift, w, cx))).hint("Del"));
             }
             if background || self.selected_is_single_dir() {
                 menu.items.push(Item::action(t!("Yapıştır"), icon(L::ClipboardPaste), act(&me, move |v, w, cx| {
@@ -364,6 +366,9 @@ impl FolderView {
         } else {
             fluent_menu::show_context_at_once(menu, pos, act(&me, move |v, w, cx| v.show_native_menu(background, w, cx)), window, cx)
         };
+        let kind = if background { "folder background" } else if self.selected_are_dirs() { "folders" } else { "files" };
+        let file_type = if kind == "files" { file_type_of(&items) } else { String::new() };
+        menu_view.update(cx, |m, _| m.expect_rows(kind, file_type));
         if !background {
             self.prepare_again_after(&menu_view, items.clone(), cx);
         }
@@ -388,18 +393,18 @@ impl FolderView {
         // "Open with" on its own thread (issue 2115, 2756): it must not wait for the menu job above.
         let ow_weak = menu_weak.clone();
         let ow_me = me.clone();
-        let ow_ext = rf_win::openwith::ext_for_items(&items);
         let ow_items = items.clone();
         // The user's own programs (Settings > File types) and their icons are read on the same
         // background task as the handlers: `programs_for` is a registry read, `get_image` a
         // shell call, and neither may run on the UI executor this coroutine runs on.
         let ow_first = if background { None } else { items.first().cloned() };
-        let ow_only = ow_ext.as_deref().is_some_and(|e| rf_core::openrules::only_these(&rf_win::openrules::rules(), e.trim_start_matches('.')));
-        let others_ext = ow_ext.clone();
+        let type_items = items.clone();
         cx.spawn(async move |_, cx| {
-            let (apps, own, others) = cx
+            let (ow_ext, apps, own, others) = cx
                 .background_spawn(async move {
                     let mut apps = rx_ow.await.unwrap_or_default();
+                    let ow_ext = rf_win::openwith::ext_for_items(&type_items);
+                    let ow_only = ow_ext.as_deref().is_some_and(|e| rf_core::openrules::only_these(&rf_win::openrules::rules(), e.trim_start_matches('.')));
                     let own: Vec<OwnProgram> = ow_first
                         .map(|f| rf_win::openrules::programs_for(&f))
                         .unwrap_or_default()
@@ -415,15 +420,15 @@ impl FolderView {
                     }
                     // Linux has no chooser to hand "Choose another app" to: its programs are a submenu, read here too
                     #[cfg(target_os = "linux")]
-                    let others = others_ext.as_deref().map(rf_win::openwith::other_apps).unwrap_or_default();
+                    let others = ow_ext.as_deref().map(rf_win::openwith::other_apps).unwrap_or_default();
                     #[cfg(not(target_os = "linux"))]
-                    let others: Vec<rf_win::openwith::App> = { let _ = others_ext; Vec::new() };
-                    (apps, own, others)
+                    let others: Vec<rf_win::openwith::App> = Vec::new();
+                    (ow_ext, apps, own, others)
                 })
                 .await;
             let _ = cx.update(|cx| {
                 if let Some(m) = ow_weak.upgrade() {
-                    let pending = open_with_pending(&ow_me, own, ow_ext.clone(), apps, others, ow_items.clone(), cx);
+                    let pending = open_with_pending(&ow_me, own, ow_ext, apps, others, ow_items.clone(), cx);
                     m.update(cx, |m, cx| m.set_pending("openwith", pending, cx));
                 }
             });
@@ -644,7 +649,7 @@ impl FolderView {
             .key('p'),
             Quick::new(L::TextCursorInput, t!("Yeniden adlandır  (F2)"), !root, act(me, |v, w, cx| v.rename_selection(w, cx))).keys("F2").key('m'),
             Quick::new(L::Share2, t!("Paylaş"), true, act(me, |v, w, cx| v.share(w, cx))),
-            Quick::new(L::Trash, t!("Sil  (Del)"), !root, act(me, |v, w, cx| v.delete_selected(w.modifiers().shift, w, cx))).keys("Del").key('d'),
+            Quick::new(L::Trash, t!("Sil  (Del)"), !root, act(me, |v, w, cx| v.delete_selected(shift_down() || w.modifiers().shift, w, cx))).keys("Del").key('d'),
             Quick::new(L::Wrench, t!("Özellikler  (Alt+Enter)"), true, act(me, |v, _, cx| v.properties(cx))).keys("Alt+Enter").key('r'),
         ];
         // (Share is Windows' share sheet: Linux has none, and the button did nothing there)
@@ -684,7 +689,11 @@ impl FolderView {
                 .first()
                 .and_then(|path| {
                     let parsing = path.to_string_lossy();
-                    self.images.update(cx, |images, cx| images.shell_icon_ui(&parsing, 16, cx))
+                    self.images.update(cx, |images, cx| {
+                        // (on rustyfiles itself the icon chosen in Settings, as the Dock and the taskbar show it, issue 3416)
+                        let ours = rf_win::app_icon::points_at_us(&parsing).then(|| images.chosen_app_icon_ui(16, cx)).flatten();
+                        ours.or_else(|| images.shell_icon_ui(&parsing, 16, cx))
+                    })
                 })
                 .map(MenuIcon::Image)
                 // while that one is on its way, the icon its row shows, which is most often at hand already (issues 3393, 3571: the
@@ -870,6 +879,13 @@ impl FolderView {
             }
             None => {}
         }
+        // a server's share, in the short menu too: Windows' own window with the address filled in (issue 1666)
+        if single_dir && let Some(share) = rf_win::network::share_root(&target_dir) {
+            v.push(Item::action(t!("Ağ sürücüsüne bağlan…"), icon(L::Network), move |w, _| {
+                let (owner, share) = (crate::workspace::Workspace::hwnd(w).unwrap_or(0), share.clone());
+                std::thread::spawn(move || rf_win::network::map_share_dialog(owner, &share));
+            }));
+        }
         // a folder of the user's own in the sidebar's Drives section (issue 408)
         if full && single_dir && crate::archive_view::split(&target_dir).is_none() && target_dir.parent().is_some() {
             let d = target_dir.clone();
@@ -1018,6 +1034,18 @@ impl FolderView {
                     }
                 });
             }));
+        }
+        // Linux: a file can be made executable or have its execute bits cleared (issue 4512). The row is checked
+        // when every selected file is executable; folders are left out, since their x bit means their contents can be entered.
+        // The listing already read the mode with the size, so the menu does not touch the disk on the interface thread.
+        #[cfg(target_os = "linux")]
+        if !in_archive && let Some(all_exec) = self.selection_all_executable(items, cx) {
+            let paths = items.to_vec();
+            let label = if all_exec { t!("Çalıştırma iznini kaldır") } else { t!("Çalıştırılabilir yap") };
+            v.push(
+                Item::action(label, icon(L::Play), act(me, move |v, w, cx| v.toggle_executable(paths.clone(), !all_exec, w, cx)))
+                    .checked(all_exec),
+            );
         }
         raise(&mut v, type_from, &mut type_at);
         v.push(Item::Separator);
@@ -1687,6 +1715,7 @@ impl FolderView {
                         icon(L::Files),
                         act(&me, |v, _, cx| v.select_same_type(cx)),
                     )
+                    .hint(crate::keymap_editor::given_keys("SelectSameType", cx))
                     .enabled(!none)),
                     ("", Item::Separator),
                     ("props", Item::action(
@@ -1739,6 +1768,7 @@ impl FolderView {
                     v.push(Item::action(t!("Alt klasörler için varsayılan yap"), icon(L::FolderTree), act(&me, |v, _, cx| v.make_folder_default(cx))));
                     if let Some(p) = self.location().path() {
                         if crate::layouts::own_default(p, cx).is_some() {
+                            v.push(Item::action(t!("Varsayılanı alt klasörlerde kullan"), icon(L::CopyCheck), act(&me, |v, window, cx| v.reset_subfolder_layouts(window, cx))));
                             v.push(Item::action(t!("Klasör varsayılanını kaldır"), icon(L::FolderX), act(&me, |v, _, cx| v.remove_folder_default(cx))));
                         }
                     }
@@ -1855,7 +1885,7 @@ fn select_items(me: &Me, has_selection: bool, compared: bool, cx: &App) -> Vec<I
         Item::action(t!("Hiçbirini seçme"), icon(L::Square), act(me, |v, _, cx| v.select_no_items(cx))).enabled(has_selection),
         Item::action(t!("Seçimi tersine çevir"), icon(L::ArrowLeftRight), act(me, |v, _, cx| v.invert_selected_items(cx))),
         // (discussion 906)
-        Item::action(t!("Aynı türdekileri seç"), icon(L::Files), act(me, |v, _, cx| v.select_same_type(cx))).enabled(has_selection),
+        Item::action(t!("Aynı türdekileri seç"), icon(L::Files), act(me, |v, _, cx| v.select_same_type(cx))).hint(crate::keymap_editor::given_keys("SelectSameType", cx)).enabled(has_selection),
     ];
     if compared {
         v.push(Item::action(t!("Farklı olanları seç"), icon(L::ListChecks), act(me, |v, _, cx| v.select_compare_differences(cx))));
@@ -2999,6 +3029,95 @@ fn without_name(title: &str, name: &str, mark: char) -> Option<String> {
     (from > 0).then(|| out + &title[from..])
 }
 
+/// Match hidden commands in the classic Windows menu with the same keys as the Fluent menu (issue 2081).
+pub(crate) fn native_hidden_filter(
+    prefs: &crate::settings::MenuPrefs,
+    items: &[PathBuf],
+    dir: &std::path::Path,
+) -> Option<Box<rf_win::ctxmenu::HiddenLabelFilter>> {
+    if prefs.hidden_commands.is_empty() {
+        return None;
+    }
+    let hidden: Vec<String> = prefs.hidden_commands.iter()
+        .map(|key| native_menu_key(&plain_title(rf_win::ctxmenu::readable_label(key))))
+        .collect();
+    let names = variable_names(items, dir);
+    Some(Box::new(move |raw| {
+        let (title, _, _) = rf_win::ctxmenu::parse_label(raw);
+        if title.is_empty() {
+            return false;
+        }
+        // As in is_hidden_command, also try the whole caption: its words might happen to be
+        // the selected file's name (e.g. "Include in library" for a folder called "library").
+        hidden.contains(&native_menu_key(&command_key(&title, &names).0))
+            || hidden.contains(&native_menu_key(&plain_title(&title)))
+    }))
+}
+
+/// Shell and packaged implementations sometimes use different dash glyphs and spacing (including
+/// the non-breaking spaces used by Windows). Match the same words, not substrings or a stale
+/// punctuation variant of the saved key.
+fn native_menu_key(key: &str) -> String {
+    key.chars()
+        .map(|c| match c {
+            '\u{2010}'..='\u{2014}' => '-',
+            _ => c,
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod native_hidden_filter_tests {
+    use super::{command_key, native_hidden_filter, variable_names};
+    use crate::settings::MenuPrefs;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn classic_native_labels_use_existing_hidden_command_keys() {
+        let dir = Path::new("C:/test-folder");
+        let items = [PathBuf::from("C:/test-folder/new.zip")];
+        let saved_names = variable_names(&[PathBuf::from("C:/test-folder/old.zip")], dir);
+        let mut prefs = MenuPrefs::default();
+        assert!(native_hidden_filter(&prefs, &items, dir).is_none());
+        prefs.hidden_commands = vec![
+            command_key("MediaInfo", &[]).0,
+            command_key("TreeSize Free...", &[]).0,
+            command_key("Compress to old.zip", &saved_names).0,
+            "move to onedrive - personal".into(),
+            "scan\u{202f}with defender".into(),
+        ];
+        let hide = native_hidden_filter(&prefs, &items, dir).unwrap();
+        assert!(hide("&MediaInfo\tCtrl+M"));
+        assert!(hide("TREESIZE FREE..."));
+        assert!(hide("Compress to new.zip"));
+        assert!(hide("Move to OneDrive \u{2013} Personal"));
+        assert!(hide("Scan with Defender..."));
+        assert!(!hide("Move to OneDrive \u{2013} Business"));
+        assert!(!hide("MediaInfo details"));
+        assert!(!hide("PowerShell 7"));
+        assert!(!hide("7-Zip"));
+        assert!(!hide(""));
+    }
+
+    #[test]
+    fn classic_native_labels_keep_whole_caption_fallback_and_legacy_names() {
+        let dir = Path::new("C:/test-folder");
+        let items = [PathBuf::from("C:/test-folder/library")];
+        let mut prefs = MenuPrefs::default();
+        prefs.hidden_commands = vec!["include in library".into(), "�� emeditor ��".into(), "restore previous versions".into()];
+        let hide = native_hidden_filter(&prefs, &items, dir).unwrap();
+        assert!(hide("Include in &library"));
+        assert!(hide("EmEditor"));
+        assert!(hide("�� EmEditor ��"));
+        assert!(hide("Restore previous versions"));
+        assert!(!hide("Open library"));
+        assert!(!hide("EmEditor settings"));
+    }
+}
+
 /// The programs' commands seen in menus since rustyfiles started (Settings › Menu lists them to be hidden): (plain name, name as
 /// shown, its menu), in plain name order.
 pub(crate) fn seen_commands() -> Vec<(String, String, CommandOrigin)> {
@@ -3073,6 +3192,12 @@ fn computer_to_pin(items: &[rf_win::shellfolder::ShellChild]) -> Option<PathBuf>
     let [item] = items else { return None };
     let path = PathBuf::from(&item.parsing);
     (item.is_folder && rf_win::network::server_root(&path).is_some()).then_some(path)
+}
+
+/// Whether the shell folder `parsing` is inside a phone or a camera, so that its items can be moved away. The phone's own page lists its
+/// storages, which stay where they are, as do the computers on the Network page. A device's name begins with `\\?\`. Pure.
+fn holds_device_files(parsing: &str) -> bool {
+    parsing.split_once(r"\\?\").is_some_and(|(_, device)| device.trim_end_matches('\\').contains('\\'))
 }
 
 /// A title without a one-letter access key in brackets at its end ("Bandizip (B)" -> "Bandizip"), with the `&` already gone. Pure.
@@ -3552,6 +3677,14 @@ fn tidy(items: Vec<ShellItem>) -> Vec<ShellItem> {
 }
 
 /// The item's own names, which programs write into their commands, as the file list's menu takes them out (`variable_names`).
+/// The extension all these files have, in small letters; empty when they differ or have none. For
+/// [`fluent_menu::MenuView::expect_rows`].
+pub(crate) fn file_type_of(items: &[PathBuf]) -> String {
+    let ext = |p: &PathBuf| p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let Some(first) = items.first().map(ext) else { return String::new() };
+    if items.iter().all(|p| ext(p) == first) { first } else { String::new() }
+}
+
 pub(crate) fn names_of_target(target: &ShellTarget) -> Vec<String> {
     match target {
         ShellTarget::One(p) | ShellTarget::Background(p) | ShellTarget::Desktop(p) => variable_names(std::slice::from_ref(p), p.parent().unwrap_or(p)),
@@ -3568,6 +3701,7 @@ pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTar
     if inline && let Some(m) = menu.upgrade() {
         m.update(cx, |m, _| m.hold_back("more"));
     }
+    let _ = menu.update(cx, |m, _| m.expect_rows("sidebar", String::new()));
     let names = names_of_target(&target);
     let (tx, rx) = oneshot::channel();
     rf_win::sta::run_menu(move |owner| {
@@ -3637,7 +3771,7 @@ fn invoke_shell(me: &Me, session: u64, id: u32, cx: &mut App) {
             log::warn!("shell command: {e:#}");
         }
         // (a command of Windows' own changes the folder behind our back: as in `show_native_menu`)
-        let touched = matches!(r, Ok(MenuOutcome::Invoked(_))).then(|| dir.map(|d| crate::status_center::within(&[d]))).flatten();
+        let touched = matches!(r, Ok(MenuOutcome::Invoked(_) | MenuOutcome::NewFile(_))).then(|| dir.map(|d| crate::status_center::within(&[d]))).flatten();
         let _ = tx.send((r.ok(), touched));
     });
     let me = me.clone();
@@ -3660,6 +3794,12 @@ fn invoke_shell(me: &Me, session: u64, id: u32, cx: &mut App) {
                 // what the shell did on a device (a deletion, a new folder) isn't watched: list again
                 Ok(Some(MenuOutcome::Invoked(_) | MenuOutcome::Rename)) if shell_folder => v.refresh(cx),
                 Ok(Some(MenuOutcome::OpenLocation(target))) => v.show_location(&target, cx),
+                // New > Word document and the other kinds Windows makes: selected, and its rename box as for a text file (issue 7966).
+                // Not when the menu was another folder's, or this view went elsewhere meanwhile.
+                Ok(Some(MenuOutcome::NewFile(path))) if path.parent().is_some_and(|d| v.current_dir().is_some_and(|c| c == d)) => {
+                    let open_rename = crate::settings::starts_rename_after_create(cx.global::<crate::settings::Settings>());
+                    v.expect_new_item(path.file_name().map(|n| n.to_string_lossy().into_owned()), open_rename, cx);
+                }
                 _ => {}
             }
         });
@@ -3729,6 +3869,10 @@ impl FolderView {
         let me = cx.entity().downgrade();
         let mut menu = Menu::default();
         if !background {
+            // (Windows gives this menu no Cut of its own, though File Explorer shows one: issue 7836)
+            if holds_device_files(&parsing) {
+                menu.quick.push(Quick::new(L::Scissors, t!("Kes  (Ctrl+X)"), true, act(&me, |v, w, cx| v.copy_to_clipboard(Transfer::Move, w, cx))).keys("Ctrl+X"));
+            }
             menu.quick.push(Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), true, act(&me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))).keys("Ctrl+C"));
             // a computer of the Linux Network view: the rows a folder has for opening elsewhere (no shell adds them there)
             #[cfg(target_os = "linux")]
@@ -3787,6 +3931,7 @@ impl FolderView {
         } else {
             fluent_menu::show_context(menu, window.mouse_position(), window, cx)
         };
+        menu_view.update(cx, |m, _| m.expect_rows(if background { "device background" } else { "device items" }, String::new()));
         let target = match items.as_slice() {
             [] => ShellTarget::Background(PathBuf::from(&parsing)),
             [one] => ShellTarget::One(one.clone()),
@@ -4056,6 +4201,19 @@ mod pin_tests {
         assert_eq!(computer_to_pin(&[item(r"\\nas\media", true)]), None, "a share is not a computer");
         assert_eq!(computer_to_pin(&[pc.clone(), pc]), None);
         assert_eq!(computer_to_pin(&[]), None);
+    }
+
+    #[test]
+    fn files_on_a_phone_can_be_cut_but_not_its_storages_or_computers() {
+        use super::holds_device_files;
+        const PHONE: &str = r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\?\usb#vid_04e8&pid_6860#r58n#{6ac27878-a6fa-4155-ba85-f98f491d4f33}";
+        assert!(holds_device_files(&format!(r"{PHONE}\SID-{{10001,,1}}")), "The folders in the phone's storage");
+        assert!(holds_device_files(&format!(r"{PHONE}\SID-{{10001,,1}}\{{0009}}\{{003B}}")), "The photos in DCIM");
+        assert!(!holds_device_files(PHONE), "The phone's storages");
+        assert!(!holds_device_files(&format!(r"{PHONE}\")), "The same page, with a separator at the end");
+        assert!(!holds_device_files("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"), "The phone itself, on This PC");
+        assert!(!holds_device_files("::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}"), "The computers on the Network page");
+        assert!(!holds_device_files(r"::{26EE0668-A00A-44D7-9371-BEB064C98683}\0"), "The pages of the Control Panel");
     }
 }
 

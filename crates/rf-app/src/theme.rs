@@ -728,6 +728,13 @@ fn selected_item_at(p: &Palette, percent: u8) -> Hsla {
     if percent == 0 { p.selection } else { Hsla { a: f32::from(percent.min(60)) / 100., ..p.accent } }
 }
 
+/// The fill of the box drawn with the mouse to select. A theme may give the selection a solid colour, which is right behind a row's
+/// text; the box lies over the rows, and in that colour it hid the names it was drawn across (Discord, 2026-12-31). Such a colour is
+/// left to the rows and the box takes a thin wash of its own edge.
+pub fn selection_box(p: &Palette) -> Hsla {
+    if p.selection.a > 0.5 { Hsla { a: 0.15, ..p.selection_border } } else { p.selection }
+}
+
 /// The selection marker shared by every list (sidebar, details, columns, menus): a short
 /// rounded accent bar on the leading edge of a selected row: the left one, or the right one, beside the icon, when the layout is
 /// right to left (issue 7499: a `left` of its own is not mirrored with the rest). The row must be `relative()`.
@@ -876,6 +883,9 @@ mod tests {
     fn a_selected_file_can_take_the_accent_colour() {
         for p in [Palette::light(), Palette::dark(), Palette::black()] {
             assert_eq!(selected_item_at(&p, 0), p.selection);
+            assert_eq!(super::selection_box(&p), p.selection, "our own themes: as the rows");
+            let solid = Palette { selection: gpui::Hsla { a: 1., ..p.selection }, ..p };
+            assert!(super::selection_box(&solid).a < 0.3, "a theme's solid colour must not hide the names under the box");
             assert_eq!(selected_item_at(&p, 35), gpui::Hsla { a: 0.35, ..p.accent });
             assert_eq!(selected_item_at(&p, 255), gpui::Hsla { a: 0.6, ..p.accent });
         }

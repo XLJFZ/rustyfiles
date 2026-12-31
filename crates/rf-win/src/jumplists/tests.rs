@@ -430,3 +430,16 @@ fn the_dock_s_lower_case_key_gives_way_to_the_launch_path_with_the_program_s_own
     let other = AppKey::from_dock_app(&app(r"c:\a\a.exe", Some(Launch::Exe { path: r"C:\b\b.exe".into(), args: String::new() })));
     assert_eq!(other.exe.as_deref(), Some(Path::new(r"c:\a\a.exe")));
 }
+
+#[test]
+fn a_pinned_entry_is_the_same_as_the_one_it_was_pinned_from() {
+    let link = |program: &str, arguments: &str, aumid: Option<&str>| JumpTarget::Link { program: program.into(), arguments: arguments.into(), working_dir: None, aumid: aumid.map(str::to_string) };
+    // VS Code's folders: one program, told apart by the arguments alone; the id on one of the two copies changes nothing
+    assert_eq!(pin_key(&link(r"C:\a\Code.exe", "--folder-uri x", None)), pin_key(&link(r"c:\A\code.exe", "--folder-uri x", Some("Code"))));
+    assert_ne!(pin_key(&link(r"C:\a\Code.exe", "--folder-uri x", None)), pin_key(&link(r"C:\a\Code.exe", "--folder-uri y", None)));
+    // a document in an app's own category is read as a link and under Pinned as a file
+    assert_eq!(pin_key(&link(r"C:\d\Rapor.docx", "", None)), pin_key(&JumpTarget::File(r"c:\d\rapor.docx".into())));
+    // a program is no document, and a packaged app's tasks are told apart by the app
+    assert_ne!(pin_key(&link(r"C:\a\app.exe", "", None)), pin_key(&JumpTarget::File(r"C:\a\app.exe".into())));
+    assert_ne!(pin_key(&link("", "x", Some("A!App"))), pin_key(&link("", "x", Some("B!App"))));
+}

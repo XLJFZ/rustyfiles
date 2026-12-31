@@ -173,6 +173,13 @@ pub fn capacity_line(free: &str, free_word: &str, total: &str) -> String {
     }
 }
 
+/// The two halves of [`capacity_line`] when the units are written out in a right to left script, so that a narrow card can put the
+/// total on a line of its own. (The text system breaks such a line at its wrong end: the number went below its own unit.) `None`:
+/// the line is short enough as one.
+pub fn capacity_parts(free: &str, free_word: &str, total: &str) -> Option<(String, String)> {
+    (has_rtl(free_word) && first_strong_is_rtl(free)).then(|| (format!("{free} {free_word}"), format!("/ {total}")))
+}
+
 /// A size for a line that opens with a Latin path or name. Such a line runs left to right, which parts an Arabic unit from its
 /// number. The size is embedded right to left (U+202B, U+202C); on Windows an isolate (U+2067) changed nothing here.
 pub fn size_after_name(size: &str) -> String {
@@ -330,6 +337,9 @@ mod tests {
     #[test]
     fn a_capacity_line_with_arabic_units_needs_no_marks() {
         assert_eq!(capacity_line("120 غيغابايت", "فارغ", "1.00 تيرابايت"), "120 غيغابايت فارغ / 1.00 تيرابايت");
+        assert_eq!(capacity_parts("120 غيغابايت", "فارغ", "1.00 تيرابايت"), Some(("120 غيغابايت فارغ".into(), "/ 1.00 تيرابايت".into())));
+        assert_eq!(capacity_parts("120 GB", "فارغ", "1.00 TB"), None);
+        assert_eq!(capacity_parts("120 GB", "free", "1.00 TB"), None);
     }
 
     #[test]

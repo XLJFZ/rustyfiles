@@ -104,6 +104,14 @@ impl Location {
         Some(Location::Search { root: root?, query: query.trim().to_string() })
     }
 
+    /// The link [`from_search_ms`](Self::from_search_ms) reads this search back from: a second launch hands it to the running window.
+    /// A `+` is escaped because it is read as a space (issue #8550: a search for "c++" became one for "c", and one in `D:\C++` looked
+    /// in a folder that is not there).
+    pub fn search_ms_link(root: &Path, query: &str) -> String {
+        let enc = |s: &str| s.replace('%', "%25").replace('&', "%26").replace('+', "%2B");
+        format!("search-ms:query={}&crumb=location:{}", enc(query), enc(&root.to_string_lossy()))
+    }
+
     /// The same place with its path tidied (see [`clean_path`]).
     pub fn cleaned(self) -> Location {
         match self {
@@ -843,6 +851,20 @@ mod search_ms_tests {
         assert_eq!(Location::from_search_ms("search-ms:crumb=location:C:%5C"), None);
         assert_eq!(Location::from_search_ms("search-ms:query=x"), None);
         assert_eq!(Location::from_search_ms(r"C:\Users"), None);
+    }
+
+    #[test]
+    fn a_search_handed_to_the_running_window_keeps_its_words_and_folder() {
+        // the first launch reads the link, the running window reads the one made from it (#8550)
+        for link in [
+            "search-ms:query=c%2B%2B&crumb=location:D%3A%5CBooks",
+            "search-ms:query=rapor&crumb=location:D%3A%5CC%2B%2B",
+            "search-ms:query=100%25%20R%26D&crumb=location:D%3A%5Cmy%2520folder",
+        ] {
+            let Some(Location::Search { root, query }) = Location::from_search_ms(link) else { panic!("{link}") };
+            let handed = Location::search_ms_link(&root, &query);
+            assert_eq!(Location::from_search_ms(&handed), Some(Location::Search { root, query }), "{link} was handed on as {handed}");
+        }
     }
 }
 

@@ -616,7 +616,7 @@ impl Render for Panel {
             let enabled = tab != Tab::Emoji || self.content.is_some();
             let label = if enabled { tab.label() } else if pages.loading { t!("Emoji yükleniyor…") } else { t!("Emoji kullanılamıyor") };
             let width = if icons { available / 4. } else { widths[i] + (available - total) / 4. };
-            let button = div().id(("panel-tab", i)).relative().h(px(34.)).w(px(width)).flex_none()
+            let button = rf_ui::a11y::tab(div().id(("panel-tab", i)), label, selected).relative().h(px(34.)).w(px(width)).flex_none()
                 .flex().items_center().justify_center().rounded(radius::MEDIUM)
                 .text_color(if selected { p.text } else { p.text_secondary })
                 .when(selected, |d| d.font_weight(FontWeight::MEDIUM)
@@ -637,7 +637,7 @@ impl Render for Panel {
                     .size(icon::LG).text_color(if selected { p.accent } else { p.text_secondary }))
             });
         }
-        let close = div().id("emoji-close").size(close_side).flex_none().flex().items_center().justify_center()
+        let close = rf_ui::a11y::button(div().id("emoji-close"), t!("Kapat")).size(close_side).flex_none().flex().items_center().justify_center()
             .rounded(radius::MEDIUM).cursor_pointer().hover(move |s| s.bg(p.hover)).active(move |s| s.bg(p.pressed))
             .child(Icon::new(L::X).size(icon::MD).text_color(p.text_secondary))
             .tooltip(|_, cx| tooltip::label(t!("Kapat"), cx))
@@ -686,7 +686,7 @@ impl Panel {
             ));
         field = field.child(line);
         if searching {
-            field = field.child(div().id("emoji-clear").size(px(28.)).flex_none().flex().items_center().justify_center()
+            field = field.child(rf_ui::a11y::button(div().id("emoji-clear"), t!("Emoji aramasını temizle")).size(px(28.)).flex_none().flex().items_center().justify_center()
                 .rounded(radius::SMALL).cursor_pointer().hover(move |s| s.bg(p.hover)).active(move |s| s.bg(p.pressed))
                 .when(c.focus == Focus::Action, |d| d.border_2().border_color(p.accent))
                 .child(Icon::new(L::X).size(icon::SM).text_color(p.text_secondary))
@@ -694,7 +694,7 @@ impl Panel {
                 .on_hover(cx.listener(|v, on: &bool, _, cx| v.preview(Preview::Clear, *on, cx)))
                 .on_click(cx.listener(|v, _, _, cx| v.clear(cx))));
         }
-        let tone = div().id("emoji-tone").size(input::FORM_HEIGHT).flex_none().flex().items_center().justify_center()
+        let tone = rf_ui::a11y::toggle_button(div().id("emoji-tone"), t!("Cilt tonu"), picking).size(input::FORM_HEIGHT).flex_none().flex().items_center().justify_center()
             .rounded(radius::MEDIUM).bg(if picking { p.selection } else { p.address_bg }).cursor_pointer()
             .when(c.focus == Focus::Tone, |d| d.border_2().border_color(p.accent))
             .hover(move |s| s.bg(p.hover)).active(move |s| s.bg(p.pressed))
@@ -719,7 +719,7 @@ impl Panel {
                 let tone = i as u8;
                 let saved = tone == c.tone;
                 let focused = c.focus == Focus::Picker(tone);
-                strip = strip.child(div().id(("emoji-sample", i)).relative().w(px(width)).h(px(34.))
+                strip = strip.child(rf_ui::a11y::radio(div().id(("emoji-sample", i)), label, saved).relative().w(px(width)).h(px(34.))
                     .flex().items_center().justify_center().rounded(radius::MEDIUM).cursor_pointer()
                     .when(saved, |d| d.bg(p.selection))
                     .when(focused, |d| d.border_2().border_color(p.accent))
@@ -744,7 +744,7 @@ impl Panel {
             let selected = active == group;
             let focused = selected && grid.strip;
             let mark = Preview::Category(group);
-            strip = strip.child(div().id(("emoji-group", group)).size(px(32.)).flex().items_center().justify_center()
+            strip = strip.child(rf_ui::a11y::toggle_button(div().id(("emoji-group", group)), groups[group].1, selected).size(px(32.)).flex().items_center().justify_center()
                 .rounded(radius::MEDIUM).cursor_pointer()
                 .when(selected, |d| d.bg(p.selection))
                 .when(focused, |d| d.border_2().border_color(p.accent))
@@ -786,7 +786,7 @@ impl Panel {
                     .h(px(TITLE)).flex().items_center().justify_between().text_color(p.text_secondary)
                     .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(groups[row.group].1));
                 if grid.has_recent() && row.group == 0 {
-                    title = title.child(div().id("emoji-clear-recent").h(px(TITLE)).px(space::SM).flex_none()
+                    title = title.child(rf_ui::a11y::button(div().id("emoji-clear-recent"), t!("Son kullanılan emojileri temizle")).h(px(TITLE)).px(space::SM).flex_none()
                         .flex().items_center().rounded(radius::SMALL).cursor_pointer()
                         .when(c.focus == Focus::ClearRecent, |d| d.border_2().border_color(p.accent))
                         .hover(move |s| s.bg(p.hover)).active(move |s| s.bg(p.pressed))
@@ -805,7 +805,7 @@ impl Panel {
                 let ring = selected && c.focus == Focus::Grid;
                 let index = c.index.clone();
                 let key = if grid.recent(pos) { "emoji-recent" } else { "emoji-cell" };
-                let cell = div().id((key, id)).absolute().top(px(top)).left(px(l.inset() + col as f32 * CELL))
+                let cell = rf_ui::a11y::option(div().id((key, id)), c.index.words(id).map_or(String::new(), |(words, _)| words.name.to_owned()), selected).absolute().top(px(top)).left(px(l.inset() + col as f32 * CELL))
                     .size(px(CELL)).flex().items_center().justify_center().cursor_pointer().rounded(radius::MEDIUM)
                     .when(selected, |d| d.bg(p.selection))
                     .when(ring, |d| d.border_2().border_color(p.accent)
@@ -861,7 +861,7 @@ impl Panel {
             .flex().items_center().overflow_hidden();
         let footer = if searching && !c.query.running && grid.ids.is_empty() && !picking
             && c.focus != Focus::Tone && c.hover != Some(Preview::Tone) {
-            footer.id("emoji-reset").justify_center().cursor_pointer().rounded(radius::MEDIUM)
+            rf_ui::a11y::button(footer.id("emoji-reset"), t!("Emoji aramasını temizle")).justify_center().cursor_pointer().rounded(radius::MEDIUM)
                 .hover(move |s| s.bg(p.hover)).active(move |s| s.bg(p.pressed))
                 .child(div().truncate().font_weight(FontWeight::MEDIUM).child(t!("Emoji aramasını temizle")))
                 .on_click(cx.listener(|v, _, _, cx| v.clear(cx))).into_any_element()

@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context;
-use windows::Win32::Foundation::HGLOBAL;
+use windows::Win32::Foundation::{E_FAIL, HGLOBAL};
 use windows::Win32::Globalization::{MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
 use windows::Win32::System::Com::{
     DVASPECT_CONTENT, FORMATETC, IDataObject, IStream, STATFLAG_NONAME, STATSTG, STGM_CREATE, STGM_READWRITE, STGM_SHARE_EXCLUSIVE, STGMEDIUM, STREAM_SEEK_SET,
@@ -43,7 +43,7 @@ use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterC
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_HDROP, DROPEFFECT_COPY, OleGetClipboard, OleInitialize, OleUninitialize, ReleaseStgMedium};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP, IDataObjectAsyncCapability};
-use windows::core::{Interface, w};
+use windows::core::{HRESULT, Interface, w};
 
 // ------------------------------------------------------------------ pure: the list, the names, the plan
 
@@ -620,6 +620,11 @@ fn take_chunk_buf(free_rx: &std::sync::mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
 }
 
 /// Reads one virtual file item from `data` and streams its bytes to `tx`, stopping early if `stop` is set or `tx` disconnects.
+///
+/// WHY A SECOND WAY (issue 7131: files copied in a Sunlogin remote desktop did not paste, the first read failed with STG_E_REVERTED;
+/// File Explorer pastes them): when a source fails before its first byte, it is asked once more with the two things done differently
+/// that may upset it. Its stream is not put back to the start, and a source that can work the asynchronous way is told that the
+/// operation begins and ends. A source that gives its file the first time never sees any of this.
 fn stream_item(
     data: &IDataObject,
     contents: u16,
@@ -628,14 +633,46 @@ fn stream_item(
     free_rx: &std::sync::mpsc::Receiver<Vec<u8>>,
     stop: &AtomicBool,
 ) -> anyhow::Result<()> {
+    let mut sent = false;
+    let Err(first) = stream_once(data, contents, p, tx, free_rx, stop, true, &mut sent) else { return Ok(()) };
+    if sent || stop.load(Ordering::Acquire) {
+        return Err(first);
+    }
+    // SAFETY: COM calls on the clipboard's live data object
+    let later = data.cast::<IDataObjectAsyncCapability>().ok().filter(|l| unsafe { l.StartOperation(None) }.is_ok());
+    let second = stream_once(data, contents, p, tx, free_rx, stop, false, &mut sent);
+    if let Some(l) = &later {
+        let result = HRESULT(if second.is_ok() { 0 } else { E_FAIL.0 });
+        let _ = unsafe { l.EndOperation(result, None, DROPEFFECT_COPY.0) };
+    }
+    let told = match &second {
+        Ok(()) => "read the second way".to_string(),
+        Err(e) => format!("and the second way: {e:#}"),
+    };
+    log::warn!("paste from another program: {first:#}; {told} (asynchronous source: {})", later.is_some());
+    second.map_err(|_| first)
+}
+
+/// One try of [`stream_item`]. `rewind`: the stream is put to its start first. `sent` is set at the first bytes handed on.
+#[allow(clippy::too_many_arguments)]
+fn stream_once(
+    data: &IDataObject,
+    contents: u16,
+    p: &Planned,
+    tx: &std::sync::mpsc::SyncSender<StreamEvent>,
+    free_rx: &std::sync::mpsc::Receiver<Vec<u8>>,
+    stop: &AtomicBool,
+    rewind: bool,
+    sent: &mut bool,
+) -> anyhow::Result<()> {
     let medium = ask(data, contents, p.index as i32, (TYMED_ISTREAM.0 | TYMED_HGLOBAL.0 | TYMED_ISTORAGE.0) as u32)
         .context("the source did not hand the file over")?;
     if medium.0.tymed == TYMED_ISTREAM.0 as u32 {
         // SAFETY: the medium says its union holds a stream
         let stream: IStream = unsafe { (*medium.0.u.pstm).clone() }.context("the source handed over no stream")?;
         // (some sources hand the stream over at its END, having just written it)
-        unsafe {
-            let _ = stream.Seek(0, STREAM_SEEK_SET, None);
+        if rewind {
+            let _ = unsafe { stream.Seek(0, STREAM_SEEK_SET, None) };
         }
         loop {
             if stop.load(Ordering::Acquire) {
@@ -650,6 +687,7 @@ fn stream_item(
                 return Ok(());
             }
             buf.truncate(got as usize);
+            *sent = true;
             if tx.send(StreamEvent::Chunk(buf)).is_err() {
                 return Ok(());
             }
@@ -1231,7 +1269,7 @@ mod tests {
     use windows::Win32::System::Com::{IAdviseSink, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA, STGMEDIUM_0, STREAM_SEEK_END};
     use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc};
     use windows::Win32::UI::Shell::{IDataObjectAsyncCapability_Impl, SHCreateMemStream};
-    use windows::core::{BOOL, HRESULT, Ref, implement};
+    use windows::core::{BOOL, Ref, implement};
 
     /// (name, size told, a folder, time told)
     type Told<'a> = (&'a str, Option<u64>, bool, Option<u64>);
@@ -1832,11 +1870,17 @@ mod tests {
         served_first: AtomicBool,
         stalled: std::sync::Arc<AtomicBool>,
         gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        /// A `Seek` ends the stream (issue 7131).
+        seek_ends_it: bool,
+        ended: AtomicBool,
     }
 
     #[allow(non_snake_case)]
     impl windows::Win32::System::Com::ISequentialStream_Impl for StallingStream_Impl {
         fn Read(&self, pv: *mut c_void, cb: u32, pcbread: *mut u32) -> HRESULT {
+            if self.ended.load(Ordering::Acquire) {
+                return windows::Win32::Foundation::STG_E_REVERTED;
+            }
             if !self.served_first.swap(true, Ordering::AcqRel) {
                 let n = self.first_chunk.len().min(cb as usize);
                 unsafe {
@@ -1866,6 +1910,7 @@ mod tests {
     #[allow(non_snake_case)]
     impl windows::Win32::System::Com::IStream_Impl for StallingStream_Impl {
         fn Seek(&self, _: i64, _: windows::Win32::System::Com::STREAM_SEEK, plibnewposition: *mut u64) -> windows::core::Result<()> {
+            self.ended.store(self.seek_ends_it, Ordering::Release);
             if !plibnewposition.is_null() {
                 unsafe { *plibnewposition = 0 };
             }
@@ -1907,6 +1952,7 @@ mod tests {
         stall_chunk: Vec<u8>,
         stalled: std::sync::Arc<AtomicBool>,
         gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        seek_ends_it: bool,
     }
 
     #[allow(non_snake_case)]
@@ -1926,6 +1972,8 @@ mod tests {
                     served_first: AtomicBool::new(false),
                     stalled: self.stalled.clone(),
                     gate: self.gate.clone(),
+                    seek_ends_it: self.seek_ends_it,
+                    ended: AtomicBool::new(false),
                 }
                 .into();
                 return Ok(STGMEDIUM {
@@ -1969,6 +2017,32 @@ mod tests {
         }
     }
 
+    /// Issue 7131: a source whose stream ends when it is put back to its start still pastes, by the second way.
+    #[test]
+    fn a_source_that_fails_before_its_first_byte_is_asked_a_second_way() {
+        let dir = scratch("second-way");
+        let got = paste_from_sta_source(&dir, Clash::KeepBoth, &mut |_| {}, &AtomicBool::new(false), move || {
+            let told: [Told; 2] = [("remote.txt", Some(5), false, None), ("plain.txt", Some(5), false, None)];
+            let src: IDataObject = StallingSource {
+                formats: formats(),
+                group: group(&told),
+                ready_files: vec![None, Some(b"plain".to_vec())],
+                stall_index: 0,
+                stall_chunk: b"hello".to_vec(),
+                stalled: Default::default(),
+                gate: std::sync::Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new())),
+                seek_ends_it: true,
+            }
+            .into();
+            Ok(src)
+        })
+        .unwrap();
+        assert_eq!((got.failed, got.first_error), (0, None));
+        assert_eq!(std::fs::read(dir.join("remote.txt")).unwrap(), b"hello");
+        assert_eq!(std::fs::read(dir.join("plain.txt")).unwrap(), b"plain");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Issue #4795: cancelling a virtual clipboard paste while `IStream::Read` is permanently blocked must return
     /// promptly, close the destination file handle, delete the partial file, and keep already-finished files intact.
     #[test]
@@ -2004,6 +2078,7 @@ mod tests {
                 stall_chunk: vec![0x5Au8; 16 * 1024],
                 stalled: stalled_src,
                 gate: gate_src,
+                seek_ends_it: false,
             }
             .into();
             Ok(src)
@@ -2065,6 +2140,7 @@ mod tests {
                 stall_chunk: vec![0xAAu8; 8 * 1024],
                 stalled: stalled_src,
                 gate: gate_src,
+                seek_ends_it: false,
             }
             .into();
             Ok(src)

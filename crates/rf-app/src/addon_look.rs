@@ -87,6 +87,12 @@ pub fn describe(s: &crate::settings::Settings, p: &crate::theme::Palette, font: 
     })
 }
 
+/// The palette as rustyfiles' own windows paint it on `material`: with "Solid" there is nothing behind the window's thin wash, so its
+/// ground is opaque. hyperdownload painted the wash over nothing and was light grey with the dark theme's white text (issue 8576).
+fn on_ground(p: crate::theme::Palette, material: crate::settings::BackdropPref) -> crate::theme::Palette {
+    if material == crate::settings::BackdropPref::Solid { p.matte() } else { p }
+}
+
 /// What was last written: the same look is not written again.
 static WRITTEN: Mutex<String> = Mutex::new(String::new());
 
@@ -98,7 +104,7 @@ pub fn refresh(cx: &App) {
     }
     let Some(file) = path() else { return };
     let s = cx.global::<crate::settings::Settings>();
-    let mut p = crate::theme::Palette::for_appearance(s.theme, || cx.window_appearance());
+    let mut p = on_ground(crate::theme::Palette::for_appearance(s.theme, || cx.window_appearance()), s.backdrop_in_use());
     crate::themes::apply(&mut p);
     let font = cx.try_global::<crate::settings::InterfaceFont>().map(|f| f.0.to_string()).unwrap_or_default();
     let Ok(text) = serde_json::to_string_pretty(&describe(s, &p, &font)) else { return };
@@ -129,6 +135,16 @@ mod tests {
         assert_eq!(hex(gpui::rgb(0x0067C0).into()), "#0067C0");
         let clear = Hsla { a: 0.5, ..gpui::rgb(0xFFFFFF).into() };
         assert_eq!(hex(clear), "#FFFFFF80");
+    }
+
+    /// Issue 8576: an add-on paints its window with this colour alone, so without a material behind it it has to be opaque.
+    #[test]
+    fn the_window_colour_is_opaque_with_the_solid_material_only() {
+        use crate::settings::BackdropPref;
+        for p in [crate::theme::Palette::dark, crate::theme::Palette::light] {
+            assert_eq!(on_ground(p(), BackdropPref::Solid).window_bg.a, 1.0);
+            assert_eq!(on_ground(p(), BackdropPref::Mica).window_bg.a, p().window_bg.a);
+        }
     }
 
     #[test]

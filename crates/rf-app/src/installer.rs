@@ -94,6 +94,8 @@ fn after_install_or_update() {
     if rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES) {
         let _ = rf_win::default_fm::enable(&me.display().to_string(), rf_win::default_fm::CLASSES);
     }
+    // rustyfiles:// links (the add-ons on rustyfiles.com) open in this copy
+    let _ = rf_win::link_scheme::register(&me.display().to_string(), rf_win::default_fm::CLASSES);
     // the start at sign-in written by an older version opened a window: it starts in the background now
     if rf_win::dialogs::starts_with_windows() {
         let _ = rf_win::dialogs::set_start_with_windows(&me, true);
@@ -131,6 +133,9 @@ fn before_uninstall() {
         let _ = rf_win::default_fm::disable(classes);
     }
     rf_win::default_fm::remove_menu_entry(classes);
+    if let Ok(me) = std::env::current_exe().map(|e| rf_win::package::launch_path(&e)) {
+        rf_win::link_scheme::unregister(&me.display().to_string(), classes);
+    }
     // (its DLL stays, outside the install folder: a packaged app can keep the registration in a hive of its own, and without the DLL
     // that app opens no file dialog any more; see `dialog_registration`)
     let _ = rf_win::dialog_reg::disable(rf_win::dialog_reg::CLASSES);

@@ -6,6 +6,7 @@
 //! - the merged image (the "image data" section at the end of the file): the whole document flattened, at full size.
 //!   Only the rows that are needed are read: with RLE compression every row's length is listed before the data, so a
 //!   row can be found without reading the ones before it, and a 2 GB poster costs a few MB of reads for a 1280 px picture.
+//!   Rows that lie close together come a megabyte at a time: one by one, a 4K picture took 2160 reads and most of the wait.
 //!   It is not there when the file was saved without "Maximize compatibility" (then it is blank): resource 1057 says so.
 //! - a small JPEG thumbnail (resource 1036, at most 160 px), used when the merged image can't be read (no real merged
 //!   data, a colour mode or depth not handled here).
@@ -24,6 +25,10 @@ use crate::thumbs::Bgra;
 
 mod matrix;
 
+/// How much of the merged image is read at a time while the rows needed lie close together.
+const PIECE: usize = 1 << 20;
+/// How far apart (bytes, on average) they may lie for that. Farther apart, as in a huge poster, each is read by itself.
+const CLOSE: u64 = 128 << 10;
 /// Most bytes of the image resources section read (they hold the thumbnail; a few hundred KB in practice, more with
 /// big ICC profiles or paths).
 const RESOURCES_MAX: u64 = 64 << 20;
@@ -118,10 +123,15 @@ pub fn whole(b: &[u8]) -> Option<RgbaImage> {
     let (w, h) = (hd.width as usize, hd.height as usize);
     // past the colour mode data, the image resources, and the layers and masks
     let mut rest = &b[26..];
-    for wide in [false, false, hd.psb] {
+    let mut profile = None;
+    for (part, wide) in [false, false, hd.psb].into_iter().enumerate() {
         let len = if wide { u64::from_be_bytes(*rest.first_chunk()?) } else { u32::from_be_bytes(*rest.first_chunk()?) as u64 };
         let from = if wide { 8 } else { 4 };
-        rest = rest.get(from..)?.get(usize::try_from(len).ok()?..)?;
+        let (body, after) = rest.get(from..)?.split_at_checked(usize::try_from(len).ok()?)?;
+        if part == 1 && hd.mode == 4 {
+            profile = resources(body).profile.filter(|icc| &icc[16..20] == b"CMYK");
+        }
+        rest = after;
     }
     let compression = be16(rest.first_chunk::<2>()?);
     let data = &rest[2..];
@@ -154,6 +164,14 @@ pub fn whole(b: &[u8]) -> Option<RgbaImage> {
                 px[p] = v[0];
             }
         }
+    }
+    // the print colours, as in [`merged`] (issue 8377): 255 is no ink in the file, 0 for Windows
+    if let Some(icc) = profile {
+        out.iter_mut().for_each(|v| *v = 255 - *v);
+        if let Some(rgba) = crate::pane_picture::profile_to_srgb(&icc, hd.width, hd.height, &out, 8) {
+            return RgbaImage::from_raw(hd.width, hd.height, rgba);
+        }
+        out.iter_mut().for_each(|v| *v = 255 - *v);
     }
     for px in out.chunks_exact_mut(4) {
         if planes == 1 {
@@ -225,7 +243,7 @@ fn resources(mut b: &[u8]) -> Resources {
         at += 4;
         let Some(data) = b.get(at..at + size) else { break };
         match id {
-            1039 if (128..=4 << 20).contains(&size) && &data[16..20] == b"RGB " => out.profile = Some(data.to_vec()),
+            1039 if (128..=4 << 20).contains(&size) && matches!(&data[16..20], b"RGB " | b"CMYK") => out.profile = Some(data.to_vec()),
             1041 => untagged = data.first() == Some(&1),
             1057 if data.len() >= 5 => out.merged = Some(data[4] != 0),
             1036 | 1033 => {
@@ -262,6 +280,36 @@ fn thumbnail_resource(d: &[u8], bgr: bool) -> Option<RgbaImage> {
 // An 8-bit step spans 257 values. Taking only the high byte biases shadows and highlights (#2171).
 fn to_byte(value: u16) -> u8 {
     ((u32::from(value) + 128) / 257) as u8
+}
+
+/// The rows of the merged image, out of a piece of the file that holds several of them.
+struct Rows<'a> {
+    file: &'a mut File,
+    /// The file's end.
+    end: u64,
+    /// How much is read at a time (a longer row is read whole).
+    ahead: usize,
+    piece: Vec<u8>,
+    /// Where the piece starts in the file.
+    from: u64,
+}
+
+impl Rows<'_> {
+    /// `None` when the file ends before the row does.
+    fn get(&mut self, at: u64, len: usize) -> Option<&[u8]> {
+        if at < self.from || at.saturating_add(len as u64) > self.from + self.piece.len() as u64 {
+            let left = self.end.saturating_sub(at);
+            if len as u64 > left {
+                return None;
+            }
+            self.piece.resize((self.ahead.max(len) as u64).min(left) as usize, 0);
+            self.from = at;
+            self.file.seek(SeekFrom::Start(at)).ok()?;
+            self.file.read_exact(&mut self.piece).ok()?;
+        }
+        let a = (at - self.from) as usize;
+        self.piece.get(a..a + len)
+    }
 }
 
 /// The merged image, sampled down to about twice `size` (then resized smoothly to `size` by the caller).
@@ -325,30 +373,30 @@ fn merged(f: &mut File, start: u64, hd: &Header, size: u32, profile: Option<&[u8
         _ => return None,
     };
 
-    let profile = profile.filter(|_| planes == 3);
-    let wide = profile.is_some() && bytes == 2;
+    let profile = profile.filter(|icc| match &icc[16..20] {
+        b"CMYK" => planes == 4,
+        _ => planes == 3,
+    });
+    let wide = profile.is_some() && planes == 3 && bytes == 2;
     let mut out = vec![0u8; ow * oh * planes * if wide { 2 } else { 1 }];
-    let mut packed = Vec::new();
     let mut row = vec![0u8; row_bytes];
     // The detailed path reads at most 4096 rows per plane. Keep the
     // smaller extra read budget for the ordinary sparse path.
     let samples = if wide && size >= 320 && h >= 2 * oh && (detailed || row_bytes * oh * planes <= 32 << 20) { 2 } else { 1 };
     let mut first = vec![0u16; ow];
+    let (last, last_len) = rows(planes - 1, h - 1);
+    let apart = (last + last_len as u64 - rows(0, 0).0) / (planes * oh * samples) as u64;
+    let mut read = Rows { file: f, end: data_at + left, ahead: if apart <= CLOSE { PIECE } else { 0 }, piece: Vec::new(), from: 0 };
     for p in 0..planes {
         for oy in 0..oh {
             for r in 0..samples {
                 let y = (2 * (oy * samples + r) + 1) * h / (2 * oh * samples);
                 let (at, len) = rows(p, y);
-                f.seek(SeekFrom::Start(at)).ok()?;
+                let stored = read.get(at, len)?;
                 if compression == 0 {
-                    f.read_exact(&mut row).ok()?;
+                    row.copy_from_slice(stored);
                 } else {
-                    if len as u64 > left {
-                        return None;
-                    }
-                    packed.resize(len, 0);
-                    f.read_exact(&mut packed).ok()?;
-                    unpack_bits(&packed, &mut row)?;
+                    unpack_bits(stored, &mut row)?;
                 }
                 if samples == 2 && r == 0 {
                     for (x, v) in first.iter_mut().enumerate() {
@@ -379,7 +427,15 @@ fn merged(f: &mut File, start: u64, hd: &Header, size: u32, profile: Option<&[u8
             }
             return Some(img);
         }
-        if let Some(rgba) = crate::pane_picture::profile_to_srgb(icc, ow as u32, oh as u32, &out, hd.depth) {
+        // CMYK without its profile came out far too vivid (issue 8377). The file has 255 for no ink, Windows 0.
+        let ink: Vec<u8>;
+        let (parts, bits) = if planes == 4 {
+            ink = out.iter().map(|v| 255 - v).collect();
+            (&ink, 8)
+        } else {
+            (&out, hd.depth)
+        };
+        if let Some(rgba) = crate::pane_picture::profile_to_srgb(icc, ow as u32, oh as u32, parts, bits) {
             return RgbaImage::from_raw(ow as u32, oh as u32, rgba);
         }
         // A damaged profile should give the same preview as an untagged image.
@@ -663,6 +719,41 @@ mod tests {
         }
     }
 
+    /// Issue 8377: Windows' own print profile (RSWOP.icm) in a CMYK file. Full cyan is a dull blue there, not the screen's (0, 255, 255).
+    #[test]
+    fn merged_cmyk_uses_the_profile() {
+        let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let Ok(icc) = std::fs::read(Path::new(&windows).join("System32/spool/drivers/color/RSWOP.icm")) else { return };
+        for (depth, tagged) in [(8u16, true), (16, true), (8, false)] {
+            let mut res = Vec::new();
+            if tagged {
+                res.extend_from_slice(b"8BIM\x04\x0f\0\0");
+                res.extend_from_slice(&(icc.len() as u32).to_be_bytes());
+                res.extend_from_slice(&icc);
+                res.resize(res.len().next_multiple_of(2), 0);
+            }
+            let mut v = small(4, 4, depth, &[]);
+            v.truncate(30);
+            v.extend((res.len() as u32).to_be_bytes());
+            v.extend(res);
+            v.extend([0; 6]); // no layers, uncompressed planes
+            // full cyan, then bare paper (255: no ink)
+            for part in [0u8, 255, 255, 255, 255, 255, 255, 255] {
+                v.extend(std::iter::repeat_n(part, depth as usize / 8));
+            }
+            // (the thumbnail's way, then the full-size one)
+            for img in [decode(&v).unwrap(), whole(&v).unwrap()] {
+                let (cyan, paper) = (img.get_pixel(0, 0).0, img.get_pixel(1, 0).0);
+                if tagged {
+                    assert!(cyan[0] < 90 && (120..=200).contains(&cyan[1]) && cyan[2] > 180 && cyan[2] < 250, "{depth}: {cyan:?}");
+                    assert!(paper[..3].iter().all(|c| *c > 235), "{depth}: {paper:?}");
+                } else {
+                    assert_eq!((cyan, paper), ([0, 255, 255, 255], [255; 4]));
+                }
+            }
+        }
+    }
+
     #[test]
     fn merged_rle_rgb() {
         let img = decode(&tiny_psd(Some(true))).unwrap();
@@ -670,6 +761,33 @@ mod tests {
         assert_eq!(img.get_pixel(0, 0).0, [255, 0, 0, 255]);
         assert_eq!(img.get_pixel(1, 0).0, [0, 255, 0, 255]);
         assert_eq!(img.get_pixel(2, 1).0, [30, 60, 90, 255]);
+    }
+
+    #[test]
+    fn rows_are_the_same_read_alone_or_in_pieces() {
+        let bytes: Vec<u8> = (0..5000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let path = std::env::temp_dir().join(format!("rf-psd-rows-{}", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let mut file = File::open(&path).unwrap();
+        for ahead in [0, 64, 1000, 1 << 20] {
+            let mut read = Rows { file: &mut file, end: 5000, ahead, piece: Vec::new(), from: 0 };
+            // in order, longer than a piece, back again, empty, and up to the last byte
+            for (at, len) in [(10, 40), (50, 40), (300, 1500), (20, 5), (4000, 0), (4990, 10)] {
+                assert_eq!(read.get(at as u64, len), Some(&bytes[at..at + len]), "{at} {len} {ahead}");
+                assert!(read.piece.len() <= ahead.max(1500));
+            }
+            assert!(read.get(4991, 10).is_none() && read.get(6000, 1).is_none() && read.get(u64::MAX, 1).is_none(), "past the end");
+        }
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_cut_file_has_no_merged_picture() {
+        let good = tiny_psd(Some(true));
+        for end in 0..good.len() {
+            assert!(decode(&good[..end]).is_none(), "cut at {end}");
+        }
     }
 
     #[test]

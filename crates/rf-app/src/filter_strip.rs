@@ -356,10 +356,7 @@ fn divider(p: &Palette) -> Div {
 fn chip(id: ElementId, name: impl Into<SharedString>, on: bool, p: &Palette, cx: &App) -> Stateful<Div> {
     let name = name.into();
     let hover = p.hover;
-    h_flex()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(name.clone())
+    rf_ui::a11y::toggle_button(h_flex().id(id), name.clone(), on)
         .h(px(28.))
         .min_w(px(28.))
         .px_1p5()

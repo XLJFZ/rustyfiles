@@ -85,22 +85,24 @@ pub fn rank_paths<'a>(folders: impl IntoIterator<Item = &'a str>) -> Vec<u32> {
     // Windows paths ignore case, so spellings that differ only in case are ONE folder: they are
     // compared by `folder_key`. (With path_cmp's byte tie-break alone, another folder could sort
     // between two spellings and split the hits of one folder into two runs.)
-    let keys: Vec<String> = folders.into_iter().map(folder_key).collect();
-    let mut distinct: Vec<&str> = {
-        let mut seen: HashMap<&str, ()> = HashMap::new();
-        keys.iter().map(|k| k.as_str()).filter(|k| seen.insert(*k, ()).is_none()).collect()
-    };
-    distinct.sort_by(|x, y| path_cmp(x, y));
-    // (two keys that still compare equal, such as "01" and "1", share a rank)
-    let mut rank_of: HashMap<&str, u32> = HashMap::with_capacity(distinct.len());
-    let mut next = 0u32;
-    for (i, f) in distinct.iter().enumerate() {
-        if i > 0 && path_cmp(distinct[i - 1], f) != Ordering::Equal {
-            next += 1;
+    let mut seen = HashMap::new();
+    let mut ranks: Vec<u32> = folders.into_iter().map(|f| {
+        let id = seen.len() as u32;
+        *seen.entry(f).or_insert(id)
+    }).collect();
+    // Many hits share the same path. Only fold each spelling once.
+    let mut distinct: Vec<_> = seen.into_iter().map(|(f, id)| (folder_key(f), id)).collect();
+    distinct.sort_unstable_by(|a, b| path_cmp(&a.0, &b.0));
+    let mut rank_of = vec![0; distinct.len()];
+    let mut rank = 0;
+    for (i, (key, id)) in distinct.iter().enumerate() {
+        if i > 0 && distinct[i - 1].0 != *key {
+            rank += 1;
         }
-        rank_of.insert(*f, next);
+        rank_of[*id as usize] = rank;
     }
-    keys.iter().map(|k| rank_of[k.as_str()]).collect()
+    for id in &mut ranks { *id = rank_of[*id as usize]; }
+    ranks
 }
 
 /// The folder as Windows sees it: components lower-cased and joined with one separator, so that
@@ -111,7 +113,13 @@ fn folder_key(f: &str) -> String {
         if !out.is_empty() {
             out.push('\\');
         }
-        out.push_str(&c.to_lowercase());
+        if c.is_ascii() {
+            let start = out.len();
+            out.push_str(c);
+            out[start..].make_ascii_lowercase();
+        } else {
+            out.push_str(&c.to_lowercase());
+        }
     }
     out
 }
@@ -196,6 +204,12 @@ mod tests {
 
     /// Issue 3437: a folder that was synced once and is no longer connected keeps the pinned attribute ("always keep on this device")
     /// but has lost the Cloud Files tag; it has no sync state, not a state that looks like a live sync.
+    #[test]
+    fn repeated_paths_keep_their_ranks_across_spelling_changes() {
+        let paths = ["C:/A2", "c:/A10", "C:/A2", "c:\\a2\\", "", "/", "D:/ΟΣ", "D:/ος"];
+        assert_eq!(rank_paths(paths), [1, 2, 1, 1, 0, 0, 3, 3]);
+    }
+
     #[test]
     fn a_pinned_attribute_without_the_cloud_tag_is_no_sync_state() {
         let old = file("old", attrs::DIRECTORY | ATTR_PINNED);

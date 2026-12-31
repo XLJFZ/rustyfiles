@@ -42,6 +42,11 @@ pub fn items(hibernate: bool, switch_user: bool) -> Vec<Action> {
     Action::ALL.into_iter().filter(|a| (hibernate || *a != Action::Hibernate) && (switch_user || *a != Action::SwitchUser)).collect()
 }
 
+/// The place of "Shut down" in a menu of `items`; the last row where it is missing. Pure.
+pub fn shut_down_row(items: &[Action]) -> usize {
+    items.iter().position(|a| *a == Action::Shutdown).unwrap_or(items.len().saturating_sub(1))
+}
+
 /// Whether Windows itself offers Switch user here: not when the policy "Hide entry points for Fast User Switching" is on
 /// (`hidden_by_policy`), and not in a remote session, where the same call only ends the connection.
 fn can_switch_user(hidden_by_policy: bool, remote: bool) -> bool {
@@ -248,6 +253,11 @@ pub fn windows_shutdown_box() -> windows::core::Result<()> {
         // (the box is Explorer's, and the key press was ours)
         let _ = unsafe { AllowSetForegroundWindow(explorer) };
     }
+    // (a thread of its own: the call below may stay until the box is answered)
+    if explorer != 0 {
+        let before = before.clone();
+        let _ = std::thread::Builder::new().name("rf-shutdown-front".into()).spawn(move || bring_box_forward(explorer, &before));
+    }
     let asked = std::time::Instant::now();
     let answer = unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -268,6 +278,28 @@ pub fn windows_shutdown_box() -> windows::core::Result<()> {
     }
     log::warn!("alt+f4: Windows' shut down box did not come up ({answer:?}), asking Explorer's desktop for it");
     unsafe { PostMessageW(Some(desktop), WM_CLOSE, WPARAM(0), LPARAM(0)) }
+}
+
+/// Puts the shut down box in front once it is up: asked for from our own desktop, it can open under the other windows (issue 8270).
+/// Only a dialog of Explorer's that was not there before is touched, and only once. Two seconds without one: nothing is done.
+fn bring_box_forward(explorer: u32, before: &[isize]) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, HWND_TOP, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos};
+    for _ in 0..40 {
+        for w in visible_windows_of(explorer).into_iter().filter(|w| !before.contains(w)) {
+            let h = HWND(w as *mut _);
+            let mut class = [0u16; 16];
+            let n = unsafe { GetClassNameW(h, &mut class) }.max(0) as usize;
+            if String::from_utf16_lossy(&class[..n]) != "#32770" {
+                continue;
+            }
+            if !unsafe { SetForegroundWindow(h) }.as_bool() {
+                let _ = unsafe { SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE) };
+            }
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 /// Whether the call to the shell took so long that the box was up and has been answered: it must not be opened a second time then.
@@ -418,6 +450,7 @@ mod tests {
     fn switch_user_is_there_only_where_windows_offers_it() {
         assert_eq!(items(false, true), [Action::Lock, Action::Sleep, Action::SwitchUser, Action::SignOut, Action::Restart, Action::Shutdown]);
         assert_eq!(items(true, true), Action::ALL);
+        assert_eq!((shut_down_row(&items(true, true)), shut_down_row(&items(false, false)), shut_down_row(&[])), (6, 4, 0));
         assert!(can_switch_user(false, false));
         assert!(!can_switch_user(true, false), "an administrator hid it");
         assert!(!can_switch_user(false, true), "it would only end the remote connection");

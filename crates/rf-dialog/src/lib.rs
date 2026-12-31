@@ -356,8 +356,27 @@ mod com {
                 app: exe_name(),
                 folder_label: String::new(),
                 folder_from_app: Some(folder_from_app),
+                not_recent: st.options.0 & FOS_DONTADDTORECENT.0 != 0,
             }
         }
+    }
+
+    /// The file a shortcut points at. `None`: not a shortcut, or none to a file that is there (one to a folder, a web page, a program
+    /// Windows installs on first use).
+    fn link_target(path: &str) -> Option<String> {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ};
+        if !std::path::Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+            return None;
+        }
+        let file: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+        let mut target = [0u16; 1024];
+        unsafe {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+            link.cast::<IPersistFile>().ok()?.Load(PCWSTR(file.as_ptr()), STGM_READ).ok()?;
+            link.GetPath(&mut target, std::ptr::null_mut(), 0).ok()?;
+        }
+        let len = target.iter().position(|&c| c == 0)?;
+        Some(String::from_utf16_lossy(&target[..len])).filter(|t| std::path::Path::new(t).is_file())
     }
 
     /// A folder and a file that every Windows has, for asking an app what its OK button says for each.
@@ -471,7 +490,7 @@ mod com {
                     let _ = SetForegroundWindow(owner);
                 }
             }
-            let Some(resp) = answer else {
+            let Some(mut resp) = answer else {
                 // rustyfiles couldn't help: Windows' dialog, set up as the app asked
                 crate::log(&format!("show: no answer from rustyfiles ({:?}), Windows' dialog", req.mode));
                 return unsafe { self.real.Show(Some(owner)) };
@@ -495,6 +514,15 @@ mod com {
                 _ => {}
             }
             crate::log(&format!("show: {:?} picked {} item(s), {} event sink(s)", req.mode, resp.paths.len(), self.st.borrow().sinks.len()));
+            // A shortcut stands for the file it points at, as in Windows' dialog, unless the app asked for the shortcut itself. Windows'
+            // "Open with" started the picked .lnk as a program: "This app can't run on your PC" (issue 8250).
+            if req.mode == Mode::Open && self.st.borrow().options.0 & FOS_NODEREFERENCELINKS.0 == 0 {
+                for p in resp.paths.iter_mut() {
+                    if let Some(target) = link_target(p) {
+                        *p = target;
+                    }
+                }
+            }
             {
                 let mut st = self.st.borrow_mut();
                 // (an app that set no file types gets 0, as from Windows' dialog: Flutter reads 1 as the first entry of its empty list, issue 5705)
@@ -1232,6 +1260,54 @@ mod com {
             assert_eq!(path, picked, "the app gets the path picked in rustyfiles, not its own default name");
             // outside Show, Windows' dialog answers (it has no window: an error, not a stale owner)
             let _ = unsafe { dialog.cast::<IOleWindow>().unwrap().GetWindow() };
+        }
+
+        /// Issue 8250: "Open with" got the shortcut where it wanted the program.
+        #[test]
+        fn a_picked_shortcut_is_the_file_it_points_at_unless_the_app_wants_the_shortcut() {
+            use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let dir = std::env::temp_dir().join(format!("rf-dialog-lnk-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let dir = dir.canonicalize().map(|p| std::path::PathBuf::from(p.to_string_lossy().trim_start_matches(r"\\?\"))).unwrap();
+            let (file, gone) = (dir.join("program.exe"), dir.join("gone.exe"));
+            std::fs::write(&file, b"x").unwrap();
+            let link_to = |name: &str, to: &std::path::Path| {
+                let at = dir.join(name);
+                let wide = |p: &std::path::Path| p.to_string_lossy().encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+                unsafe {
+                    let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+                    link.SetPath(PCWSTR(wide(to).as_ptr())).unwrap();
+                    link.cast::<IPersistFile>().unwrap().Save(PCWSTR(wide(&at).as_ptr()), true).unwrap();
+                }
+                at.to_string_lossy().into_owned()
+            };
+            let (good, folder, broken) = (link_to("Good.lnk", &file), link_to("Folder.lnk", &dir), link_to("Broken.lnk", &gone));
+            let file = file.to_string_lossy().into_owned();
+            let pick = |save: bool, paths: &str, options: Option<FILEOPENDIALOGOPTIONS>| unsafe {
+                let dialog: IFileDialog = if save {
+                    let d: IFileSaveDialog = Dialog::new(true).unwrap().into();
+                    d.cast().unwrap()
+                } else {
+                    let d: IFileOpenDialog = Dialog::new(false).unwrap().into();
+                    d.cast().unwrap()
+                };
+                if let Some(o) = options {
+                    dialog.SetOptions(o).unwrap();
+                }
+                CANNED.with(|c| *c.borrow_mut() = Some(crate::proto::Response { ok: true, paths: vec![paths.to_string()], filter_index: 1, windows: false }));
+                dialog.Show(None).unwrap();
+                item_path(&dialog.GetResult().unwrap()).unwrap()
+            };
+            assert_eq!(pick(false, &good, None), file);
+            assert_eq!(pick(false, &good, Some(FOS_NODEREFERENCELINKS)), good, "the app wants the shortcut");
+            assert_eq!(pick(false, &file, None), file);
+            assert_eq!(pick(false, &folder, None), folder, "not a file");
+            assert_eq!(pick(false, &broken, None), broken, "its file is gone");
+            assert_eq!(pick(true, &good, None), good, "a save goes where the user said");
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         /// A Qt 6 app's sink: it keeps the folder only from OnFolderChanging, and reads it in OnFileOk (issue 1107).

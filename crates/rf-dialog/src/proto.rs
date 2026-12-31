@@ -51,6 +51,9 @@ pub struct Request {
     /// to the folder last picked in for this app, as Windows' own dialog does with its memory (HANO on Discord, 2026-12-05).
     #[serde(default)]
     pub folder_from_app: Option<bool>,
+    /// The app asked that its files stay out of the recent items (FOS_DONTADDTORECENT). (A DLL older than this field does not send it.)
+    #[serde(default)]
+    pub not_recent: bool,
 }
 
 /// Whether an app that showed an Open dialog also takes a folder from it, from what its OK button says for each kind of selection.
@@ -92,10 +95,12 @@ pub const WINDOWS_APPS_FILE: &str = "dialog-windows-apps.txt";
 
 /// Programs that get Windows' own dialog object untouched, from the factory's side (issue 3325): beside PickerHost.exe, which drives
 /// the dialog through a private interface, these are apps whose picker failed with the wrapper in between and kept Windows' dialog
-/// until why is found (SolidWorks, Terminal, Dia, REAPER, Firefox). The names are the exe names the factory compares, as they were
+/// until why is found (SolidWorks, Terminal, Dia, REAPER, Firefox). QQ never asks the dialog for its result: it takes the files from
+/// Windows' own controls in it, so a file chosen in our window was never sent (issue 8109). SQL Server
+/// Management Studio saved no file after our window, only an error about a cast (issue 8168). The names are the exe names the factory compares, as they were
 /// written beside each report; the comparison ignores case. Built in is only the default: a line "!name" in the file below, written by
 /// rustyfiles for a program the user switched off, gives that program the rustyfiles picker back.
-pub const BUILT_IN_WINDOWS_APPS: [&str; 6] = ["PickerHost.exe", "SLDWORKS.exe", "WindowsTerminal.exe", "dia.exe", "reaper.exe", "firefox.exe"];
+pub const BUILT_IN_WINDOWS_APPS: [&str; 8] = ["PickerHost.exe", "SLDWORKS.exe", "WindowsTerminal.exe", "dia.exe", "reaper.exe", "firefox.exe", "QQ.exe", "Ssms.exe"];
 
 /// Whether `exe` keeps Windows' dialog: a built-in program that the file does not switch off, or one the file lists. With no file
 /// (`text` empty) the built-in ones do. Pure.

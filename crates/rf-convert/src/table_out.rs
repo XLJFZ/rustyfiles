@@ -159,21 +159,7 @@ pub fn html(sheet: &Sheet, title: &str) -> Vec<u8> {
 /// A GitHub-flavoured Markdown table: the first row is the header, a column of numbers is aligned right.
 pub fn markdown(sheet: &Sheet) -> Vec<u8> {
     let width = sheet.width().max(1);
-    let cell = |c: &Cell| -> String {
-        let mut s = String::new();
-        for ch in c.text().chars() {
-            match ch {
-                '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '~' | '&' => {
-                    s.push('\\');
-                    s.push(ch);
-                }
-                '\r' => {}
-                '\n' => s.push_str("<br>"),
-                ch => s.push(ch),
-            }
-        }
-        s
-    };
+    let cell = |c: &Cell| crate::text::escape_markdown(&c.text()).replace('\r', "").replace('\n', "<br>");
     let line = |row: &[Cell]| -> String {
         let cells: Vec<String> = (0..width).map(|i| row.get(i).map(&cell).unwrap_or_default()).collect();
         format!("| {} |\n", cells.join(" | "))

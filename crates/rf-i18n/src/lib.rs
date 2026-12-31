@@ -544,34 +544,59 @@ fn takes_singular(code: &str, n: usize) -> bool {
     }
 }
 
-fn counted(n: usize, tr: &str, one: &str, other: &str, en_one: &str, en_other: &str) -> String {
+/// Does `n` take the "few" text in this language (Unicode CLDR's plural rules)? Russian says "2 элемента" and "22 элемента" but
+/// "5 элементов" and "12 элементов", Polish "2 elementy" but "5 elementów", Czech "2 položky" but "5 položek". With only a singular
+/// and a plural text, Russian showed "22 элементов".
+fn takes_few(code: &str, n: usize) -> bool {
+    match code {
+        "ru-RU" | "uk-UA" | "be-BY" | "hr-HR" | "sr-Cyrl" | "pl-PL" => (2..=4).contains(&(n % 10)) && !(12..=14).contains(&(n % 100)),
+        "lt-LT" => (2..=9).contains(&(n % 10)) && !(11..=19).contains(&(n % 100)),
+        "cs-CZ" | "sk-SK" => (2..=4).contains(&n),
+        _ => false,
+    }
+}
+
+/// The template `n` takes among a counted text's `[one, few, other]` keys in the language `code`, looked up with `template`. A
+/// language whose locale has no "few" text yet keeps its plural one, as before. Pure.
+fn counted_template(code: &str, n: usize, keys: [&str; 3], template: impl Fn(&str) -> Option<&'static str>) -> Option<&'static str> {
+    let [one, few, other] = keys;
+    if takes_singular(code, n) {
+        template(one)
+    } else if takes_few(code, n) {
+        template(few).or_else(|| template(other))
+    } else {
+        template(other)
+    }
+}
+
+fn counted(n: usize, tr: &str, keys: [&str; 3], en_one: &str, en_other: &str) -> String {
     match active() {
         Lang::Tr | Lang::System => tr.replace("{n}", &n.to_string()),
         lang => {
             let fallback = if n == 1 { en_one } else { en_other };
-            template(if takes_singular(lang.code(), n) { one } else { other }).unwrap_or(fallback).replace("{n}", &n.to_string())
+            counted_template(lang.code(), n, keys, template).unwrap_or(fallback).replace("{n}", &n.to_string())
         }
     }
 }
 
 /// "1 öğe" / "5 öğe" (Tr), "1 item" / "5 items" (En).
 pub fn items(n: usize) -> String {
-    counted(n, "{n} öğe", "@items_one", "@items_other", "{n} item", "{n} items")
+    counted(n, "{n} öğe", ["@items_one", "@items_few", "@items_other"], "{n} item", "{n} items")
 }
 
 /// "3 öğe seçildi" / "3 items selected".
 pub fn items_selected(n: usize) -> String {
-    counted(n, "{n} öğe seçildi", "@selected_one", "@selected_other", "{n} item selected", "{n} items selected")
+    counted(n, "{n} öğe seçildi", ["@selected_one", "@selected_few", "@selected_other"], "{n} item selected", "{n} items selected")
 }
 
 /// "4 klasör" / "4 folders".
 pub fn folders(n: usize) -> String {
-    counted(n, "{n} klasör", "@folders_one", "@folders_other", "{n} folder", "{n} folders")
+    counted(n, "{n} klasör", ["@folders_one", "@folders_few", "@folders_other"], "{n} folder", "{n} folders")
 }
 
 /// "24 dosya" / "24 files".
 pub fn files(n: usize) -> String {
-    counted(n, "{n} dosya", "@files_one", "@files_other", "{n} file", "{n} files")
+    counted(n, "{n} dosya", ["@files_one", "@files_few", "@files_other"], "{n} file", "{n} files")
 }
 
 #[macro_export]
@@ -828,12 +853,12 @@ mod tests {
         for (code, n, shown) in [
             ("ar", 0, "0 عنصر"),
             ("ar", 1, "1 عنصر"),
-            ("ar", 3, "3 عناصر"),
-            ("ar", 10, "10 عناصر"),
+            ("ar", 3, "3 من العناصر"),
+            ("ar", 10, "10 من العناصر"),
             ("ar", 11, "11 عنصر"),
             ("ar", 25, "25 عنصر"),
             ("ar", 100, "100 عنصر"),
-            ("ar", 103, "103 عناصر"),
+            ("ar", 103, "103 من العناصر"),
             ("ru-RU", 5, "5 элементов"),
             ("ru-RU", 11, "11 элементов"),
             ("ru-RU", 21, "21 элемент"),
@@ -849,11 +874,11 @@ mod tests {
         }
         set(Lang::from_code("ar"));
         assert_eq!(items_selected(25), "تم تحديد 25 عنصر");
-        assert_eq!(items_selected(4), "تم تحديد 4 عناصر");
+        assert_eq!(items_selected(4), "تم تحديد 4 من العناصر");
         // the singular text is shown with other numbers too, so the number has to be in it in every language
         for i in 0..LOCALE_CODES.len() as u16 {
             set(Lang::Other(i));
-            for key in ["@items_one", "@selected_one"] {
+            for key in ["@items_one", "@selected_one", "@items_few", "@selected_few", "@folders_few", "@files_few"] {
                 assert!(template(key).is_none_or(|s| s.contains("{n}")), "{} {key}", LOCALE_CODES[i as usize]);
             }
         }
@@ -867,5 +892,48 @@ mod tests {
             relative_words(rf_core::format::Relative::Minute, 5),
             "{n} dakika önce"
         );
+    }
+
+    /// The "few" form: 2 to 4 and 22 to 24 but not 12 to 14 in Russian and Polish, 2 to 4 alone in Czech, none in German.
+    #[test]
+    fn two_to_four_take_the_few_form_where_a_language_has_one() {
+        for (code, n, few) in [
+            ("ru-RU", 2, true),
+            ("ru-RU", 4, true),
+            ("ru-RU", 5, false),
+            ("ru-RU", 12, false),
+            ("ru-RU", 14, false),
+            ("ru-RU", 22, true),
+            ("ru-RU", 104, true),
+            ("ru-RU", 111, false),
+            ("pl-PL", 23, true),
+            ("pl-PL", 13, false),
+            ("lt-LT", 9, true),
+            ("lt-LT", 15, false),
+            ("cs-CZ", 3, true),
+            ("cs-CZ", 23, false),
+            ("de-DE", 3, false),
+            ("fr-FR", 3, false),
+        ] {
+            assert_eq!(takes_few(code, n), few, "{code} {n}");
+        }
+    }
+
+    /// A language picks its "few" text when it has one and keeps its plural text when it has none; one and other stay as they were.
+    #[test]
+    fn a_language_without_its_few_text_keeps_the_plural_one() {
+        let keys = ["@items_one", "@items_few", "@items_other"];
+        let full = |key: &str| match key {
+            "@items_one" => Some("{n} элемент"),
+            "@items_few" => Some("{n} элемента"),
+            "@items_other" => Some("{n} элементов"),
+            _ => None,
+        };
+        let no_few = |key: &str| if key == "@items_few" { None } else { full(key) };
+        assert_eq!(counted_template("ru-RU", 22, keys, full), Some("{n} элемента"));
+        assert_eq!(counted_template("ru-RU", 21, keys, full), Some("{n} элемент"));
+        assert_eq!(counted_template("ru-RU", 25, keys, full), Some("{n} элементов"));
+        assert_eq!(counted_template("ru-RU", 22, keys, no_few), Some("{n} элементов"));
+        assert_eq!(counted_template("de-DE", 3, keys, full), Some("{n} элементов"), "German has no few form");
     }
 }

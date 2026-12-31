@@ -111,6 +111,12 @@ pub struct RecycleView {
     drag_from: Option<(usize, Point<Pixels>)>,
     /// A selection box drawn from the list's empty space (issue 200), while the button is held.
     band: Option<Band>,
+    /// Where the pointer reaches in the list while a box is drawn or rows are swept (`sweep`), and how far it is past the list's top
+    /// (negative) or bottom edge, which scrolls the list (issue 8384: the drag ended at the edge, so a long bin could not be selected).
+    band_at: Point<Pixels>,
+    band_over: f32,
+    /// The list is being scrolled under the drag (`band_scroll_step`).
+    band_scrolling: bool,
     /// A row took the press now being handled (the list under it does not start a box then).
     row_hit: bool,
     scroll: UniformListScrollHandle,
@@ -201,6 +207,21 @@ fn matches(it: &RecycleItem, q: &str) -> bool {
 /// How many items the reading of the bin hands to the page at a time.
 const BATCH: usize = 1000;
 
+/// Up to this many rows are put in the chosen order as they arrive; a bigger bin is ordered once, when it has all been read
+/// (sorting it again at every batch would hold the interface thread).
+const SORT_AS_READ: usize = 5 * BATCH;
+
+/// While the bin is being read the rows shown stand in the chosen column's order, not as the disk gave them (issue 5185: a
+/// sorted bin that was read again after a delete lost its order until the reading was over). Not while an ordering is on its
+/// way: that one counts on rows only being added at the end (`apply_order`). `true` = the rows moved.
+fn order_as_read(items: &Rows, query: &str, sort: (Col, bool), arranging: bool, shown: &mut Vec<usize>) -> bool {
+    if arranging || items.len() > SORT_AS_READ {
+        return false;
+    }
+    *shown = arrange(items, query, sort.0, sort.1);
+    true
+}
+
 #[derive(Default)]
 struct Activity {
     loading: bool,
@@ -219,17 +240,24 @@ impl Activity {
     }
 }
 
-/// A search snapshot shares immutable batches with the list. Only the last batch can be short (issue 2113).
+/// A search snapshot shares immutable batches with the list (issue 2113). Any batch can be short: each drive's bin is read by itself, and
+/// ends with what is left over.
 #[derive(Clone, Default)]
 struct Rows {
     batches: Vec<Arc<[RecycleItem]>>,
+    /// The row each batch begins at.
+    starts: Vec<usize>,
     len: usize,
     total: u64,
 }
 
 impl Rows {
     fn push(&mut self, batch: Vec<RecycleItem>) {
-        debug_assert!(self.len % BATCH == 0 && batch.len() <= BATCH);
+        // (two batches that begin at one row could not be told apart)
+        if batch.is_empty() {
+            return;
+        }
+        self.starts.push(self.len);
         self.len += batch.len();
         self.total = batch.iter().fold(self.total, |sum, item| sum.saturating_add(item.size));
         self.batches.push(batch.into());
@@ -245,15 +273,22 @@ impl Rows {
     fn len(&self) -> usize { self.len }
     fn is_empty(&self) -> bool { self.len == 0 }
 
+    /// The batch row `i` is in, and its place there.
+    fn place(&self, i: usize) -> Option<(usize, usize)> {
+        let at = self.starts.partition_point(|&start| start <= i).checked_sub(1)?;
+        (i < self.len).then(|| (at, i - self.starts[at]))
+    }
+
     fn get(&self, i: usize) -> Option<&RecycleItem> {
-        self.batches.get(i / BATCH)?.get(i % BATCH)
+        let (batch, at) = self.place(i)?;
+        self.batches[batch].get(at)
     }
 }
 
 impl std::ops::Index<usize> for Rows {
     type Output = RecycleItem;
     fn index(&self, i: usize) -> &Self::Output {
-        &self.batches[i / BATCH][i % BATCH]
+        self.get(i).expect("a row of the list")
     }
 }
 
@@ -282,6 +317,9 @@ impl RecycleView {
             sweep: None,
             drag_from: None,
             band: None,
+            band_at: Point::default(),
+            band_over: 0.,
+            band_scrolling: false,
             row_hit: false,
             scroll: UniformListScrollHandle::new(),
             // newest deleted first, as before
@@ -443,7 +481,13 @@ impl RecycleView {
     fn push_batch(&mut self, batch: Vec<RecycleItem>, cx: &mut Context<Self>) {
         // (new rows have no group yet: the ordering at the end of the reading makes them all)
         self.ungroup();
-        self.items.append_visible(batch, &self.query(cx), &mut self.order);
+        let query = self.query(cx);
+        self.items.append_visible(batch, &query, &mut self.order);
+        if order_as_read(&self.items, &query, self.sort, self.activity.arranging, &mut self.order) {
+            // (places in the list mean other rows now)
+            self.sweep = None;
+            self.band = None;
+        }
         cx.notify();
     }
 
@@ -602,8 +646,7 @@ impl RecycleView {
     fn render_heading(&self, n: usize, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (label, count, folded) = self.groups.heading(n)?;
         Some(
-            h_flex()
-                .id(("rb-group", n))
+            rf_ui::a11y::tree_item(h_flex().id(("rb-group", n)), crate::i18n::td(label), false, Some(!folded))
                 .w_full()
                 // (every line of the list has the same height)
                 .h(theme::ROW_H)
@@ -622,8 +665,7 @@ impl RecycleView {
                     this.select_group(n, cx);
                 }))
                 .child(
-                    div()
-                        .id(("rb-fold", n))
+                    rf_ui::a11y::toggle_button(div().id(("rb-fold", n)), crate::i18n::td(label), !folded)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.fold_group(n, !folded, cx);
@@ -880,6 +922,7 @@ impl RecycleView {
                     let _ = me.update(cx, |v, cx| {
                         v.activity.busy = false;
                         v.status = recycle_text::empty_status(&report);
+                        crate::undo::forget_emptied(cx);
                         v.reload(cx);
                     });
                 })
@@ -954,6 +997,7 @@ impl RecycleView {
             let _ = this.update(cx, |v, cx| {
                 v.activity.busy = false;
                 v.status = Some(recycle_text::delete_status(&report));
+                crate::undo::forget_emptied(cx);
                 v.reload(cx);
             });
         })
@@ -1044,8 +1088,7 @@ impl RecycleView {
 }
 
 fn button(id: &'static str, icon: L, label: &'static str, enabled: bool, p: &Palette) -> Stateful<Div> {
-    h_flex()
-        .id(id)
+    rf_ui::a11y::menu_button(h_flex().id(id), label, enabled)
         .h(px(30.))
         .px_3()
         .gap_2()
@@ -1140,10 +1183,11 @@ fn picture_tip(images: &Entity<ImageCache>, rows: &Rows, i: usize, cx: &App) -> 
         return None;
     }
     // The immutable batch keeps the right item through a sort. Build the cache key only on hover.
-    let batch = rows.batches[i / BATCH].clone();
+    let (batch, at) = rows.place(i)?;
+    let batch = rows.batches[batch].clone();
     let images = images.clone();
     Some(move |_: &mut Window, cx: &mut App| -> AnyView {
-        let item = &batch[i % BATCH];
+        let item = &batch[at];
         let path = std::path::Path::new(&item.parsing_path);
         let (Some(dir), Some(file)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
             return cx.new(|_| gpui::EmptyView).into();
@@ -1160,9 +1204,8 @@ fn picture_tip(images: &Entity<ImageCache>, rows: &Rows, i: usize, cx: &App) -> 
 impl RecycleView {
     /// The selection box of item `i` (issue 3096): ticked while it is selected and shown while the pointer is over its row.
     /// A press on it adds the item to the selection or takes it out. The bin has its own list so it never drew this box.
-    fn selection_check(&self, i: usize, selected: bool, p: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
-        div()
-            .id(("rb-chk", i))
+    fn selection_check(&self, i: usize, selected: bool, name: &str, p: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        rf_ui::a11y::checkbox(div().id(("rb-chk", i)), name.to_string(), selected)
             .size(px(16.))
             .flex_shrink_0()
             .flex()
@@ -1219,16 +1262,72 @@ impl RecycleView {
     }
 
     fn band_moved(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
-        if self.band.is_none() {
+        if self.band.is_none() && self.sweep.is_none() {
             return;
         }
         if ev.pressed_button != Some(MouseButton::Left) {
             // the button came up where this view did not hear it
             self.band = None;
+            self.sweep = None;
             cx.notify();
             return;
         }
-        let cur = self.content_point(ev.position);
+        let area = self.scroll.0.borrow().base_handle.bounds();
+        let (l, t) = (f32::from(area.origin.x), f32::from(area.origin.y));
+        let (r, b) = (l + f32::from(area.size.width), t + f32::from(area.size.height));
+        let ((x, y), over) = crate::folder_view::marquee_reach((f32::from(ev.position.x), f32::from(ev.position.y)), (l, t, r, b));
+        self.band_at = point(px(x), px(y));
+        self.band_over = over;
+        self.update_drag(cx);
+        if over != 0. && !self.band_scrolling {
+            self.band_scrolling = true;
+            const STEP: std::time::Duration = std::time::Duration::from_millis(16);
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(STEP).await;
+                    if !this.update(cx, |v, cx| v.band_scroll_step(STEP.as_secs_f32(), cx)).unwrap_or(false) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// One step of the scroll under a drag whose pointer is past the list's top or bottom edge, as in a folder
+    /// (`FolderView::marquee_scroll_step`). `false`: it is over.
+    fn band_scroll_step(&mut self, secs: f32, cx: &mut Context<Self>) -> bool {
+        if (self.band.is_none() && self.sweep.is_none()) || self.band_over == 0. {
+            self.band_scrolling = false;
+            return false;
+        }
+        let base = self.scroll.0.borrow().base_handle.clone();
+        let mut o = base.offset();
+        let y = (o.y - px(crate::folder_view::marquee_scroll_speed(self.band_over) * secs)).clamp(-base.max_offset().y, px(0.));
+        if y != o.y {
+            o.y = y;
+            base.set_offset(o);
+            self.update_drag(cx);
+        }
+        true
+    }
+
+    /// The box or the sweep reaches to `band_at`: the rows under a box join the selection it started from, a sweep selects the run from
+    /// the row of the press.
+    fn update_drag(&mut self, cx: &mut Context<Self>) {
+        let cur = self.content_point(self.band_at);
+        if let Some(from) = self.sweep {
+            let line = ((f32::from(cur.y) - f32::from(LIST_PAD)) / f32::from(theme::ROW_H)).max(0.) as usize;
+            // (over a group's heading the run stays as it is)
+            let row = if self.groups.on() { self.groups.row_at(line) } else { Some(line) };
+            let Some(row) = row else { return };
+            let now = rf_core::recycle_bin::sweep_selection(&self.order, from, row);
+            if now != self.selected {
+                self.selected = now;
+                cx.notify();
+            }
+            return;
+        }
         let Some(b) = self.band.as_mut() else { return };
         b.cur = cur;
         // (the rows start under the list's padding)
@@ -1270,7 +1369,7 @@ impl RecycleView {
                 .top(b.start.y.min(b.cur.y) + off.y)
                 .w(w)
                 .h(h)
-                .bg(p.selection)
+                .bg(crate::theme::selection_box(p))
                 .border_1()
                 .border_color(p.selection_border)
                 .into_any_element(),
@@ -1311,8 +1410,7 @@ impl Render for RecycleView {
                     this.column_resize = Some(ResizeColumn { column: col, start_x: ev.position.x, width: width.unwrap_or(name_width), name_width });
                 }))
                 .on_drag(col, |_, _, _, cx| cx.new(|_| ResizeGhost));
-            let label = h_flex()
-                .id(id)
+            let label = rf_ui::a11y::toggle_button(h_flex().id(id), label, sort_col == col)
                 .size_full()
                 .pr(px(8.))
                 .gap_1()
@@ -1435,8 +1533,7 @@ impl Render for RecycleView {
                             let shell_icon = bin_icon(&images, it, cx);
                             let thumb = bin_thumb(&images, it, cx);
                             let tip = picture_tip(&images, &this.items, i, cx);
-                            let row = h_flex()
-                                .id(("rb", i))
+                            let row = rf_ui::a11y::list_item(h_flex().id(("rb", i)), it.name.clone(), sel)
                                 .group("rbrow")
                                 .relative()
                                 .when_some(tip, |d, tip| d.tooltip(tip))
@@ -1450,7 +1547,7 @@ impl Render for RecycleView {
                                 .text_sm()
                                 .when(sel, |d| d.bg(theme::selected_item(&p, cx)).child(theme::selection_pill_joined(&p, sel_above, sel_below)))
                                 .when(!sel, |d| d.hover(|s| s.bg(p.hover)))
-                                .when(checkboxes, |d| d.child(this.selection_check(i, sel, &p, cx)))
+                                .when(checkboxes, |d| d.child(this.selection_check(i, sel, &it.name, &p, cx)))
                                 .child(
                                     div().size(px(ROW_PICTURE)).flex_shrink_0().flex().items_center().justify_center().child(match (thumb, shell_icon) {
                                         (Some(im), _) => img(im)
@@ -1528,16 +1625,6 @@ impl Render for RecycleView {
                                             this.drag_rows_out(cx);
                                         }
                                         return;
-                                    }
-                                    let Some(from) = this.sweep else { return };
-                                    if ev.pressed_button != Some(MouseButton::Left) {
-                                        this.sweep = None;
-                                        return;
-                                    }
-                                    let now = rf_core::recycle_bin::sweep_selection(&this.order, from, row);
-                                    if now != this.selected {
-                                        this.selected = now;
-                                        cx.notify();
                                     }
                                 }))
                                 .into_any_element();
@@ -1628,9 +1715,9 @@ impl Render for RecycleView {
                 }),
             )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.band_moved(ev, cx)))
-            // While a selection box is drawn it follows the pointer anywhere in the window, as a folder's does: the list's own
+            // While a selection box is drawn or rows are swept it follows the pointer anywhere in the window, as a folder's does: the list's own
             // listener only heard moves over the list, so the box stopped at its edge and jumped when the pointer came back (issue 556).
-            .when(self.band.is_some(), |d| {
+            .when(self.band.is_some() || self.sweep.is_some(), |d| {
                 let me = cx.entity().downgrade();
                 d.child(
                     canvas(
@@ -1723,6 +1810,45 @@ mod tests {
         assert!(!apply_order(2, 1, &mut shown, previous_len, vec![0]));
         assert_eq!(shown, [5, BATCH]);
         assert_eq!(arrange(&items, "txt", Col::Name, false), [BATCH, 5]);
+    }
+
+    #[test]
+    fn rows_arriving_stand_in_the_chosen_order() {
+        use super::{Rows, SORT_AS_READ, order_as_read};
+        let mut items = Rows::default();
+        let mut shown = Vec::new();
+        items.append_visible(vec![item("b.txt", "", 1, 1), item("a.txt", "", 2, 9)], "", &mut shown);
+        assert!(order_as_read(&items, "", (Col::Name, false), false, &mut shown));
+        assert_eq!(shown, [1, 0]);
+        items.append_visible(vec![item("c.txt", "", 3, 5)], "", &mut shown);
+        assert!(order_as_read(&items, "", (Col::Size, true), false, &mut shown));
+        assert_eq!(shown, [1, 2, 0]);
+        // an ordering on its way, or a big bin: the rows stay as they are
+        assert!(!order_as_read(&items, "", (Col::Name, false), true, &mut shown));
+        items.append_visible(vec![item("d.txt", "", 4, 1); SORT_AS_READ], "", &mut shown);
+        assert!(!order_as_read(&items, "", (Col::Name, false), false, &mut shown));
+        assert_eq!(shown[..3], [1, 2, 0]);
+    }
+
+    /// Each drive ends with a short batch, so the rows of the next one do not begin at a multiple of the batch size (the page closed
+    /// the window of 1.3.6-beta.1 as soon as two drives had something in their bins).
+    #[test]
+    fn the_bins_of_several_drives_make_one_list() {
+        use super::{BATCH, Rows};
+        let mut items = Rows::default();
+        let mut shown = Vec::new();
+        items.append_visible(vec![item("c.txt", "", 1, 1)], "", &mut shown);
+        items.append_visible(Vec::new(), "", &mut shown);
+        items.append_visible(vec![item("d.txt", "", 2, 2); BATCH], "", &mut shown);
+        items.append_visible(vec![item("d last.txt", "", 3, 4)], "", &mut shown);
+        items.append_visible(vec![item("e.txt", "", 4, 8), item("f.txt", "", 5, 16)], "", &mut shown);
+        assert_eq!(items.len(), BATCH + 4);
+        assert_eq!(shown, (0..BATCH + 4).collect::<Vec<_>>());
+        let name = |i: usize| items[i].name.as_str();
+        assert_eq!([name(0), name(1), name(BATCH), name(BATCH + 1), name(BATCH + 2), name(BATCH + 3)], ["c.txt", "d.txt", "d.txt", "d last.txt", "e.txt", "f.txt"]);
+        assert!(items.get(BATCH + 4).is_none() && Rows::default().get(0).is_none());
+        assert_eq!(arrange(&items, "", Col::Deleted, true)[..3], [BATCH + 3, BATCH + 2, BATCH + 1]);
+        assert_eq!(items.total, 1 + 2 * BATCH as u64 + 4 + 8 + 16);
     }
 
     #[test]

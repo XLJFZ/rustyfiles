@@ -823,6 +823,54 @@ pub fn create_new_in(dir: &Path, name: &str) -> std::io::Result<(File, std::path
     unreachable!("the loop over names only ends by returning")
 }
 
+/// An encoder can run for minutes. Give the caller the temporary file for cancellation and
+/// take the result's name only when the sound and tags are ready. Keep the extension for AAC.
+pub fn encode_new<I: PartialEq>(
+    source: &Path,
+    format: AudioFormat,
+    on_dest: &dyn Fn(&Path),
+    file_id: fn(&Path) -> Option<I>,
+    rename_no_replace: fn(&Path, &Path) -> std::io::Result<()>,
+    encode: impl FnOnce(File, &Path) -> anyhow::Result<bool>,
+    write_tags: impl FnOnce(&Path),
+) -> anyhow::Result<Option<std::path::PathBuf>> {
+    let dir = source.parent().with_context(|| format!("{} has no folder", source.display()))?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let (file, temp) = create_new_in(dir, &format!(".rf-audio-{}-{stamp}.{}", std::process::id(), format.ext()))?;
+    let id = file_id(&temp);
+    on_dest(&temp);
+    let check = || {
+        if id.is_some() && file_id(&temp) != id {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        }
+        Ok(())
+    };
+    let result = (|| -> anyhow::Result<_> {
+        check()?;
+        let done = encode(file, &temp)?;
+        if !done {
+            return Ok(None);
+        }
+        check()?;
+        write_tags(&temp);
+        check()?;
+        let name = crate::target_name(source, format.ext());
+        for n in 1u32.. {
+            let path = dir.join(crate::candidate_name(&name, n));
+            match rename_no_replace(&temp, &path) {
+                Ok(()) => return Ok(Some(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists || path.is_dir() => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        unreachable!("the loop over names only ends by returning")
+    })();
+    if !matches!(result, Ok(Some(_))) && file_id(&temp) == id {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
 /// Copies the tags of `source` (title, artist, album, year, track and the cover where the formats have them) into `dest`, in the
 /// kind of tag `format` has. Nothing happens for a source with no tags.
 pub fn copy_tags(source: &Path, dest: &Path, format: AudioFormat) -> anyhow::Result<()> {

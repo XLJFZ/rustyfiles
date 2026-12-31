@@ -357,6 +357,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("sidebar_bin_in_list", Some(AppearanceSidebar), State),
     p("sidebar_tree", Some(AppearanceSidebar), Top),
     p("sidebar_tree_follow", Some(AppearanceSidebar), Child),
+    p("sidebar_tree_close_others", Some(AppearanceSidebar), Child),
     p("sidebar_tree_follow_pins", Some(AppearanceSidebar), Child),
     p("sidebar_pins_tree", Some(AppearanceSidebar), Top),
     p("sidebar_open", Some(AppearanceSidebar), State),
@@ -531,6 +532,9 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_battery_level", Some(DockTray), Top),
     p("dock_battery_block", Some(DockTray), Child),
     p("dock_network_speed", Some(DockTray), Top),
+    p("dock_volume_bar", Some(DockTray), Top),
+    p("dock_network_brightness", Some(DockTray), Top),
+    p("dock_clock_clips", Some(DockTray), Top),
     p("dock_language_hint", Some(DockTray), Top),
     // 1.3 dock/alttab
     p("shell_own_switcher", Some(DockAltTab), Hero),
@@ -1191,8 +1195,7 @@ fn modified_bar(p: &Palette, row: &RowMenu) -> AnyElement {
 /// (it was `opacity(0.)`, which still took the click). Tab does not reach it yet (design 4.12, step M24).
 fn menu_button(p: &Palette, row: RowMenu) -> AnyElement {
     let pressed = p.pressed;
-    div()
-        .id(ElementId::Name(format!("{}-menu", row.id).into()))
+    rf_ui::a11y::menu_button(div().id(ElementId::Name(format!("{}-menu", row.id).into())), t!("Diğer seçenekler"), true)
         .absolute()
         .right_0()
         .top_0()
@@ -1384,6 +1387,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("sidebar_text_percent", "Kenar çubuğunda yazı boyutu", Shown::Name),
     ("sidebar_tree", "Klasör ağacı", Shown::Switch),
     ("sidebar_tree_follow", "Açık klasörü izle", Shown::Switch),
+    ("sidebar_tree_close_others", "Diğer dalları kapat", Shown::Switch),
     ("sidebar_tree_follow_pins", "Sabitlenen klasörleri ağaçta göster", Shown::Switch),
     ("sidebar_pins_tree", "Sabitlenen klasörler yerinde açılsın", Shown::Switch),
     ("sidebar_user_folders", "Kullanıcı klasörleri", Shown::Switch),
@@ -1545,7 +1549,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("preview_autoplay_audio", "Ses dosyaları kendiliğinden oynasın", Shown::Switch),
     ("preview_narrow_mode", "Pencere darken önizleme paneli", Shown::Name),
     ("preview_compare", "Önizlemede iki dosyayı karşılaştır", Shown::Switch),
-    ("preview_prefetch_jpeg", "Sonraki JPEG fotoğrafı önceden yükle", Shown::Switch),
+    ("preview_prefetch_jpeg", "Sonraki JPEG veya PNG resmini önceden yükle", Shown::Switch),
     ("preview_folder_size_on_request", "Klasör boyutu yalnızca istenince", Shown::Switch),
     ("preview_open", "Önizleme paneli", Shown::Switch),
     ("preview_position", "Önizleme paneli yeri", Shown::Name),

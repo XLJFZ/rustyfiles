@@ -99,9 +99,10 @@ pub fn show_shared(list: Vec<Conflict>, reply: Rc<RefCell<Option<Reply>>>, windo
         } else {
             window.activate_window();
         }
-        // (the desktop's cover window is as large as its screen: its middle is always in sight)
+        // (the desktop's cover window lies below every other window: drawn inside it, the question about a file dragged to the desktop
+        // was behind the window the file came from, issue 8421; the other dialogs ask that way too, issue 1026)
         let width = view.read(cx).own_width();
-        let popup = if !cover && crate::prompt::card_out_of_sight(width, window, cx) { show_windowed(&view, hwnd, window, cx) } else { None };
+        let popup = if cover || crate::prompt::card_out_of_sight(width, window, cx) { show_windowed(&view, hwnd, window, cx) } else { None };
         cx.set_global(Host(Some((window.window_handle(), view, restore, popup))));
         window.refresh();
     });
@@ -113,7 +114,8 @@ pub fn show_shared(list: Vec<Conflict>, reply: Rc<RefCell<Option<Reply>>>, windo
 
 /// The dialog as a window of its own, for a window whose middle is past the screen's edge or behind the taskbar: drawn inside it the
 /// answers were out of sight, and the layer under them took every click, the title bar's too, so only Esc helped (as #5575 for the
-/// other dialogs). `None`: it could not be opened, and the dialog stays inside `window`.
+/// other dialogs), and for the desktop's cover window, which is below all the others: the dialog is always-on-top there. `None`: it could
+/// not be opened, and the dialog stays inside `window`.
 fn show_windowed(view: &Entity<ConflictView>, owner_hwnd: isize, window: &mut Window, cx: &mut App) -> Option<AnyWindowHandle> {
     let (width, height) = (view.read(cx).own_width(), 400.);
     let dark = Palette::for_window(window).dark;
@@ -146,7 +148,7 @@ fn show_windowed(view: &Entity<ConflictView>, owner_hwnd: isize, window: &mut Wi
         });
         w.focus(&root.read(cx).focus.clone(), cx);
         rf_win::window::bring_to_front(hwnd);
-        if rf_win::window::is_topmost(owner_hwnd) {
+        if rf_win::window::is_topmost(owner_hwnd) || rf_win::desktop::cover::is_cover(owner_hwnd) {
             let _ = rf_win::window::set_topmost(hwnd, true);
         }
         root.update(cx, |v, _| v.windowed = true);
@@ -230,7 +232,12 @@ fn close(window: &mut Window, cx: &mut App) {
         give_back(window, cx);
     } else {
         let _ = owner.update(cx, |_, w, cx| {
-            w.activate_window();
+            let hwnd = crate::look::window::hwnd_of(w);
+            if rf_win::desktop::cover::is_cover(hwnd) {
+                rf_win::desktop::cover::activate(hwnd);
+            } else {
+                w.activate_window();
+            }
             give_back(w, cx)
         });
     }
@@ -367,6 +374,22 @@ fn side(p: &Palette, title: &str, size: u64, is_dir: bool, time: Option<SystemTi
         .when(newer, |d| d.child(div().flex_shrink_0().px_1().rounded(px(3.)).bg(p.hover).text_color(p.accent).child(t!("daha yeni"))))
 }
 
+/// What the question is about, for a screen reader: the file and its two versions, or for several files where they go.
+fn about(list: &[Conflict], route: &str) -> SharedString {
+    let mut lines = vec![route.to_owned()];
+    if let [c] = list {
+        let (src_newer, dst_newer) = newer_flags(c);
+        let version = |title: &str, facts: String, newer: bool| format!("{title}: {facts}{}", if newer { format!(" ({})", t!("daha yeni")) } else { String::new() });
+        lines.insert(0, rf_core::history::display_name(&c.src));
+        lines.push(version(t!("Gelen"), facts(c.src_size, c.src_dir, c.src_time), src_newer));
+        lines.push(version(t!("Hedefte"), facts(c.dst_size, c.dst_dir, c.dst_time), dst_newer));
+    }
+    if list.iter().any(cloud_folder) {
+        lines.push(folder_note().to_owned());
+    }
+    lines.join("\n").into()
+}
+
 fn newer_flags(c: &Conflict) -> (bool, bool) {
     match (c.src_time, c.dst_time) {
         (Some(a), Some(b)) => (a > b, b > a),
@@ -398,8 +421,7 @@ impl ConflictView {
             let (title, desc) = text(r.clone());
             let on = ix == self.hl;
             col = col.child(
-                h_flex()
-                    .id(("big", ix))
+                rf_ui::a11y::option(h_flex().id(("big", ix)), title, on)
                     .px_3()
                     .py_2p5()
                     .gap_3()
@@ -486,8 +508,7 @@ impl ConflictView {
 }
 
 fn button(p: &Palette, id: &'static str, text: &'static str, primary: bool) -> Stateful<Div> {
-    div()
-        .id(id)
+    rf_ui::a11y::button(div().id(id), text)
         .min_w(px(96.))
         .h(px(32.))
         .px_4()
@@ -577,8 +598,7 @@ impl Render for ConflictView {
                 .gap_2()
                 .items_center()
                 .when(!folders, |d| d.child(
-                    div()
-                        .id("cf-newer")
+                    rf_ui::a11y::link(div().id("cf-newer"), t!("Yalnızca daha yenileri değiştir"))
                         .text_sm()
                         .text_color(p.accent)
                         .cursor_pointer()
@@ -606,7 +626,7 @@ impl Render for ConflictView {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(|v, ev: &KeyDownEvent, window, cx| v.on_key(ev, window, cx)))
             .child(
-                v_flex()
+                rf_ui::a11y::dialog(v_flex().id("conflict-card"), title.clone(), Some(about(&self.list, &route)))
                     .bg(p.card_bg)
                     .when(!windowed, |d| {
                         d.w(px(if self.each { LIST_W } else { BIG_W })).max_h(relative(MOST_H)).rounded(theme::RADIUS).border_1().border_color(p.border).shadow_lg()
@@ -642,9 +662,26 @@ impl Render for ConflictView {
 
 #[cfg(test)]
 mod tests {
-    use super::{BIG, first_highlight};
+    use super::{BIG, about, first_highlight};
     use crate::settings::ConflictPrimary as C;
-    use rf_win::fastcopy::Resolve as R;
+    use rf_win::fastcopy::{Conflict, Resolve as R};
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn a_screen_reader_hears_which_file_is_there_already_and_which_version_is_newer() {
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let c = Conflict {
+            src: "in/a.txt".into(), dst: "out/a.txt".into(), src_dir: false, dst_dir: false, src_size: 10, dst_size: 7,
+            src_time: Some(old), dst_time: Some(old + Duration::from_secs(60)),
+        };
+        let one = about(std::slice::from_ref(&c), "in → out");
+        let lines: Vec<&str> = one.lines().collect();
+        assert_eq!(lines[..2], ["a.txt", "in → out"]);
+        assert_eq!(lines.len(), 4, "one line for each version");
+        let newer = format!("({})", crate::t!("daha yeni"));
+        assert!(!lines[2].ends_with(&newer) && lines[3].ends_with(&newer), "only the existing file is newer");
+        assert_eq!(about(&[c.clone(), c], "in → out"), "in → out", "several files: only where they go");
+    }
 
     #[test]
     fn enter_gives_the_answer_chosen_in_settings_when_every_question_is_asked_here() {

@@ -1,5 +1,6 @@
 //! `.lnk` shortcuts via IShellLinkW + IPersistFile. Blocking + COM: call off the UI thread.
 
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
@@ -9,7 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD;
 use windows::core::{Interface, PCWSTR};
 
 use crate::shell::ensure_com;
-use crate::wide::{from_wide, wide};
+use crate::wide::{from_wide, long_path, wide};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShortcutInfo {
@@ -28,7 +29,7 @@ pub fn resolve(path: &Path) -> anyhow::Result<ShortcutInfo> {
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         let file: IPersistFile = link.cast()?;
-        let w = wide(path);
+        let w = long_path(path);
         file.Load(PCWSTR(w.as_ptr()), STGM_READ)?;
 
         let mut buf = vec![0u16; 32768];
@@ -60,7 +61,7 @@ pub fn ftp_address(path: &Path) -> Option<PathBuf> {
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         let file: IPersistFile = link.cast().ok()?;
-        let w = wide(path);
+        let w = long_path(path);
         file.Load(PCWSTR(w.as_ptr()), STGM_READ).ok()?;
         let pidl = link.GetIDList().ok().filter(|p| !p.is_null())?;
         let name = SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING).ok().map(|p| {
@@ -71,6 +72,29 @@ pub fn ftp_address(path: &Path) -> Option<PathBuf> {
         ILFree(Some(pidl));
         name.map(PathBuf::from).filter(|p| crate::ftp::is_ftp(p))
     }
+}
+
+/// Saves the link of `file` as `path`. `IPersistFile::Save` cuts a path at 259 characters, writes the file under the cut name and
+/// says it went well, given the `\\?\` form too: a shortcut past that is saved in the temporary folder and written from there.
+fn save_as(file: &IPersistFile, path: &Path) -> anyhow::Result<()> {
+    static RUN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let long = path.as_os_str().encode_wide().count() > 259;
+    let to = if long {
+        let run = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!("rustyfiles-link-{}-{run}.lnk", std::process::id()))
+    } else {
+        path.to_path_buf()
+    };
+    let w = wide(&to);
+    // SAFETY: `w` ends in a zero
+    unsafe { file.Save(PCWSTR(w.as_ptr()), true) }?;
+    if long {
+        let written = std::fs::read(&to).and_then(|bytes| std::fs::write(path, bytes));
+        let _ = std::fs::remove_file(&to);
+        // (as Save reports it: a folder only an administrator may write in is still asked about)
+        written.map_err(windows::core::Error::from)?;
+    }
+    Ok(())
 }
 
 /// Creates (or overwrites) `link_path` (should end in `.lnk`) pointing at `target`.
@@ -87,8 +111,7 @@ pub fn create(link_path: &Path, target: &Path) -> anyhow::Result<()> {
             let _ = link.SetWorkingDirectory(PCWSTR(dw.as_ptr()));
         }
         let file: IPersistFile = link.cast()?;
-        let l = wide(link_path);
-        file.Save(PCWSTR(l.as_ptr()), true)?;
+        save_as(&file, link_path)?;
     }
     Ok(())
 }
@@ -108,8 +131,7 @@ pub fn create_for_item(link_path: &Path, parsing_name: &str) -> anyhow::Result<(
         ILFree(Some(pidl));
         set?;
         let file: IPersistFile = link.cast()?;
-        let l = wide(link_path);
-        file.Save(PCWSTR(l.as_ptr()), true)?;
+        save_as(&file, link_path)?;
     }
     Ok(())
 }
@@ -143,7 +165,7 @@ fn load_link(path: &Path) -> anyhow::Result<(IShellLinkW, IPersistFile)> {
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         let file: IPersistFile = link.cast()?;
-        let w = wide(path);
+        let w = long_path(path);
         file.Load(PCWSTR(w.as_ptr()), STGM_READ)?;
         Ok((link, file))
     }
@@ -257,8 +279,7 @@ pub fn save(path: &Path, d: &Details) -> anyhow::Result<()> {
                 dl.SetFlags(want)?;
             }
         }
-        let w = wide(path);
-        file.Save(PCWSTR(w.as_ptr()), true)?;
+        save_as(&file, path)?;
     }
     Ok(())
 }
@@ -444,5 +465,48 @@ mod tests {
         assert!(is_access_denied(&txt));
         let other = anyhow::anyhow!("not found");
         assert!(!is_access_denied(&other));
+    }
+
+    /// Past 259 characters Save cut the path, wrote the file under the cut name and said it went well, and no shortcut there could
+    /// be read.
+    #[test]
+    fn a_shortcut_in_a_folder_past_260_characters_is_made_there_and_read() {
+        let base = std::env::temp_dir().join(format!("rf-lnk-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let folder = base.join("a".repeat(120));
+        let deep = folder.join("b".repeat(120));
+        std::fs::create_dir_all(&deep).unwrap();
+        let target = base.join("hedef.txt");
+        std::fs::write(&target, b"x").unwrap();
+        // the longest name Save still writes as asked, and the first one it cut
+        let of_length = |n: usize| folder.join(format!("{}.lnk", "c".repeat(n - folder.as_os_str().len() - 5)));
+        let edge: Vec<bool> = [259, 260].map(of_length).iter().map(|l| create(l, &target).is_ok() && l.is_file()).collect();
+
+        let lnk = deep.join("hedef.lnk");
+        create(&lnk, &target).unwrap();
+        let made = lnk.is_file();
+        create_for_item(&deep.join("pc.lnk"), "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}").unwrap();
+        let item_made = deep.join("pc.lnk").is_file();
+        let edited = details(&lnk).and_then(|mut d| {
+            d.comment = "deneme".into();
+            save(&lnk, &d)?;
+            details(&lnk)
+        });
+        let read = resolve(&lnk);
+        let filtered = filter_target(&lnk);
+        // a write that is refused (here: a folder stands in the way) is still the refusal the administrator question is asked for
+        std::fs::create_dir(deep.join("dolu.lnk")).unwrap();
+        let refused = create(&deep.join("dolu.lnk"), &target).err().is_some_and(|e| is_access_denied(&e));
+        let names: Vec<_> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.file_name().len()).collect();
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert_eq!(edge, [true, true]);
+        assert!(made && item_made, "made {made}, for an item {item_made}");
+        assert_eq!(edited.unwrap().comment, "deneme");
+        assert!(read.unwrap().target.ends_with("hedef.txt"));
+        assert!(filtered.is_some());
+        assert!(refused);
+        // (the two of the edge and the deep folder: nothing under a cut name beside them)
+        assert_eq!(names.len(), 3, "{names:?}");
     }
 }

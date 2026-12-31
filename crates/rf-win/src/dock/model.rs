@@ -241,6 +241,11 @@ fn pin_matches_with(pin: &PinnedApp, group: &str, tasks: &[Task], is_mozilla: im
     {
         return true;
     }
+    // Firefox gives its private windows an id of their own, so that Windows' taskbar keeps them beside the browser's. By the shared
+    // program they went to the Firefox pin, and closing that pin's windows closed both kinds. Only the private id itself matches them.
+    if is_private_browsing(group) || pin.aumid.as_deref().is_some_and(is_private_browsing) {
+        return false;
+    }
     // A browser's installed site (a Chrome, Edge or Brave web app) is an app of its own, run by the browser's program: its windows are
     // not the browser's, and the browser's windows are not its. Only its own id matches it (issue 150: a web app's window went to the
     // browser's pin, and a closed web app's pin took the browser's windows).
@@ -292,6 +297,12 @@ fn pin_matches_with(pin: &PinnedApp, group: &str, tasks: &[Task], is_mozilla: im
 /// taskbar tab id with `:taskbartab` in it.
 pub fn is_web_app(aumid: &str) -> bool {
     aumid.contains("._crx_") || aumid.contains(":taskbartab")
+}
+
+/// Whether an AppUserModelID (either case) is that of a Firefox-based browser's private windows: the browser's own id with
+/// `;PrivateBrowsingAUMID` after it.
+fn is_private_browsing(aumid: &str) -> bool {
+    aumid.to_ascii_lowercase().ends_with(";privatebrowsingaumid")
 }
 
 /// Whether the text is a UUID in its plain hyphenated form.
@@ -524,8 +535,13 @@ fn apps_folder_knows(id: &str) -> bool {
 fn merge_with(pins: &[PinnedApp], groups: Vec<(String, Vec<Task>)>, foreground: isize, has_icon: impl Fn(&Path) -> bool, knows_id: &dyn Fn(&str) -> bool) -> Vec<DockItem> {
     let mut groups: Vec<Option<(String, Vec<Task>)>> = groups.into_iter().filter(|(_, t)| !t.is_empty()).map(Some).collect();
     let mut items = Vec::new();
-    for pin in pins {
-        let hit = groups.iter().position(|g| g.as_ref().is_some_and(|(k, t)| pin_matches(pin, k, t)));
+    // The group with a pin's own id is that pin's: another pin of the same program must not take it first (issue 7732).
+    let own: Vec<Option<usize>> = pins.iter().map(|p| groups.iter().position(|g| g.as_ref().is_some_and(|(k, _)| p.aumid.as_ref() == Some(k)))).collect();
+    for (n, pin) in pins.iter().enumerate() {
+        let hit = own[n].filter(|&i| groups[i].is_some()).or_else(|| {
+            let free = |i: usize| !own[n + 1..].contains(&Some(i));
+            groups.iter().enumerate().position(|(i, g)| free(i) && g.as_ref().is_some_and(|(k, t)| pin_matches(pin, k, t)))
+        });
         let (key, windows, active, running_icon) = match hit {
             Some(i) => {
                 let (k, t) = groups[i].take().unwrap_or_default();
@@ -1023,6 +1039,16 @@ mod tests {
     }
 
     #[test]
+    fn a_window_goes_to_the_pin_with_its_id_before_another_pin_of_the_same_program() {
+        const SUITE: &str = r"C:\a\suite.exe";
+        let pins = vec![pin("Draw", Some(SUITE), None), pin("Steel", Some(SUITE), Some("Suite.Steel"))];
+        let steel = || group(vec![task(1, SUITE, Some("Suite.Steel"))]);
+        let windows = |groups| apps(&merge(&pins, groups, 0)).iter().map(|a| a.windows.clone()).collect::<Vec<_>>();
+        assert_eq!(windows(vec![steel()]), vec![vec![], vec![1]]);
+        assert_eq!(windows(vec![steel(), group(vec![task(2, SUITE, Some("Suite.Draw"))])]), vec![vec![2], vec![1]]);
+    }
+
+    #[test]
     fn a_pin_matches_by_app_id_then_by_program() {
         let t = |exe: &str, id: Option<&str>| vec![task(1, exe, id)];
         let p = pin("X", Some(r"C:\x\x.exe"), Some("Vendor.X"));
@@ -1131,6 +1157,29 @@ mod tests {
         let items = merge(&[site, browser], vec![group(vec![tab])], 0);
         assert!(matches!(&items[0], DockItem::App(a) if a.windows.is_empty()));
         assert!(matches!(&items[1], DockItem::App(a) if a.windows == vec![2]));
+    }
+
+    #[test]
+    fn firefox_private_windows_stand_beside_the_browsers_pin() {
+        const FIREFOX: &str = r"C:\Program Files\Mozilla Firefox\firefox.exe";
+        const PRIVATE: &str = "308046B0AF4A39CB;PrivateBrowsingAUMID";
+        let normal = task(1, FIREFOX, Some("308046B0AF4A39CB"));
+        let private = task(2, FIREFOX, Some(PRIVATE));
+        // a pin with the browser's id, and one that knows the program only
+        for id in [Some("308046B0AF4A39CB"), None] {
+            let browser = pin("Firefox", Some(FIREFOX), id);
+            let items = merge(&[browser], vec![group(vec![normal.clone()]), group(vec![private.clone()])], 0);
+            let apps: Vec<_> = items.iter().filter_map(|i| if let DockItem::App(a) = i { Some(a.windows.clone()) } else { None }).collect();
+            assert_eq!(apps, vec![vec![1], vec![2]], "pin id {id:?}");
+        }
+        // a pin of the private window takes the private window, not the browser's
+        let own = pin("Private Browsing", Some(FIREFOX), Some(PRIVATE));
+        assert!(pin_matches(&own, &private.group(), &[private.clone()]));
+        assert!(!pin_matches(&own, &normal.group(), &[normal]));
+        // the Store edition: one publisher and one program for both
+        let store = "Mozilla.Firefox_n80bbvh6b1yt2!App";
+        let store_private = task(3, FIREFOX, Some("Mozilla.Firefox_n80bbvh6b1yt2!App;PrivateBrowsingAUMID"));
+        assert!(!pin_matches(&pin("Firefox", Some(FIREFOX), Some(store)), &store_private.group(), &[store_private]));
     }
 
     const WATERFOX: &str = r"C:\Program Files\Waterfox\waterfox.exe";

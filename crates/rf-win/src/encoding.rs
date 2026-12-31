@@ -17,7 +17,7 @@ pub fn legacy_ansi_codepage() -> u32 {
     })
 }
 
-fn decode(raw: &[u8], cp: u32) -> Option<String> {
+pub(crate) fn decode(raw: &[u8], cp: u32) -> Option<String> {
     if raw.is_empty() {
         return Some(String::new());
     }

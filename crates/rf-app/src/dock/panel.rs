@@ -588,11 +588,12 @@ fn toggle(id: PanelId, mon: MonId, cx: &mut App) {
         return;
     }
     // A panel that has grown out of its island: the island's row stays, so a button of the row can be pressed while it is open. The
-    // open panel shrinks into the island and the pressed one grows out of it when the first has gone (`grow_panels` says why it is not
-    // one glass going from panel to panel). A panel that is leaving is still the growth's (it is no longer `open`).
+    // open panel's glass becomes the pressed one's (`grow_panels`), or where it cannot, it shrinks into the island and the pressed one
+    // grows out of it when the first has gone. A panel that is leaving is still the growth's (it is no longer `open`).
     let state = grow_panels::PressState {
         open,
         open_grown: open.is_some_and(|o| grow_host::active_for(o, cx)),
+        glides: open.is_some_and(|o| grow_host::can_glide(o, id, cx)),
         leaving: grow_host::current_id(cx).filter(|g| Some(*g) != open),
         waiting,
     };
@@ -740,6 +741,11 @@ fn open_panel(id: PanelId, cx: &mut App) {
     };
     // pressed again while the panel shrinks back into its island: the motion turns round and the panel keeps what it shows
     let reversal = grow_cfg.is_some() && grow_host::is_closing(id, cx);
+    // another panel stands grown out of the same island: this one takes its glass over, and it stays until this one has drawn
+    let gliding = grow_cfg.is_some() && other.is_some_and(|o| grow_host::can_glide(o, id, cx));
+    if gliding {
+        grow_host::leave_standing(cx);
+    }
     let grown = grow_cfg.and_then(|cfg| grow_host::prepare(grow_host::Prep { id, cfg, side, island_glass: glass, panel: panel_rect, hwnd, island: island.clone(), dark, scale }, cx));
     // (the setting was switched off while this panel was still shrinking: the growth is over, the window opens as an ordinary one)
     if grow_cfg.is_none() && grow_host::active_for(id, cx) {
@@ -749,7 +755,14 @@ fn open_panel(id: PanelId, cx: &mut App) {
     let content = content_of(id, grown, panel_rect, side);
     // another panel is open: it goes at once (no easing: this one takes its place)
     if let Some(o) = other {
-        put_away_now(o, cx);
+        if gliding && grown.is_some() {
+            stop_being_open(o, cx);
+        } else {
+            if gliding {
+                grow_host::take_back(cx);
+            }
+            put_away_now(o, cx);
+        }
     }
     let front = rf_win::dock::foreground_root();
     let front_is_island = host::is_island_window(front, cx);
@@ -816,6 +829,10 @@ fn open_panel(id: PanelId, cx: &mut App) {
         }
         // (the quiet kind: no tap of the Alt key into the window that is in front; the click that opened the panel was ours)
         rf_win::window::bring_to_front_quietly(hwnd);
+        if is_grown && let Some(left) = cx.update(|cx| grow_host::left_window(cx)) {
+            // the panel whose place this one takes stays in front until its content has faded
+            rf_win::dock::island::raise(left);
+        }
         if is_grown && let Some(island) = cx.update(|cx| grow_host::island_to_raise(cx)) {
             // the island's window goes back above the panel's, so the logo is drawn over the grown glass and takes its clicks
             rf_win::dock::island::raise(island);
@@ -1213,6 +1230,28 @@ pub fn close(cause: CloseCause, cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// The panel `id` is not the open one any more, but its window stays under the panel that takes its place until that one has drawn
+/// (`grow_host::let_go` hides it then).
+fn stop_being_open(id: PanelId, cx: &mut App) {
+    let Some(hooks) = panel(cx).and_then(|p| p.slot(id)).map(|s| s.hooks.clone()) else { return };
+    let p = cx.global_mut::<PanelHost>();
+    p.open = None;
+    p.watcher = None;
+    p.typed.clear();
+    // (an earlier close of it whose task still waits must not hide the window now)
+    p.close_seqs.bump(id);
+    hooks.on_close(cx);
+}
+
+/// Its content has faded over the panel that took its place: this one's window goes. Hidden outside this update: the window's own
+/// messages come at once and gpui refuses them while the app is borrowed (its error log, 2026-12-30).
+pub(super) fn hide_left_behind(id: PanelId, cx: &mut App) {
+    let Some(slot) = panel(cx).and_then(|p| p.slot(id)) else { return };
+    let (hwnd, hooks) = (slot.hwnd, slot.hooks.clone());
+    cx.spawn(async move |_| geo::hide(hwnd)).detach();
+    hooks.on_hidden(cx);
 }
 
 /// A panel goes at once: its view is told, its window hidden, nothing eased (another panel is taking its place).

@@ -101,6 +101,30 @@ pub fn parse_asset(file_name: &str, stem: &str, ext: &str, base_px: u32) -> Opti
     Some(AssetVariant { px, unplated })
 }
 
+/// A package's logo files among the `names` in its folder, for a taskbar in the light theme (`light`) or the dark one. A package can
+/// have a second set of transparent files, `altform-lightunplated`, for the light theme: on a light Dock the ordinary ones of some
+/// apps are white on white. In the light theme that set replaces the ordinary one; a package without it keeps the ordinary one.
+pub fn logo_files(names: impl IntoIterator<Item = String>, stem: &str, ext: &str, base_px: u32, light: bool) -> Vec<(String, AssetVariant)> {
+    const LIGHT: &str = "altform-lightunplated";
+    let (mut files, mut for_light) = (Vec::new(), Vec::new());
+    for name in names {
+        let lower = name.to_ascii_lowercase();
+        if let Some(v) = parse_asset(&name, stem, ext, base_px) {
+            files.push((name, v));
+        } else if light
+            && lower.contains(LIGHT)
+            && let Some(v) = parse_asset(&lower.replace(LIGHT, "altform-unplated"), stem, ext, base_px)
+        {
+            for_light.push((name, v));
+        }
+    }
+    if !for_light.is_empty() {
+        files.retain(|(_, v)| !v.unplated);
+        files.extend(for_light);
+    }
+    files
+}
+
 /// How many px the unplated files of a package must reach for the dock to take the unplated form: what a package made for the
 /// taskbar ships (256) is far above it, and it covers every size the dock draws at 200 % with the default dock size. A fixed number,
 /// not the size needed now, so that the form (a glyph on a transparent ground, or the coloured plate) does not change when the dock's
@@ -155,6 +179,17 @@ pub fn manifest_logo(xml: &str, app_id: &str) -> Option<ManifestLogo> {
     [("Square44x44Logo", 44), ("Square30x30Logo", 30), ("Square150x150Logo", 150)]
         .into_iter()
         .find_map(|(attr, base_px)| visual.attribute(attr).filter(|v| !v.trim().is_empty()).map(|v| ManifestLogo { relative: v.trim().to_string(), base_px }))
+}
+
+/// Whether application `app_id` of an `AppxManifest.xml` can be started as administrator: a desktop program in a package can, an app
+/// that lives in Windows' app container (Calculator, the Store) cannot, and Windows answers the ask with "This file does not have an
+/// app associated with it" (issue 8108). `None` when the manifest does not list the app.
+pub fn manifest_elevates(xml: &str, app_id: &str) -> Option<bool> {
+    let doc = roxmltree::Document::parse_with_options(xml, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).ok()?;
+    let app = doc.descendants().find(|n| n.is_element() && n.tag_name().name() == "Application" && n.attribute("Id").is_some_and(|id| id.eq_ignore_ascii_case(app_id)))?;
+    // (`TrustLevel` and `RuntimeBehavior` are in a namespace of their own, the newer way to say the same)
+    let says = |name: &str, value: &str| app.attributes().any(|a| a.name() == name && a.value().eq_ignore_ascii_case(value));
+    Some(says("EntryPoint", "Windows.FullTrustApplication") || says("TrustLevel", "mediumIL"))
 }
 
 /// A manifest's logo path split into its folder, its name without extension and its extension (`Assets\Square44x44Logo.png`).
@@ -295,6 +330,29 @@ mod tests {
         assert_eq!(parse_asset("Square150x150Logo.scale-200.png", "Square150x150Logo", "png", 150), v(300, false));
     }
 
+    #[test]
+    fn the_light_theme_takes_the_logo_files_made_for_it() {
+        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let pick = |list: &[&str], light: bool| {
+            let files = logo_files(names(list), "StoreAppList", "png", 44, light);
+            let variants: Vec<AssetVariant> = files.iter().map(|(_, v)| v.clone()).collect();
+            files[choose_asset(&variants, 69).unwrap()].0.clone()
+        };
+        let both = [
+            "StoreAppList.scale-200.png",
+            "StoreAppList.targetsize-256_altform-unplated.png",
+            "StoreAppList.targetsize-256_altform-lightunplated.png",
+            "StoreAppList.targetsize-256_altform-lightunplated_contrast-white.png",
+        ];
+        assert_eq!(pick(&both, false), both[1]);
+        assert_eq!(pick(&both, true), both[2]);
+        assert_eq!(pick(&["STOREAPPLIST.ALTFORM-LIGHTUNPLATED_TARGETSIZE-256.PNG", both[1]], true), "STOREAPPLIST.ALTFORM-LIGHTUNPLATED_TARGETSIZE-256.PNG");
+        assert_eq!(pick(&both[..2], true), both[1], "a package without files for the light theme keeps its ordinary ones");
+        assert_eq!(pick(&[both[0], both[2]], false), both[0], "the dark theme never takes a file made for the light one");
+        let small = ["StoreAppList.scale-400.png", both[1], "StoreAppList.targetsize-24_altform-lightunplated.png"];
+        assert_eq!(pick(&small, true), small[0], "too small a light file gives way to the logo on its plate, not to the white one");
+    }
+
     fn av(px: u32, unplated: bool) -> AssetVariant {
         AssetVariant { px, unplated }
     }
@@ -356,6 +414,17 @@ mod tests {
     </Application>
   </Applications>
 </Package>"#;
+
+    #[test]
+    fn only_desktop_programs_in_a_package_can_run_as_administrator() {
+        assert_eq!(manifest_elevates(MANIFEST, "app"), Some(true), "Notepad is one");
+        let store = r#"<Package xmlns:uap10="u"><Applications><Application Id="App" EntryPoint="Calculator.App"/><Application Id="New" uap10:TrustLevel="mediumIL"/><Application Id="Box" uap10:TrustLevel="appContainer"/></Applications></Package>"#;
+        assert_eq!(manifest_elevates(store, "App"), Some(false), "Calculator");
+        assert_eq!(manifest_elevates(store, "New"), Some(true));
+        assert_eq!(manifest_elevates(store, "Box"), Some(false));
+        assert_eq!(manifest_elevates(store, "Missing"), None);
+        assert_eq!(manifest_elevates("not xml at all <", "App"), None);
+    }
 
     #[test]
     fn the_manifest_names_the_logo_of_the_application_asked_for() {

@@ -47,19 +47,20 @@ pub fn changes(baseline: &Table, mine: &Table) -> Vec<Change> {
     out
 }
 
-fn diff(base: &Table, mine: &Table, path: &mut Vec<String>, out: &mut Vec<Change>) {
+fn diff<'a>(base: &'a Table, mine: &'a Table, path: &mut Vec<&'a str>, out: &mut Vec<Change>) {
+    let owned = |path: &[&str]| path.iter().map(|k| (*k).to_owned()).collect();
     for (k, v) in mine {
-        path.push(k.clone());
+        path.push(k);
         match (base.get(k), v) {
             (Some(Value::Table(b)), Value::Table(m)) => diff(b, m, path, out),
             (Some(b), m) if b == m => {}
-            _ => out.push(Change { path: path.clone(), value: Some(v.clone()) }),
+            _ => out.push(Change { path: owned(path), value: Some(v.clone()) }),
         }
         path.pop();
     }
     for k in base.keys().filter(|k| !mine.contains_key(*k)) {
-        path.push(k.clone());
-        out.push(Change { path: path.clone(), value: None });
+        path.push(k);
+        out.push(Change { path: owned(path), value: None });
         path.pop();
     }
 }
@@ -72,29 +73,29 @@ pub fn apply(mut file: Table, changes: &[Change]) -> Table {
     file
 }
 
-fn set(table: &mut Table, path: &[String], value: Option<Value>) {
-    let Some((first, rest)) = path.split_first() else { return };
+fn set(table: &mut Table, path: &[String], value: Option<Value>) -> bool {
+    let Some((first, rest)) = path.split_first() else { return false };
     if rest.is_empty() {
-        match value {
+        return match value {
+            Some(v) if table.get(first) == Some(&v) => false,
             Some(v) => {
                 table.insert(first.clone(), v);
+                true
             }
-            None => {
-                table.remove(first);
-            }
-        }
-        return;
+            None => table.remove(first).is_some(),
+        };
     }
     // (a file whose shape differs from ours here, a value where we have a table: ours replaces it)
     match table.get_mut(first) {
         Some(Value::Table(t)) => set(t, rest, value),
         _ => {
             if value.is_none() {
-                return;
+                return false;
             }
             let mut t = Table::new();
             set(&mut t, rest, value);
             table.insert(first.clone(), Value::Table(t));
+            true
         }
     }
 }
@@ -123,7 +124,10 @@ pub enum Plan {
 
 /// The whole decision. `baseline` and `mine` as in [`changes`].
 pub fn plan(baseline: &Table, mine: &Table, file: FileState) -> Plan {
-    let ch = changes(baseline, mine);
+    plan_changes(mine, changes(baseline, mine), file)
+}
+
+fn plan_changes(mine: &Table, ch: Vec<Change>, file: FileState) -> Plan {
     if ch.is_empty() {
         return Plan::Nothing;
     }
@@ -131,10 +135,13 @@ pub fn plan(baseline: &Table, mine: &Table, file: FileState) -> Plan {
         FileState::Missing => Plan::Write(mine.clone()),
         FileState::Broken => Plan::ReplaceBroken(mine.clone()),
         FileState::Unreadable => Plan::Nothing,
-        FileState::Table(t) => {
-            let merged = apply(t.clone(), &ch);
-            // the other writer already put the same values there: no write
-            if merged == t { Plan::Nothing } else { Plan::Write(merged) }
+        FileState::Table(mut t) => {
+            // Each key occurs once. If another writer already made every change, leave the file alone.
+            let mut changed = false;
+            for c in ch {
+                changed |= set(&mut t, &c.path, c.value);
+            }
+            if changed { Plan::Write(t) } else { Plan::Nothing }
         }
     }
 }
@@ -196,8 +203,12 @@ fn resolved_path(path: &Path) -> std::path::PathBuf {
 
 /// Saves `mine` into the file at `path` by the rule above. Under a lock that all processes of the session share.
 pub fn save_with(path: &Path, baseline: &Table, mine: &Table) -> Saved {
+    save_changes(path, mine, changes(baseline, mine))
+}
+
+fn save_changes(path: &Path, mine: &Table, ch: Vec<Change>) -> Saved {
     // cheap exit before any file work: nothing changed
-    if changes(baseline, mine).is_empty() {
+    if ch.is_empty() {
         return Saved::Nothing;
     }
     let resolved = resolved_path(path);
@@ -205,7 +216,7 @@ pub fn save_with(path: &Path, baseline: &Table, mine: &Table) -> Saved {
     let _lock = FileLock::acquire(path);
     let state = read_state(path);
     let unreadable = matches!(state, FileState::Unreadable);
-    let (table, replaced) = match plan(baseline, mine, state) {
+    let (table, replaced) = match plan_changes(mine, ch, state) {
         Plan::Nothing => return if unreadable { Saved::Unreadable } else { Saved::Nothing },
         Plan::Write(t) => (t, false),
         Plan::ReplaceBroken(t) => (t, true),
@@ -251,8 +262,19 @@ pub fn follow(cell: &BaselineCell, file: Table) {
 /// [`save_with`] against the baseline in `cell` (`default_base` stands in when none was taken yet), and the baseline moves to what was
 /// saved when the save went through (or needed no write); a save that did not happen keeps it, so the next one carries the same changes.
 pub fn save_tracked(cell: &BaselineCell, path: &Path, mine: Table, default_base: impl FnOnce() -> Table) -> Saved {
-    let baseline = cell.lock().clone().unwrap_or_else(default_base);
-    let saved = save_with(path, &baseline, &mine);
+    // Borrow the baseline for the comparison only. A slow file must not hold up a reload.
+    let ch = {
+        let baseline = cell.lock();
+        match baseline.as_ref() {
+            Some(base) if base == &mine => return Saved::Nothing,
+            Some(base) => changes(base, &mine),
+            None => {
+                drop(baseline);
+                changes(&default_base(), &mine)
+            }
+        }
+    };
+    let saved = save_changes(path, &mine, ch);
     match saved {
         Saved::Wrote | Saved::ReplacedBroken | Saved::Nothing => *cell.lock() = Some(mine),
         Saved::Unreadable | Saved::Failed => {}
@@ -489,6 +511,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d.join("settings.toml")
+    }
+
+    #[test]
+    fn saving_once_removes_repeated_undo_values_and_keeps_the_other_writers_keys() {
+        let p = scratch("recent");
+        let text = r#"settings_recent = [
+            ["show_hidden", "show_hidden = true", 5],
+            ["other", "", 4],
+            ["show_hidden", "show_hidden = true", 3],
+            ["third", "", 2],
+            ["dock_scroll_volume", "dock_scroll_volume = true\ndock_scroll_volume_overall = false", 1],
+        ]
+        future = 42
+        "#;
+        std::fs::write(&p, text).unwrap();
+        let mut s = crate::Settings::parse_lenient(text).unwrap();
+        let cell = BaselineCell::new(Some(Table::try_from(&s).unwrap()));
+        assert_eq!(s.settings_recent.len(), 5);
+        assert_eq!(s.save_table().unwrap()["settings_recent"].as_array().unwrap().len(), 4);
+        s.migrate();
+        let mine = s.save_table().unwrap();
+        assert_eq!(save_tracked(&cell, &p, mine.clone(), Table::new), Saved::Wrote);
+        let saved = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(table(&saved)["future"].as_integer(), Some(42));
+        let recent = crate::Settings::parse_lenient(&saved).unwrap().settings_recent;
+        assert_eq!(recent.len(), 4);
+        assert_eq!(recent[0].2, 5);
+        assert_eq!(recent[1].0, "other");
+        assert_eq!(recent[2].0, "third");
+        assert_eq!(recent[3].1, "dock_scroll_volume = true\ndock_scroll_volume_overall = false");
+        std::fs::write(&p, "# another writer\nfuture = 43\n").unwrap();
+        assert_eq!(save_tracked(&cell, &p, mine, Table::new), Saved::Nothing);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "# another writer\nfuture = 43\n");
+        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_bad_history_does_not_hide_a_valid_setting() {
+        let s = crate::Settings::parse_migrated("settings_recent = [[\"field\", 1]]\nsettings_page = 'appearance'").unwrap();
+        assert!(s.settings_recent.is_empty());
+        assert_eq!(s.settings_page, "appearance");
+        assert!(!s.save_table().unwrap().contains_key("settings_recent"));
+    }
+
+    #[test]
+    fn another_writer_can_finish_some_or_all_of_a_nested_change() {
+        let base = table("[keys]\na = 1\nb = 2\nc = 3\n");
+        let mine = table("[keys]\na = 4\nb = 5\n");
+        let done = table("[keys]\na = 4\nb = 5\nfuture = 9\n");
+        assert_eq!(plan(&base, &mine, FileState::Table(done.clone())), Plan::Nothing);
+        let partial = table("[keys]\na = 4\nb = 2\nfuture = 9\n");
+        assert_eq!(plan(&base, &mine, FileState::Table(partial)), Plan::Write(done));
+        assert_eq!(plan(&base, &table("[keys]\n"), FileState::Table(table("keys = 7\n"))), Plan::Nothing);
+    }
+
+    #[test]
+    fn the_twenty_newest_distinct_changes_fit_even_with_repeated_values() {
+        let mut s = crate::Settings::default();
+        s.settings_recent = (0..25).flat_map(|n| {
+            let record = (format!("field{n}"), "unparsed old text".to_string(), 25 - n);
+            [record.clone(), record]
+        }).collect();
+        s.migrate();
+        assert_eq!(s.settings_recent.len(), 20);
+        assert_eq!(s.settings_recent.last().unwrap().0, "field19");
+        s.migrate();
+        assert_eq!(s.settings_recent[0].1, "unparsed old text");
     }
 
     #[test]

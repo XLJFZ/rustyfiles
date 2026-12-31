@@ -78,6 +78,13 @@ jobs:
     # The "release" environment may only be used from a v* tag (and from main, for the signing test), and only the repository's
     # owner can create a v* tag (the "Release tags" ruleset). Secrets kept in the environment are out of reach of any other run.
     environment: release
+    permissions:
+      # (a job's own list replaces the one at the top, so those two are repeated)
+      contents: write
+      actions: read
+      # for "Attest" below: the proof is signed as this workflow run and stored in this repository
+      id-token: write
+      attestations: write
     env:
       # Code signing through SignPath Foundation (see .signpath/ and the README's "Code signing policy"). It runs when the secret
       # SIGNPATH_API_TOKEN and the repository variable SIGNPATH_POLICY (the signing policy: release-signing) are both set; without
@@ -236,6 +243,22 @@ jobs:
             $s = Get-AuthenticodeSignature $f
             if (-not $s.SignerCertificate) { throw "$f is not signed: $($s.Status)" }
           }
+      # Records that this run built these files (issue 5866): gh attestation verify <file> --repo gelenmedya/rustyfiles
+      # After the signing, which changes the files, and before anything is public: if it fails, nothing is published.
+      - name: Attest
+        # v4.2.2, pinned to its commit
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          # (the packages by version: "vpk download" put the previous release's here too, and this run did not build those)
+          subject-path: |
+            Releases/rustyfiles-win-Setup.exe
+            Releases/rustyfiles-win-Portable.zip
+            Releases/rustyfiles-${{ steps.v.outputs.version }}-full.nupkg
+            Releases/rustyfiles-${{ steps.v.outputs.version }}-delta.nupkg
+            Releases-arm64/rustyfiles-win-arm64-Setup.exe
+            Releases-arm64/rustyfiles-win-arm64-Portable.zip
+            Releases-arm64/rustyfiles-${{ steps.v.outputs.version }}-win-arm64-full.nupkg
+            Releases-arm64/rustyfiles-${{ steps.v.outputs.version }}-win-arm64-delta.nupkg
       - name: Publish
         if: steps.v.outputs.pre != 'true'
         run: vpk upload github --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} --publish --releaseName "rustyfiles ${{ steps.v.outputs.version }}" --tag ${{ github.ref_name }}
@@ -315,6 +338,13 @@ jobs:
     needs: [release, linux]
     if: ${{ !cancelled() && needs.release.result == 'success' }}
     runs-on: ubuntu-latest
+    permissions:
+      # (a job's own list replaces the one at the top, so those two are repeated)
+      contents: write
+      actions: read
+      # for "Attest" below, as in the release job
+      id-token: write
+      attestations: write
     steps:
       - name: Packages
         # v8.0.2, pinned to its commit
@@ -323,6 +353,11 @@ jobs:
           pattern: linux-*
           merge-multiple: true
           path: dist
+      - name: Attest
+        # as in the release job (issue 5866)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: dist/*
       - name: Upload
         env:
           GH_TOKEN: ${{ github.token }}

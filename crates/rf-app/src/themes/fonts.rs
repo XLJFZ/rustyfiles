@@ -68,6 +68,8 @@ fn register(cx: &mut App, family: &str, faces: Vec<Cow<'static, [u8]>>) -> Optio
     if let Some(name) = match_family(family, before.clone()) {
         return Some(name);
     }
+    #[cfg(windows)]
+    rf_win::text_mask::add_fonts(faces.iter().map(|f| f.as_ref()));
     if let Err(e) = cx.text_system().add_fonts(faces) {
         log::warn!("theme: cannot register {family:?}: {e:#}");
     }

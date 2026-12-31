@@ -414,8 +414,7 @@ impl CalView {
         let (prev_ok, next_ok) = (self.model.can_step(-1), self.model.can_step(1));
         let (prev_focus, title_focus, next_focus) = (self.stop("cal-prev", 0, cx), self.stop("cal-title", 0, cx), self.stop("cal-next", 0, cx));
         let (hover, pressed, ring) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla(), look.accent);
-        let title = div()
-            .id("cal-title")
+        let title = rf_ui::a11y::button(div().id("cal-title"), t!("Bugüne dön"))
             .flex_1()
             .min_w_0()
             .h(px(NAV_H - 4.0))
@@ -503,8 +502,7 @@ impl CalView {
                 let idx = r * 7 + c;
                 let is_hot = self.hot_day == Some(idx);
                 line = line.child(
-                    div()
-                        .id(("cal-day", r * 7 + c))
+                    rf_ui::a11y::option(div().id(("cal-day", r * 7 + c)), date.day.to_string(), date == self.model.chosen)
                         .flex_1()
                         .min_w_0()
                         .h(px(CELL_H))
@@ -615,8 +613,7 @@ impl CalView {
         let focus = self.stop("cal-settings", 0, cx);
         let (hover, pressed, ring) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla(), look.accent);
         let secondary = look.pal.text_secondary().hsla();
-        h_flex()
-            .id("cal-settings")
+        rf_ui::a11y::link(h_flex().id("cal-settings"), t!("Tarih ve saat ayarları"))
             .h(px(LINK_H))
             .flex_shrink_0()
             .px(px(10.))

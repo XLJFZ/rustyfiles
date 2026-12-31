@@ -64,14 +64,16 @@ pub fn info(path: &Path) -> Option<PeInfo> {
 }
 
 fn version_strings(path: &Path, out: &mut PeInfo) {
-    let name = HSTRING::from(path.as_os_str());
+    // (the `\\?\` form: past 260 characters a plain path is not found, and the version, product and company stayed empty)
+    let long = crate::wide::long_path(path);
+    let name = PCWSTR(long.as_ptr());
     unsafe {
-        let size = GetFileVersionInfoSizeW(&name, None);
+        let size = GetFileVersionInfoSizeW(name, None);
         if size == 0 {
             return;
         }
         let mut buf = vec![0u8; size as usize];
-        if GetFileVersionInfoW(&name, None, size, buf.as_mut_ptr().cast()).is_err() {
+        if GetFileVersionInfoW(name, None, size, buf.as_mut_ptr().cast()).is_err() {
             return;
         }
         let query = |sub: &str| -> Option<(*const u8, u32)> {
@@ -157,5 +159,19 @@ mod tests {
         h[0x3c] = 0x80;
         h[0x80..0x86].copy_from_slice(b"PE\0\0\x64\x86");
         assert_eq!(super::machine(&h), Some(0x8664));
+    }
+
+    #[test]
+    fn reads_the_version_of_a_program_past_260_characters() {
+        let base = std::env::temp_dir().join(format!("rf-pe-long-{}", std::process::id()));
+        let deep = base.join("a".repeat(120)).join("b".repeat(120));
+        std::fs::create_dir_all(&deep).unwrap();
+        let p = deep.join("n.exe");
+        std::fs::copy(r"C:\Windows\System32\notepad.exe", &p).unwrap();
+        let i = super::info(&p);
+        let _ = std::fs::remove_dir_all(&base);
+        let i = i.expect("notepad is a PE image");
+        assert!(i.version.is_some(), "{i:?}");
+        assert!(i.company.as_deref().unwrap_or("").contains("Microsoft"), "{i:?}");
     }
 }

@@ -6,15 +6,15 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HMODULE, HWND, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE, HMODULE, HWND, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW};
-use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT};
-use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcessId};
+use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT};
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcessId, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ASFW_ANY, DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostQuitMessage, QS_ALLINPUT,
-    TranslateMessage, WM_QUIT,
+    TranslateMessage, WM_PAINT, WM_QUIT,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -22,6 +22,13 @@ use crate::proto::{Request, Response};
 
 /// How long rustyfiles may take to pick up the request (a cold start is well under a second).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// A client that is gone again this soon after it connected, without an answer, was not the picker (see [`converse`]).
+const LEFT_AT_ONCE: Duration = Duration::from_secs(1);
+
+/// How long the picker may still take after such a client: Windows' own dialog must not be held back for the whole [`CONNECT_TIMEOUT`]
+/// when it was rustyfiles after all, and broke off.
+const AFTER_ONE_LEFT: Duration = Duration::from_secs(5);
 
 /// The folder this DLL was loaded from (rustyfiles.exe sits next to it).
 fn own_dir() -> Option<PathBuf> {
@@ -66,6 +73,7 @@ fn pump_until(event: HANDLE, timeout: Option<Duration>) -> bool {
         }
         if r.0 == WAIT_OBJECT_0.0 + 1 {
             let mut msg = MSG::default();
+            let mut last_paint = None;
             unsafe {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_QUIT {
@@ -75,6 +83,18 @@ fn pump_until(event: HANDLE, timeout: Option<Duration>) -> bool {
                     }
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
+                    // In Concat, winit asks for another paint until Show returns. The queue
+                    // may never empty, so check the pipe and the deadline here. Give the
+                    // same window a short break between paints to avoid spinning a CPU core.
+                    let paint = (msg.message == WM_PAINT).then_some(msg.hwnd);
+                    let repeated = paint.is_some() && paint == last_paint;
+                    last_paint = paint;
+                    if WaitForSingleObject(event, u32::from(repeated)) == WAIT_OBJECT_0 {
+                        return true;
+                    }
+                    if timeout.is_some_and(|limit| start.elapsed() >= limit) {
+                        return false;
+                    }
                 }
             }
             continue;
@@ -182,6 +202,97 @@ fn store_package_exe(img: &std::path::Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+    use std::time::Duration;
+
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
+    use windows::Win32::System::Pipes::{CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT};
+    use windows::Win32::System::Threading::CreateEventW;
+
+    use crate::proto::{Request, Response};
+
+    #[test]
+    fn the_picker_can_answer_while_the_app_still_has_messages() {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::System::Threading::SetEvent;
+        use windows::Win32::UI::WindowsAndMessaging::{KillTimer, MSG, PM_REMOVE, PeekMessageW, PostMessageW, SetTimer, WM_APP};
+
+        thread_local! {
+            static DONE: super::Handle = super::Handle(unsafe { CreateEventW(None, true, false, None) }.unwrap());
+        }
+
+        // The app asks for another turn just as the I/O completes.
+        unsafe extern "system" fn ready(_: HWND, _: u32, id: usize, _: u32) {
+            unsafe {
+                let _ = KillTimer(None, id);
+                let _ = PostMessageW(None, WM_APP, WPARAM(0), LPARAM(0));
+                let _ = DONE.with(|event| SetEvent(event.0));
+            }
+        }
+
+        assert_ne!(unsafe { SetTimer(None, 0, 10, Some(ready)) }, 0);
+        assert!(DONE.with(|event| super::pump_until(event.0, Some(Duration::from_secs(2)))));
+        let pending = unsafe { PeekMessageW(&mut MSG::default(), None, WM_APP, WM_APP, PM_REMOVE) };
+        assert!(pending.as_bool(), "The app should still have its next message");
+    }
+
+    /// The dialog's end of a pipe of the test's own, as `pick` makes it.
+    fn pipe(name: &str) -> (super::Handle, super::Handle) {
+        let mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+        let open = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE;
+        let pipe = unsafe { CreateNamedPipeW(&windows::core::HSTRING::from(name), open, mode, 1, 64 << 10, 64 << 10, 0, None) };
+        assert!(!pipe.is_invalid());
+        (super::Handle(pipe), super::Handle(unsafe { CreateEventW(None, true, false, None) }.unwrap()))
+    }
+
+    /// The picker's end: takes the request and answers with one file. The pipe can be busy for a moment, with the client before it.
+    fn answer(name: &str) {
+        let mut f = (0..200)
+            .find_map(|_| {
+                std::fs::OpenOptions::new().read(true).write(true).open(name).map_err(|_| std::thread::sleep(Duration::from_millis(10))).ok()
+            })
+            .expect("the pipe takes the picker");
+        let _: Request = crate::proto::read_msg(&mut f).unwrap();
+        crate::proto::write_msg(&mut f, &Response { ok: true, paths: vec![r"C:\a.txt".into()], filter_index: 1, windows: false }).unwrap();
+        f.flush().unwrap();
+    }
+
+    /// Issue 8092: something opened the pipe and closed it before rustyfiles came, and every app got Windows' own dialog.
+    #[test]
+    fn a_client_that_leaves_at_once_does_not_cost_the_picker() {
+        for visitors in [0, 1, 3] {
+            let name = format!(r"\\.\pipe\rustyfiles-pick-test-{}-{visitors}", std::process::id());
+            let (pipe, event) = pipe(&name);
+            let picker = std::thread::spawn({
+                let name = name.clone();
+                move || {
+                    for _ in 0..visitors {
+                        let _ = std::path::Path::new(&name).exists();
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    answer(&name);
+                }
+            });
+            let got = super::converse(pipe.0, event.0, &Request::default(), |_| true).expect("the picker's answer");
+            assert!(got.ok && got.paths.len() == 1, "{visitors} before the picker");
+            picker.join().unwrap();
+        }
+    }
+
+    /// A program that is not rustyfiles still gets no request, first or later.
+    #[test]
+    fn another_program_on_the_pipe_ends_the_wait() {
+        let name = format!(r"\\.\pipe\rustyfiles-pick-test-{}-other", std::process::id());
+        let (pipe, event) = pipe(&name);
+        let other = std::thread::spawn(move || {
+            let f = std::fs::OpenOptions::new().read(true).write(true).open(&name).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            drop(f);
+        });
+        assert!(super::converse(pipe.0, event.0, &Request::default(), |_| false).is_none());
+        other.join().unwrap();
+    }
+
     /// The same file through a junction (as Scoop's `current` folder is) is the same file; another file is not.
     /// The Store edition's program answers from its package's folder; a look-alike elsewhere does not.
     #[test]
@@ -253,45 +364,75 @@ pub fn pick(req: &Request, owner: HWND) -> Option<Response> {
             return None;
         }
 
-        let mut ov = OVERLAPPED { hEvent: event.0, ..Default::default() };
-        match ConnectNamedPipe(pipe.0, Some(&mut ov)) {
-            Ok(()) => {}
-            Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => {}
-            Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
-                if !pump_until(event.0, Some(CONNECT_TIMEOUT)) {
-                    crate::log("pick: rustyfiles didn't connect");
-                    // (the connect still holds `ov` on this stack, see `abandon`)
-                    abandon(pipe.0, &ov);
-                    return None;
-                }
-            }
-            Err(_) => return None,
-        }
         let _ = owner;
         // only rustyfiles itself may answer (a private security report: another program that connected first could hand the app a
         // forged answer)
-        match client_image(pipe.0) {
-            Some(img) if same_file(&img, &exe) || store_package_exe(&img) => {}
+        converse(pipe.0, event.0, req, |img| same_file(img, &exe) || store_package_exe(img))
+    }
+}
+
+/// Waits for rustyfiles on `pipe`, hands it the request and takes its answer. `ours`: whether a client's program is rustyfiles.
+///
+/// A client that connects and is gone at once is not the end (issue 8092): on that PC something opened the pipe 50 to 80 ms after
+/// `rustyfiles.exe --pick <pipe>` was started, and closed it again before the running rustyfiles got to it. Merely asking whether a
+/// path exists does that to a pipe, and the path stands on a command line where anything that looks at new processes finds it. The
+/// request was then written to nobody and every app got Windows' own dialog. The pipe is made free again and the picker, which is
+/// still on its way, takes it.
+fn converse(pipe: HANDLE, event: HANDLE, req: &Request, ours: impl Fn(&std::path::Path) -> bool) -> Option<Response> {
+    let mut message = Vec::new();
+    crate::proto::write_msg(&mut message, req).ok()?;
+    let mut deadline = Instant::now() + CONNECT_TIMEOUT;
+    loop {
+        if !connect(pipe, event, deadline.saturating_duration_since(Instant::now())) {
+            return None;
+        }
+        let connected = Instant::now();
+        match client_image(pipe) {
+            Some(img) if ours(&img) => {}
             other => {
                 crate::log(&format!("pick: the pipe's other end is not rustyfiles ({:?}); Windows' dialog instead", other));
                 return None;
             }
         }
-        let mut out = Vec::new();
-        crate::proto::write_msg(&mut out, req).ok()?;
-        if !io(pipe.0, event.0, &mut out, true) {
-            return None;
-        }
         let mut len = [0u8; 4];
-        if !io(pipe.0, event.0, &mut len, false) {
+        if io(pipe, event, &mut message, true) && io(pipe, event, &mut len, false) {
+            let mut body = vec![0u8; u32::from_le_bytes(len).min(16 << 20) as usize];
+            crate::log(&format!("pick: answer of {} bytes", body.len()));
+            if !io(pipe, event, &mut body, false) {
+                return None;
+            }
+            return serde_json::from_slice(&body).ok();
+        }
+        if connected.elapsed() >= LEFT_AT_ONCE {
             crate::log("pick: the answer didn't arrive (pipe closed)");
             return None;
         }
-        let mut body = vec![0u8; u32::from_le_bytes(len).min(16 << 20) as usize];
-        crate::log(&format!("pick: answer of {} bytes", body.len()));
-        if !io(pipe.0, event.0, &mut body, false) {
+        crate::log("pick: a client connected and left at once, waiting for the picker");
+        deadline = deadline.min(connected + AFTER_ONE_LEFT);
+        // (without this the pipe stays with the client that is gone, and nobody else can connect)
+        if unsafe { DisconnectNamedPipe(pipe) }.is_err() {
             return None;
         }
-        serde_json::from_slice(&body).ok()
+    }
+}
+
+/// Waits until a client has opened `pipe`, dispatching the thread's messages meanwhile. False when none came within `limit`, or the
+/// app quits.
+fn connect(pipe: HANDLE, event: HANDLE, limit: Duration) -> bool {
+    let mut ov = OVERLAPPED { hEvent: event, ..Default::default() };
+    match unsafe { ConnectNamedPipe(pipe, Some(&mut ov)) } {
+        Ok(()) => true,
+        Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => true,
+        Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+            let came = pump_until(event, Some(limit));
+            if !came {
+                crate::log("pick: rustyfiles didn't connect");
+                // (the connect still holds `ov` on this stack, see `abandon`)
+                abandon(pipe, &ov);
+            }
+            came
+        }
+        // a client that came and went before this call: `converse` finds it gone and waits for the next
+        Err(e) => e.code() == ERROR_NO_DATA.to_hresult(),
     }
 }

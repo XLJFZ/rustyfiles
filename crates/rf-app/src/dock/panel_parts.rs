@@ -43,8 +43,12 @@ pub fn round_button(id: impl Into<ElementId>, icon: L, size: f32, look: &Look, f
     let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
     let ring = look.accent;
     let glyph = if enabled { look.pal.text().hsla() } else { look.pal.text_secondary().hsla().opacity(0.4) };
-    div()
-        .id(id)
+    let base = div().id(id);
+    let base = match tip {
+        Some(tip) => rf_ui::a11y::menu_button(base, tip, enabled),
+        None => base,
+    };
+    base
         .size(px(size))
         .flex_shrink_0()
         .flex()

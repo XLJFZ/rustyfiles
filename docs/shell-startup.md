@@ -37,7 +37,8 @@ whether the program exists, whether a process with that image path runs now.
 * The planner skips entries in Safe Mode except for `*` RunOnce values. Other reasons to skip include HKLM RunOnce without an elevated shell, disabled by the user, an on/off value of unknown
   layout (never guessed), shortcut unreadable, no program, program missing, a registry command with an unexpanded `%VARIABLE%`, a
   shortcut that asks to run as administrator, already running (also: a process of the same file name whose path cannot be read, as
-  an elevated instance is), same command as an earlier entry. A RunOnce job is never a duplicate: it has a value to delete.
+  an elevated instance is), same command as an earlier entry. A program that is given a link to open
+  (`steam.exe steam://rungameid/3419430`, a Steam game) starts even when it already runs. A RunOnce job is never a duplicate: it has a value to delete.
 * RunOnce: the value is deleted before the command starts (a failed delete means no start); with `!` after the command ran to its
   end. A skipped value is never deleted.
 * Just before a launch the launcher is asked again whether the program runs (the list is read once, launches come seconds later).

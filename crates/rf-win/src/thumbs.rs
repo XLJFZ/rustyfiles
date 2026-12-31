@@ -455,7 +455,7 @@ fn sourced_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<SourcedIm
             return Ok((b, Some(PictureSource::Thumbnail)));
         }
         // SVG drawings from the file itself (issue 1001): Windows has no thumbnail provider for them either
-        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+        if is_drawing(path)
             && let Some(b) = crate::look::decode::svg_thumbnail(path, size)
         {
             return Ok((b, Some(PictureSource::File)));
@@ -668,7 +668,7 @@ fn shell_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<SourcedImag
         let _ = DeleteObject(HGDIOBJ(hbmp.0));
     }
     if matches!(kind, Kind::Icon) {
-        return r.map(|b| (fit_to(b, size), None));
+        return r.map(|b| (fit_to(without_empty_border(b, size), size), None));
     }
     // A folder's preview is the folder drawn with its first pictures in it, on a transparent ground. For some folders (a hidden one,
     // some with programs' pictures in them) the shell hands it over with no alpha at all, and it came out as a black square with the
@@ -829,6 +829,47 @@ fn is_folder_preview(b: &Bgra) -> bool {
         return false;
     }
     (x1 - x0 + 1).max(y1 - y0 + 1) * 2 >= w.max(h)
+}
+
+/// A program whose icon has only small pictures in it (32 or 48 px, some games) is answered with that small picture alone in the
+/// middle of a big empty one, and it was drawn as a dot among full sized icons (a Discord report with Squad's in the search). The
+/// empty border is cut off, but never so far that the picture is stretched to more than twice its own pixels at `size`: it would only
+/// be a blur then. A picture that fills half of its square or more is handed back as it is, and so is a small one (its border is
+/// drawn on purpose). Pure.
+fn without_empty_border(b: Bgra, size: u32) -> Bgra {
+    let (w, h) = (b.width as usize, b.height as usize);
+    if w != h || w < 96 || b.data.len() != w * h * 4 {
+        return b;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
+    for (i, p) in b.data.chunks_exact(4).enumerate() {
+        if p[3] > 16 {
+            let (x, y) = (i % w, i / w);
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+    }
+    if x1 < x0 || y1 < y0 {
+        return b;
+    }
+    let drawn = (x1 - x0 + 1).max(y1 - y0 + 1);
+    // (the sizes a program's small icon comes in; a bigger one is not what this is about)
+    let Some(frame) = [16, 24, 32, 48, 64].into_iter().find(|&f| f >= drawn) else { return b };
+    let side = frame.max(size as usize / 2);
+    if side * 2 > w {
+        return b;
+    }
+    // the cut square lies around the middle of what is drawn, and inside the picture
+    let from = |lo: usize, hi: usize| ((lo + hi + 1) / 2).saturating_sub(side / 2).min(w - side);
+    let (left, top) = (from(x0, x1), from(y0, y1));
+    let mut data = Vec::with_capacity(side * side * 4);
+    for y in top..top + side {
+        let row = (y * w + left) * 4;
+        data.extend_from_slice(&b.data[row..row + side * 4]);
+    }
+    Bgra { width: side as u32, height: side as u32, data }
 }
 
 /// A cloud placeholder's picture without reading the file (issue 1745). Blocking, so only from a worker (see [`get_image`]).
@@ -1025,7 +1066,8 @@ fn hbitmap_to_bgra(hbmp: HBITMAP, icon_or_folder: bool) -> anyhow::Result<Bgra> 
         let n = GetObjectW(HGDIOBJ(hbmp.0), std::mem::size_of::<DIBSECTION>() as i32, Some(&mut ds as *mut _ as *mut _));
         anyhow::ensure!(n as usize >= std::mem::size_of::<BITMAP>(), "GetObject failed");
         let bm = ds.dsBm;
-        anyhow::ensure!(!bm.bmBits.is_null() && bm.bmBitsPixel == 32, "unsupported bitmap");
+        // (`bmBits` is null for a bitmap that came from another process, issue 8080: `GetDIBits` below reads that one as well)
+        anyhow::ensure!(bm.bmBitsPixel == 32, "unsupported bitmap");
         let w = bm.bmWidth as u32;
         let h = bm.bmHeight.unsigned_abs();
         // Let GDI hand the rows over top-down: the DIB's own row order can't be trusted (for
@@ -1967,7 +2009,12 @@ fn is_quick(req: &Request) -> bool {
         || is_common_picture(&req.path)
         || crate::embedded_thumb::handles(&req.path)
         || crate::psd_thumb::handles(&req.path)
-        || req.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+        || is_drawing(&req.path)
+}
+
+/// A drawing [`crate::look::decode::svg_thumbnail`] is asked for.
+fn is_drawing(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svghmi"))
 }
 
 /// The index `take_next` serves: the first request the caller may take in the newest frame that
@@ -2119,6 +2166,11 @@ impl ThumbPool {
         if quick {
             let _ = self.wake_quick.send(());
         }
+    }
+
+    /// The newest request goes first. Do not put a neighbour ahead of a waiting preview.
+    pub fn urgent_waiting(&self) -> bool {
+        self.lane.get().is_some_and(|lane| !lane.queue.lock().is_empty())
     }
 
     fn request_urgent(&self, req: Request) {
@@ -2449,6 +2501,26 @@ mod tests {
         assert_eq!(icon_step(300), 300, "bigger than any step: as asked");
     }
 
+    /// Issue 8080: a thumbnail handler that runs in a program of its own (Proton Drive) hands over a bitmap without a pointer to its
+    /// pixels, because COM copies it from one process to the other.
+    #[test]
+    fn a_bitmap_from_another_process_is_a_picture_too() {
+        use windows::Win32::Graphics::Gdi::{BITMAP, CreateBitmap, DeleteObject, GetObjectW, HGDIOBJ};
+        let pixels: Vec<u8> = (0..6u8).flat_map(|i| [i, 100 + i, 200 + i, 255]).collect();
+        // SAFETY: 2 x 3 pixels of 4 bytes are what `pixels` holds; the bitmap is deleted once it has been read.
+        let (bits, picture) = unsafe {
+            let hbmp = CreateBitmap(2, 3, 1, 32, Some(pixels.as_ptr() as *const _));
+            let mut bm = BITMAP::default();
+            GetObjectW(HGDIOBJ(hbmp.0), std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _));
+            let picture = super::hbitmap_to_bgra(hbmp, false);
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            (bm.bmBits, picture)
+        };
+        assert!(bits.is_null(), "a bitmap like the one COM hands over");
+        let picture = picture.unwrap();
+        assert_eq!((picture.width, picture.height, picture.data), (2, 3, pixels));
+    }
+
     #[test]
     fn straight_icon_edges_keep_their_colour() {
         // Recycle Bin and Explorer at 48 px, with a darker pixel that would also be brightened.
@@ -2508,6 +2580,35 @@ mod tests {
         // exactly half of the longer side still counts (a narrow folder shape); a pixel less does not
         assert!(is_folder_preview(&picture(256, 64..192, 0)));
         assert!(!is_folder_preview(&picture(256, 64..191, 0)));
+    }
+
+    /// A program with only small pictures in its icon: the shell answers with the small one in the middle of a big empty picture.
+    #[test]
+    fn a_small_icon_alone_in_a_big_picture_loses_its_empty_border() {
+        // `drawn` = the square that is painted, in a picture `side` px big
+        let picture = |side: u32, drawn: std::ops::Range<u32>| {
+            let mut data = vec![0u8; (side * side * 4) as usize];
+            for y in drawn.clone() {
+                for x in drawn.clone() {
+                    data[((y * side + x) * 4) as usize..][..4].copy_from_slice(&[10, 20, 30, 255]);
+                }
+            }
+            Bgra { width: side, height: side, data }
+        };
+        let painted = |b: &Bgra| b.data.chunks_exact(4).filter(|p| p[3] == 255).count();
+        // 48 px in 256: cut to its own 48, or to half of what was asked when that is more
+        let b = without_empty_border(picture(256, 104..152), 96);
+        assert_eq!((b.width, b.height, painted(&b)), (48, 48, 48 * 48), "the whole icon is kept");
+        let b = without_empty_border(picture(256, 104..152), 256);
+        assert_eq!((b.width, painted(&b)), (128, 48 * 48), "no more than twice its own pixels");
+        // in the corner, the way some answers have it: the cut stays inside the picture
+        let b = without_empty_border(picture(256, 0..32), 64);
+        assert_eq!((b.width, painted(&b)), (32, 32 * 32));
+        // an ordinary icon, an empty picture and a small one stay as they are
+        assert_eq!(without_empty_border(picture(256, 16..240), 96).width, 256);
+        assert_eq!(without_empty_border(picture(256, 60..190), 96).width, 256);
+        assert_eq!(without_empty_border(picture(256, 0..0), 96).width, 256);
+        assert_eq!(without_empty_border(picture(48, 16..32), 48).width, 48);
     }
 
     #[test]
@@ -2698,9 +2799,11 @@ mod tests {
             assert_eq!(t.entered.recv_timeout(WAIT).unwrap(), key, "the lane thread took it");
         }
         // (the lane is now full of work: nothing below can start)
+        assert!(!t.pool.urgent_waiting());
         for key in 100..110u64 {
             t.ask(key, true);
         }
+        assert!(t.pool.urgent_waiting());
         let mut dropped = Vec::new();
         for _ in 0..(10 - URGENT_KEEP) {
             let s = t.seen.recv_timeout(WAIT).unwrap();

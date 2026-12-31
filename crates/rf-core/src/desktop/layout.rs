@@ -223,6 +223,33 @@ impl Store {
             .map(|(_, _, _, l)| (l.clone(), true))
     }
 
+    /// Right after a sign-in Windows may not know a monitor's device path yet, and the monitor is listed under its adapter's name
+    /// (`\\.\DISPLAY1`). Its layout was not found then: the icons stood in the order of their names until the real path came some
+    /// seconds later. Such a monitor takes the path of a stored layout of the same size and scale whose monitor is not in the list, the
+    /// one used last when there are several. A monitor that never gets a path keeps the layout under its adapter's name for as long as
+    /// that one is the newer.
+    pub fn name_monitors(&self, monitors: &mut [MonitorSpec]) {
+        let newest = |device: &str, key: &str| self.layouts.get(device).and_then(|k| k.get(key)).and_then(|l| l.items.values().map(|s| s.at).max());
+        for i in 0..monitors.len() {
+            if !monitors[i].device.starts_with(r"\\.\") {
+                continue;
+            }
+            let key = monitors[i].layout_key();
+            let own = newest(&monitors[i].device, &key);
+            let known = self
+                .layouts
+                .keys()
+                .filter(|d| d.starts_with(r"\\?\") && !monitors.iter().any(|m| m.device == **d))
+                .filter_map(|d| newest(d, &key).map(|at| (at, d)))
+                .max()
+                .filter(|(at, _)| own.is_none_or(|o| *at >= o))
+                .map(|(_, d)| d.clone());
+            if let Some(d) = known {
+                monitors[i].device = d;
+            }
+        }
+    }
+
     /// Gives every item in the listing's `shown` a cell. `shown` is in the order new items are placed in (for a first start: the sort
     /// order; afterwards: the order they appeared in). The store is updated and marked dirty if anything changed; the result is what to
     /// draw. What the listing says about the items it does NOT show decides what is forgotten, see [`Listing`].
@@ -674,6 +701,37 @@ mod tests {
     fn cell(r: &Resolved, name: &str) -> (usize, u32, u32) {
         let p = r.placed[&ItemId::user(name)];
         (p.monitor, p.cell.col, p.cell.row)
+    }
+
+    #[test]
+    fn a_monitor_still_without_its_path_has_the_layout_stored_under_it() {
+        const REAL: &str = r"\\?\DISPLAY#DELD03A#7&1&0&UID260#{e6f07b5f}";
+        const EARLY: &str = r"\\.\DISPLAY1";
+        let early = || mon(EARLY, 225, 150, 100, true, 0);
+        let real = || mon(REAL, 225, 150, 100, true, 0);
+        let all = ids(&["a", "b"]);
+        let mut s = Store::default();
+        // (an older start left a layout under the adapter's name)
+        s.resolve(&[early()], &all, 0);
+        let mut r = s.resolve(&[real()], &all, 0);
+        s.drop_item(&[real()], &mut r, &ItemId::user("a"), 0, 150, 75);
+        let mut m = [early()];
+        s.name_monitors(&mut m);
+        assert_eq!(m[0].device, REAL);
+        assert_eq!(cell(&s.resolve(&m, &all, 0), "a"), (0, 2, 1));
+        // another size, or that monitor is there under its path: not taken
+        let mut other = [mon(EARLY, 300, 150, 100, true, 0)];
+        s.name_monitors(&mut other);
+        assert_eq!(other[0].device, EARLY);
+        let mut two = [real(), mon(EARLY, 225, 150, 100, false, 225)];
+        s.name_monitors(&mut two);
+        assert_eq!((two[0].device.as_str(), two[1].device.as_str()), (REAL, EARLY));
+        // arranged later under the adapter's name (a monitor that never gets a path): that layout stays
+        let mut r = s.resolve(&[early()], &all, 0);
+        s.drop_item(&[early()], &mut r, &ItemId::user("b"), 0, 75, 75);
+        let mut m = [early()];
+        s.name_monitors(&mut m);
+        assert_eq!(m[0].device, EARLY);
     }
 
     #[test]

@@ -17,7 +17,7 @@ use rf_shellguard::win::hotkey::RealHotkey;
 use rf_shellguard::win::link::RealLink;
 use rf_shellguard::win::procs::RealProcesses;
 use rf_shellguard::win::registry::RealRegistry;
-use rf_shellguard::win::session::{Names, RealSession, install_end_session_handler};
+use rf_shellguard::win::session::{Names, RealSession, end_last, install_end_session_handler};
 use rf_shellguard::win::taskbar::RealTaskbar;
 use rf_shellguard::win::ui::RealUi;
 use rf_shellguard::win::workarea::RealWorkAreas;
@@ -133,6 +133,9 @@ fn run_shell(args: &cli::Args, dir: &std::path::Path, log: &mut dyn FnMut(&str))
     let mut store = FsStore { path: statefile::path_in(dir) };
     let mut ui = RealUi;
     install_end_session_handler();
+    if !end_last() {
+        log("warning: Windows did not give the guard a late place in a shutdown: if one is cancelled, the desktop may be gone");
+    }
 
     let exe = match &args.test_shell {
         Some(p) => p.clone(),

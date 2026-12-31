@@ -1,5 +1,5 @@
 //! The colours of Windows' own menus shown by this process (the classic context menu of "Show more options" and Shift+right click,
-//! the small tag menu): dark or light as rustyfiles is, instead of always light (issue 211).
+//! the small tag menu, the menu of a window's title bar): dark or light as rustyfiles is, instead of always light (issue 211).
 //!
 //! Windows has no documented call for it. Explorer, Notepad++ and many others use two exports of `uxtheme.dll` that have no names,
 //! only numbers, and have stayed the same since Windows 10 1903 (build 18362): 135, `SetPreferredAppMode(mode)`, the theme the
@@ -8,6 +8,10 @@
 //! as Windows draws them.
 
 use std::sync::atomic::{AtomicU8, Ordering};
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::{WM_INITMENU, WM_NCDESTROY};
 
 /// What the app wants: 0 follow the system's app theme, 1 light, 2 dark.
 static WANTED: AtomicU8 = AtomicU8::new(0);
@@ -61,6 +65,27 @@ pub fn apply() {
             flush();
         }
     }
+}
+
+/// Gives the window's own menu (a right click on the title bar, Alt+Space) the app's theme too. Windows opens that menu itself, so
+/// there is no call of ours to put [`apply`] before; it tells the window first, with `WM_INITMENU`. Call on the window's thread.
+pub fn follow(hwnd: isize) {
+    if hwnd != 0 && !unsafe { SetWindowSubclass(HWND(hwnd as *mut _), Some(follow_proc), SUBCLASS_ID, 0) }.as_bool() {
+        log::warn!("menu_theme: the menu of {hwnd:#x} keeps Windows' colours");
+    }
+}
+
+const SUBCLASS_ID: usize = 0x4D54; // "MT"
+
+unsafe extern "system" fn follow_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, id: usize, _: usize) -> LRESULT {
+    match msg {
+        WM_INITMENU => apply(),
+        WM_NCDESTROY => {
+            let _ = unsafe { RemoveWindowSubclass(h, Some(follow_proc), id) };
+        }
+        _ => {}
+    }
+    unsafe { DefSubclassProc(h, msg, wp, lp) }
 }
 
 #[cfg(test)]

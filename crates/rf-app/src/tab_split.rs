@@ -47,6 +47,11 @@ impl<T> Default for Shown<T> {
 }
 
 impl<T: Clone> Shown<T> {
+    /// Up already, in full.
+    fn standing(what: T) -> Self {
+        Self { what: Some(what), from: 1., to: 1., since: None }
+    }
+
     /// What to draw at `now` and how much of it is there (0 to 1), when `what` should be up.
     fn at(&mut self, what: Option<T>, now: Instant, animate: bool) -> Option<(T, f32)> {
         let to = if what.is_some() { 1. } else { 0. };
@@ -323,6 +328,12 @@ impl Workspace {
         }
     }
 
+    /// The tab of another window that was shown among the tabs here is pulled out again: its place stands open where it was, at once and in
+    /// full, and closes as ever if the pointer has left this window. Opened anew from nothing, the strip jumped back and forth.
+    pub(super) fn tab_pulled_out(&mut self, title: SharedString) {
+        self.landing_shown = Shown::standing(title);
+    }
+
     /// In the middle, what letting go does: a tab of this window goes into a new one, another window's becomes a tab here.
     pub(super) fn render_tab_whole(&mut self, p: &Palette, window: &Window, cx: &App) -> Option<Div> {
         let middle = self.tab_split.is_none() && cx.has_active_drag();
@@ -370,6 +381,16 @@ mod tests {
         assert!(s.at(None, start + SHOW, true).is_some_and(|(what, v)| what == 1 && v < half));
         assert_eq!(s.at(None, start + SHOW * 2, true), None);
         assert!(s.since.is_none(), "it asks for no more frames");
+    }
+
+    #[test]
+    fn the_place_of_a_tab_pulled_out_again_stands_at_once_and_closes_as_ever() {
+        let now = Instant::now();
+        assert_eq!(Shown::standing(1).at(Some(1), now, true), Some((1, 1.)), "the pointer is still over the window");
+        let mut s = Shown::standing(1);
+        assert_eq!(s.at(None, now, true), Some((1, 1.)), "it has left: from full");
+        assert!(s.at(None, now + SHOW / 2, true).is_some_and(|(_, v)| v > 0. && v < 1.));
+        assert_eq!(s.at(None, now + SHOW * 2, true), None);
     }
 
     #[test]

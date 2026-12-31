@@ -3,14 +3,16 @@
 //!
 //! WinRT calls block (`.get()`): use a worker thread, never the UI thread.
 
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use anyhow::{Context, anyhow};
 use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
-use windows::Storage::StorageFile;
-use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
-use windows::core::HSTRING;
+use windows::Storage::Streams::{DataReader, IRandomAccessStream, InMemoryRandomAccessStream};
+use windows::Storage::{FileAccessMode, StorageFile};
+use windows::Win32::System::WinRT::CreateRandomAccessStreamOnFile;
+use windows::core::{HSTRING, PCWSTR};
 
 use crate::thumbs::Bgra;
 
@@ -86,18 +88,40 @@ pub fn end_process_after_use(code: i32) {
     }
 }
 
+/// Asks Windows' engine for the document at `path`. The outer error: the file was not handed over; the inner: the engine's.
+fn load(path: &Path, password: Option<&str>) -> anyhow::Result<windows::core::Result<PdfDocument>> {
+    // (every failure is logged with its code: "can't be read as a PDF" was all a reporter saw for every PDF, issue 4565)
+    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_os_str()))
+        .and_then(|op| op.join())
+        .inspect_err(|e| log::warn!("pdf: Windows did not give the file {}: {e:?}", path.display()))
+        .with_context(|| path.display().to_string())?;
+    Ok(match password {
+        Some(p) => PdfDocument::LoadFromFileWithPasswordAsync(&file, &HSTRING::from(p)).and_then(|op| op.join()),
+        None => PdfDocument::LoadFromFileAsync(&file).and_then(|op| op.join()),
+    })
+}
+
+/// [`load`] past 260 characters: `StorageFile` refuses such a path, with `\\?\` or without, so the engine gets a stream of the file.
+fn load_long(path: &Path, password: Option<&str>) -> anyhow::Result<windows::core::Result<PdfDocument>> {
+    let w = crate::wide::long_path(path);
+    // SAFETY: `w` ends in a zero
+    let file: IRandomAccessStream = unsafe { CreateRandomAccessStreamOnFile(PCWSTR(w.as_ptr()), FileAccessMode::Read.0 as u32) }
+        .inspect_err(|e| log::warn!("pdf: Windows did not give the file {}: {e:?}", path.display()))
+        .with_context(|| path.display().to_string())?;
+    Ok(match password {
+        Some(p) => PdfDocument::LoadFromStreamWithPasswordAsync(&file, &HSTRING::from(p)).and_then(|op| op.join()),
+        None => PdfDocument::LoadFromStreamAsync(&file).and_then(|op| op.join()),
+    })
+}
+
 impl Pdf {
     pub fn open(path: &Path, password: Option<&str>) -> anyhow::Result<Pdf> {
         ensure_apartment();
         USED.store(true, Ordering::Release);
-        // (every failure is logged with its code: "can't be read as a PDF" was all a reporter saw for every PDF, issue 4565)
-        let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_os_str()))
-            .and_then(|op| op.join())
-            .inspect_err(|e| log::warn!("pdf: Windows did not give the file {}: {e:?}", path.display()))
-            .with_context(|| path.display().to_string())?;
-        let opened = match password {
-            Some(p) => PdfDocument::LoadFromFileWithPasswordAsync(&file, &HSTRING::from(p)).and_then(|op| op.join()),
-            None => PdfDocument::LoadFromFileAsync(&file).and_then(|op| op.join()),
+        let opened = if path.as_os_str().encode_wide().count() < 260 {
+            load(path, password)?
+        } else {
+            load_long(path, password)?
         };
         match opened {
             Ok(doc) => Ok(Pdf { doc }),
@@ -386,5 +410,24 @@ mod tests {
     fn a_process_that_drew_a_page_ends() {
         assert_eq!(ended("no-pdf"), Some(3), "one that drew no page goes on to its usual end");
         assert_eq!(ended("pdf"), Some(7), "the process ends at once, with its own exit code");
+    }
+
+    /// `StorageFile` refuses such a path, with `\\?\` or without: DirectLook said the file could not be read as a PDF.
+    #[test]
+    fn a_pdf_past_260_characters_is_drawn() {
+        let base = std::env::temp_dir().join(format!("rf-pdf-long-{}", std::process::id()));
+        let deep = base.join("a".repeat(120)).join("b".repeat(120));
+        std::fs::create_dir_all(&deep).unwrap();
+        let (p, moved) = (deep.join("a.pdf"), deep.join("b.pdf"));
+        tiny_pdf(&p);
+        let said = |e: anyhow::Error| format!("{e:#}");
+        let drawn = Pdf::open(&p, None).map_err(said).and_then(|pdf| {
+            // and the file is not held, as with a shorter path
+            std::fs::rename(&p, &moved).map_err(|e| e.to_string())?;
+            pdf.render(0, 100).map(|i| (i.width, i.height)).map_err(said)
+        });
+        let with_password = Pdf::open(&moved, Some("secret")).map(|pdf| pdf.page_count()).map_err(said);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!((drawn, with_password), (Ok((100, 50)), Ok(1)));
     }
 }

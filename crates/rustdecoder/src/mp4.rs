@@ -839,7 +839,15 @@ fn parse_trak(b: &[u8], movie_timescale: u32, fragmented: bool) -> Result<(Track
     if let Some(stsd) = child(&stbl, b"stsd") {
         parse_stsd(stsd, &mut t)?;
     }
-    let table = if kind == Kind::Audio && matches!(t.codec, Codec::Pcm { .. }) { pcm_chunks(&stbl) } else { samples(&stbl) };
+    // (the sample entry has 16 bits for the rate, and 0 stands there for one that does not fit, such as 96 kHz: the track's own clock
+    // says it, #8675)
+    if kind == Kind::Audio && t.sample_rate == 0 {
+        t.sample_rate = timescale;
+    }
+    let table = match t.codec {
+        Codec::Pcm { bits, .. } if kind == Kind::Audio => pcm_chunks(&stbl, t.channels as u64 * bits.div_ceil(8) as u64),
+        _ => samples(&stbl),
+    };
     t.samples = match table {
         Ok(s) => s,
         // a fragmented file may leave the tables out altogether
@@ -930,6 +938,9 @@ fn parse_stsd(b: &[u8], t: &mut Track) -> Result<()> {
             let mut rate = c.u32()? >> 16;
             let mut lpcm_flags = 0u32;
             match version {
+                // (ffmpeg 8 writes version 1 for a rate above 65535 Hz: half of it in the entry, the whole one in an `srat` box, which stands
+                // where QuickTime has its 16 bytes, #8675)
+                1 if e.get(32..36) == Some(b"srat") => {}
                 1 => c.skip(16)?,
                 2 => {
                     c.skip(4)?;
@@ -949,6 +960,9 @@ fn parse_stsd(b: &[u8], t: &mut Track) -> Result<()> {
                 t.fourcc = PCM_U8;
             }
             let kids = children(c.rest()).unwrap_or_default();
+            if let Some(&[a, b, c, d]) = child(&kids, b"srat").and_then(|x| x.get(4..8)) {
+                t.sample_rate = u32::from_be_bytes([a, b, c, d]);
+            }
             t.codec = match &fourcc {
                 b"mp4a" => match esds(&kids) {
                     // object type 0x6B: MPEG-1 audio, 0x69: MPEG-2 audio (Layer III in practice)
@@ -976,7 +990,10 @@ fn parse_stsd(b: &[u8], t: &mut Track) -> Result<()> {
                 // QuickTime LPCM: flags 1 = float, 2 = big endian
                 b"lpcm" => Codec::Pcm { bits, float: lpcm_flags & 1 != 0, big_endian: lpcm_flags & 2 != 0 },
                 b"ipcm" | b"fpcm" => {
-                    let le = child(&kids, b"pcmC").and_then(|p| p.get(4)).is_some_and(|f| f & 1 != 0);
+                    let pcmc = child(&kids, b"pcmC").unwrap_or_default();
+                    let le = pcmc.get(4).is_some_and(|f| f & 1 != 0);
+                    // (the sample entry says 16 for any size: 24-bit sound was read as 16-bit and played as noise, #8670)
+                    let bits = pcmc.get(5).map_or(bits, |&b| u16::from(b));
                     Codec::Pcm { bits, float: &fourcc == b"fpcm", big_endian: !le }
                 }
                 _ => Codec::Other,
@@ -1062,8 +1079,9 @@ fn esds(kids: &[([u8; 4], &[u8])]) -> Option<(u8, Option<Vec<u8>>)> {
 // ------------------------------------------------------------------ sample tables
 
 /// Uncompressed audio lists every sample (one per channel group: 48 000 a second), so its
-/// samples are taken a chunk at a time instead: one entry per chunk, its size the chunk's bytes.
-fn pcm_chunks(stbl: &[([u8; 4], &[u8])]) -> Result<Vec<Sample>> {
+/// samples are taken a chunk at a time instead: one entry per chunk, its size the chunk's bytes. `frame` is the size of one
+/// sample of every channel, as the sample description has it.
+fn pcm_chunks(stbl: &[([u8; 4], &[u8])], frame: u64) -> Result<Vec<Sample>> {
     let Some(stsz) = child(stbl, b"stsz") else { return samples(stbl) };
     let mut c = Cur::new(stsz);
     c.full()?;
@@ -1072,6 +1090,8 @@ fn pcm_chunks(stbl: &[([u8; 4], &[u8])]) -> Result<Vec<Sample>> {
     if size == 0 {
         return samples(stbl);
     }
+    // (QuickTime writes 1 there for any format and leaves the real size to the sample description)
+    let size = if size == 1 { frame.max(1) } else { size };
     // decode times as runs (count, delta), walked alongside the chunks
     let mut stts = Vec::new();
     if let Some(b) = child(stbl, b"stts") {

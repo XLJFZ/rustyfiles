@@ -108,7 +108,8 @@ fn for_cover_with(wp: &Wallpaper, target_rect: Rect, target_device: &str, fallba
 }
 
 pub struct Rendered {
-    pub bitmap: Arc<Bgra>,
+    /// `None` when the monitor shows only `background` (solid colour, or a picture that could not be read).
+    pub bitmap: Option<Arc<Bgra>>,
     pub background: Rgb,
     /// Why there is no picture in it, when there is none (missing file, undecodable).
     pub note: Option<String>,
@@ -131,7 +132,7 @@ pub fn render_cover(wp: &Wallpaper, target_rect: Rect, target_device: &str, fall
     };
     let cache = cache_dir.map(|d| DiskCache::new(d, CACHE_ENTRIES));
     let mut out = render_all(&resolved, &RenderOptions { anchor: TileAnchor::VirtualScreen, cache: cache.as_ref() }, &ImageDecoder, &DiskStamper);
-    if idx < out.len() && (out[idx].bitmap.width, out[idx].bitmap.height) == (size.w, size.h) {
+    if idx < out.len() && out[idx].bitmap.as_ref().is_none_or(|b| (b.width, b.height) == (size.w, size.h)) {
         let m = out.swap_remove(idx);
         return Rendered { bitmap: m.bitmap, background: resolved.background, note: m.note };
     }
@@ -198,10 +199,30 @@ mod tests {
     fn rendering_a_missing_picture_gives_the_colour_and_says_why() {
         let w = wp([Some(r"C:\definitely\not\there.png"), None]);
         let r = render(&w, 0, Size::new(8, 6), None);
-        assert_eq!((r.bitmap.width, r.bitmap.height), (8, 6));
-        assert_eq!(&r.bitmap.data[..4], &[82, 0, 195, 255], "BGRA of the background colour");
+        assert!(r.bitmap.is_none(), "only the colour is left: no bitmap is made");
         assert!(r.note.is_some());
         assert_eq!(r.background, Rgb(195, 0, 82));
+    }
+
+    #[test]
+    fn a_solid_colour_desktop_makes_no_bitmap() {
+        let mut solid = wp([Some(r"C:\a.png"), None]);
+        solid.kind = BackgroundKind::SolidColor;
+        let preview = render(&solid, 0, Size::new(1920, 1080), None);
+        assert!(preview.bitmap.is_none(), "a solid colour preview makes no bitmap");
+        assert_eq!(preview.background, Rgb(195, 0, 82));
+        assert_eq!(preview.note, None);
+
+        let cover = render_cover(&solid, Rect::new(0, 0, 2560, 1440), "A", 0, Size::new(2560, 1440), None);
+        assert!(cover.bitmap.is_none(), "a solid colour cover makes no bitmap");
+        assert_eq!(cover.background, Rgb(195, 0, 82));
+        assert_eq!(cover.note, None);
+
+        let none = wp([None, None]);
+        let cover_none = render_cover(&none, Rect::new(2560, -618, 4000, 1942), "B", 1, Size::new(1440, 2560), None);
+        assert!(cover_none.bitmap.is_none(), "a monitor with no picture makes no bitmap");
+        assert_eq!(cover_none.background, Rgb(195, 0, 82));
+        assert_eq!(cover_none.note, None);
     }
 
     #[test]
@@ -215,12 +236,13 @@ mod tests {
         w.position = Position::Stretch;
         let cache = dir.join("cache");
         let r = render(&w, 0, Size::new(16, 12), Some(cache.clone()));
-        assert_eq!((r.bitmap.width, r.bitmap.height), (16, 12));
-        assert_eq!(&r.bitmap.data[..4], &[0, 0, 255, 255], "red, as BGRA");
+        let bmp = r.bitmap.as_ref().expect("a picture makes a bitmap");
+        assert_eq!((bmp.width, bmp.height), (16, 12));
+        assert_eq!(&bmp.data[..4], &[0, 0, 255, 255], "red, as BGRA");
         assert!(r.note.is_none());
         // the second time it comes from the disk cache
         let again = render(&w, 0, Size::new(16, 12), Some(cache));
-        assert_eq!(again.bitmap.data, r.bitmap.data);
+        assert_eq!(again.bitmap.as_ref().unwrap().data, bmp.data);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -266,8 +288,8 @@ mod tests {
         };
         let left = render_cover(&w, Rect::new(0, 0, 10, 10), "A", 0, Size::new(10, 10), None);
         let right = render_cover(&w, Rect::new(10, 0, 20, 10), "B", 1, Size::new(10, 10), None);
-        assert_eq!(&left.bitmap.data[..4], &[0, 0, 255, 255], "left half is red in BGRA");
-        assert_eq!(&right.bitmap.data[..4], &[255, 0, 0, 255], "right half is blue in BGRA");
+        assert_eq!(&left.bitmap.as_ref().unwrap().data[..4], &[0, 0, 255, 255], "left half is red in BGRA");
+        assert_eq!(&right.bitmap.as_ref().unwrap().data[..4], &[255, 0, 0, 255], "right half is blue in BGRA");
         let _ = std::fs::remove_dir_all(dir);
     }
 

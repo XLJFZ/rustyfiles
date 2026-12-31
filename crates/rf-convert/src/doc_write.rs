@@ -96,14 +96,7 @@ fn txt_lines(blocks: &[Block], pictures: &mut usize, tight: bool) -> Vec<String>
 // ---------------------------------------------------------------------------------------------------------------------------
 
 fn md_escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 8);
-    for c in text.chars() {
-        if matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '~' | '&') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
+    crate::text::escape_markdown(text)
 }
 
 /// A line's start that would make it a heading, a list item, a rule or a quote, escaped.
@@ -194,7 +187,11 @@ fn md_spans(spans: &[Span]) -> String {
     let mut out = String::new();
     for (i, s) in spans.iter().enumerate() {
         let after = spans.get(i + 1).and_then(|next| next.text.chars().next());
-        let piece = md_span(s, out.chars().last(), after);
+        let mut piece = md_span(s, out.chars().last(), after);
+        // (an address would take the backslash of the line break in)
+        if s.text == "\n" && crate::text::ends_in_address(&out) {
+            piece = "  \n".to_string();
+        }
         out.push_str(&piece);
     }
     out

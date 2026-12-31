@@ -88,7 +88,14 @@ pub fn put_above(popup: isize, base: isize) -> bool {
             _ if topmost(h(base)) => {
                 let _ = SetWindowPos(h(popup), Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
             }
-            _ => raise_without_focus(popup),
+            _ => {
+                // Move the popup into and back out of the topmost band without reordering its
+                // owner: without SWP_NOOWNERZORDER, Windows refuses to promote a cross-thread
+                // owned popup while its owner is non-topmost, so HWND_NOTOPMOST clamps behind
+                // the foreground window and drags the owner underneath it.
+                let _ = SetWindowPos(h(popup), Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+                let _ = SetWindowPos(h(popup), Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+            }
         }
     }
     true
@@ -341,5 +348,149 @@ mod tests {
             let _ = DestroyWindow(hwnd);
             assert!(!iconic_after, "raise_without_focus must restore a minimized preview");
         }
+    }
+
+    #[test]
+    fn put_above_does_not_reorder_the_popups_owner() {
+        use std::cell::Cell;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, mpsc};
+        use super::{
+            CreateWindowExW, GW_HWNDPREV, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, HWND, HWND_NOTOPMOST, HWND_TOPMOST, LPARAM, PCWSTR, SW_SHOWNOACTIVATE,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, put_above,
+        };
+        use windows::Win32::Foundation::{LRESULT, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_BOTTOM, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SW_SHOWNA, TranslateMessage,
+            WINDOWPOS, WM_WINDOWPOSCHANGED, WNDCLASSW, WS_EX_NOACTIVATE, WS_POPUP,
+        };
+
+        thread_local! {
+            static TRACK_ZORDER: Cell<bool> = const { Cell::new(false) };
+            static OWNER_ZORDER_CHANGES: Cell<usize> = const { Cell::new(0) };
+        }
+
+        unsafe extern "system" fn owner_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if msg == WM_WINDOWPOSCHANGED && TRACK_ZORDER.with(Cell::get) {
+                let pos = unsafe { &*(lp.0 as *const WINDOWPOS) };
+                if !pos.flags.contains(SWP_NOZORDER) {
+                    OWNER_ZORDER_CHANGES.with(|n| n.set(n.get() + 1));
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+
+        let pump = || unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        };
+
+        let class = windows::core::w!("RF_TestPutAboveOwner");
+        unsafe {
+            let wc = WNDCLASSW { lpfnWndProc: Some(owner_proc), lpszClassName: class, ..Default::default() };
+            RegisterClassW(&wc);
+        }
+
+        let ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let base = unsafe { CreateWindowExW(ex, class, PCWSTR::null(), WS_POPUP, -32000, -32000, 1, 1, None, None, None, None) }
+            .expect("create off-screen owner test window");
+        unsafe {
+            let _ = ShowWindow(base, SW_SHOWNA);
+        }
+        pump();
+
+        let (tx, rx) = mpsc::channel();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_worker = done.clone();
+        let base_raw = base.0 as isize;
+        let worker = std::thread::spawn(move || {
+            let popup = unsafe {
+                CreateWindowExW(
+                    ex,
+                    windows::core::w!("STATIC"),
+                    PCWSTR::null(),
+                    WS_POPUP,
+                    -32000,
+                    -32000,
+                    1,
+                    1,
+                    Some(HWND(base_raw as *mut _)),
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("create off-screen owned popup test window");
+            unsafe {
+                let _ = ShowWindow(popup, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(popup, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            }
+            let _ = tx.send(popup.0 as isize);
+            while !done_worker.load(Ordering::Acquire) {
+                unsafe {
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            unsafe {
+                let _ = DestroyWindow(popup);
+            }
+        });
+
+        let popup_raw = rx.recv().expect("popup window handle");
+        let popup = HWND(popup_raw as *mut _);
+        // (the tests beside this one raise windows of their own: one that comes, goes or turns topmost in the middle of a try takes the
+        // popup with it, so that try is made again. The owner moving is the fault this is about, and is never tried again)
+        let (mut moved, mut owner_changes, mut popup_above, mut popup_topmost) = (false, 0, false, false);
+        for _ in 0..20 {
+            // Put `base` at the very top of the non-topmost band (leaving any hidden IME window below it)
+            // while `popup` sits beneath it, so `put_above` takes its top-of-band path.
+            let setup = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+            for _ in 0..5 {
+                unsafe {
+                    let _ = SetWindowPos(base, Some(HWND_TOPMOST), 0, 0, 0, 0, setup);
+                    let _ = SetWindowPos(base, Some(HWND_NOTOPMOST), 0, 0, 0, 0, setup);
+                    let _ = SetWindowPos(popup, Some(HWND_BOTTOM), 0, 0, 0, 0, setup);
+                }
+                pump();
+                let prev = unsafe { GetWindow(base, GW_HWNDPREV) }.ok();
+                let prev_top = prev.is_some_and(|w| unsafe { GetWindowLongPtrW(w, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0);
+                if prev.is_none() || prev_top {
+                    break;
+                }
+            }
+
+            OWNER_ZORDER_CHANGES.with(|n| n.set(0));
+            TRACK_ZORDER.with(|t| t.set(true));
+            moved = put_above(popup_raw, base_raw);
+            pump();
+            TRACK_ZORDER.with(|t| t.set(false));
+
+            owner_changes = OWNER_ZORDER_CHANGES.with(Cell::get);
+            popup_above = std::iter::successors(Some(base), |w| unsafe { GetWindow(*w, GW_HWNDPREV) }.ok()).any(|w| w == popup);
+            popup_topmost = unsafe { GetWindowLongPtrW(popup, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0;
+
+            if owner_changes != 0 || (moved && popup_above && !popup_topmost) {
+                break;
+            }
+        }
+
+        done.store(true, Ordering::Release);
+        let _ = worker.join();
+        unsafe {
+            let _ = DestroyWindow(base);
+        }
+
+        assert!(moved, "popup started under its owner and had to be moved");
+        assert!(popup_above, "popup must end up above its owner");
+        assert!(!popup_topmost, "popup must return to the non-topmost band");
+        assert_eq!(owner_changes, 0, "putting an owned popup above its owner must not reorder the owner");
     }
 }

@@ -22,8 +22,9 @@ pub enum Pick {
     Range,
 }
 
+/// The key the rest of the app compares paths by. On a Linux disk "README" and "readme" are two files (#8588).
 fn key(p: &Path) -> String {
-    p.to_string_lossy().to_lowercase()
+    crate::navtree::norm(p)
 }
 
 impl Shelf {
@@ -158,6 +159,19 @@ mod tests {
         s.deselect();
         s.select(Path::new("c"), Pick::Range);
         assert_eq!(marked(&s), ["c"], "nothing to count from: the row itself");
+    }
+
+    /// #8588: only the first of the two went on the shelf, so the second was missing from what was copied.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn names_that_differ_in_letter_case_are_two_items_on_linux() {
+        let (upper, lower) = (Path::new("/home/ana/README"), Path::new("/home/ana/readme"));
+        let mut s = Shelf::default();
+        assert_eq!(s.add([upper.to_path_buf(), lower.to_path_buf(), upper.to_path_buf()]), 2);
+        s.select(lower, Pick::Only);
+        assert_eq!(s.dragged_with(lower), [lower]);
+        s.remove(lower);
+        assert_eq!(s.items(), [upper]);
     }
 
     #[test]

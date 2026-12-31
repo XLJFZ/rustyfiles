@@ -282,8 +282,7 @@ impl Render for EjectView {
             } else {
                 t!("Çıkarılabilir sürücü")
             };
-            let button = div()
-                .id(("eject", letter as usize))
+            let button = rf_ui::a11y::menu_button(div().id(("eject", letter as usize)), format!("{} {}", t!("Güvenle çıkar"), row_title(letter, &label)), busy.is_none())
                 .h(px(30.))
                 .px(px(12.))
                 .flex()

@@ -17,8 +17,9 @@
 //! no program in the command, the program is missing, a registry command that still holds a `%VARIABLE%` (a REG_SZ value: whether
 //! Explorer expands it is not documented, and a command cut at the wrong space would start another program than Windows does), a
 //! shortcut that asks to run as administrator (the shell never raises a UAC prompt), the program already runs (Run, policy and folder
-//! entries only; a RunOnce entry is a job, not a program that should stay up; a process of the same file name whose path cannot be read
-//! counts too), and a second entry with the same program and arguments as one that is already going to start.
+//! entries only; a RunOnce entry is a job, not a program that should stay up; a program given a link to open, as Steam is for a game,
+//! is started all the same; a process of the same file name whose path cannot be read counts too), and a second entry with the same
+//! program and arguments as one that is already going to start.
 //!
 //! RunOnce: by default the value is deleted BEFORE the command starts (a failure is not retried); with `!` it is deleted AFTER the
 //! command ran, which needs the launch to wait for the process. A value that is skipped is never deleted: we delete only what we

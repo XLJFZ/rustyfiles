@@ -1,11 +1,11 @@
 //! The notifications other programs have posted (the toasts in Windows' notification list), read for the dock's bell panel.
 //!
 //! WHAT WORKS WITHOUT A PACKAGE (checked on this machine, build 26300, from a program with no package identity): the WinRT
-//! `UserNotificationListener` answers `GetAccessStatus()` and `GetNotificationsAsync(Toast)` (8 to 10 ms a call), each item gives its
+//! `UserNotificationListener` answers `GetAccessStatus()` and `GetNotificationsAsync(Toast)` (8 to 10 ms a call on that machine, seconds
+//! on others: so the list is read by [`store`] and that call is only the way back), each item gives its
 //! program (`AppInfo`: display name and AppUserModelID), its time and the text of its `ToastGeneric` binding. What does NOT work is
-//! the push event `NotificationChanged`: it throws `0x80070490` without package identity. So the list is POLLED, and only while the
-//! panel is open (`listener::watch`); while it is closed the only thing running is [`hint`], one plain directory-change wait on
-//! Windows' notification folder that triggers a single count (the bell's dot).
+//! the push event `NotificationChanged`: it throws `0x80070490` without package identity.
+//! While the panel is closed, [`hint`] checks the count after a banner appears or the notification folder changes.
 //!
 //! NO CONSENT PROMPT. The access is read with `GetAccessStatus()`, which only reports the user's choice and never asks. The call that
 //! asks (`RequestAccessAsync`, which shows a consent prompt and needs a window) is never made by this code, and the list is only read
@@ -34,6 +34,7 @@ pub mod hint;
 pub mod listener;
 pub mod mute;
 mod restext;
+mod store;
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -565,10 +566,19 @@ pub struct HintTimer {
 impl HintTimer {
     /// The folder changed.
     pub fn hint(&mut self, now: Instant) {
-        if self.paused || self.stopped {
+        if self.ignore_until.is_some_and(|until| now < until) {
             return;
         }
-        if self.ignore_until.is_some_and(|until| now < until) {
+        self.queue_read(now);
+    }
+
+    // Reading the list can cause a folder change (#824), but it cannot display a new banner.
+    fn banner(&mut self, now: Instant) {
+        self.queue_read(now);
+    }
+
+    fn queue_read(&mut self, now: Instant) {
+        if self.paused || self.stopped {
             return;
         }
         match &mut self.burst {
@@ -964,6 +974,21 @@ mod tests {
         w.polled(&[2, 3]);
         w.polled(&[2, 3]);
         assert!(w.offer());
+    }
+
+    #[test]
+    fn a_banner_can_prompt_a_read_while_we_ignore_our_own_folder_changes() {
+        let b = Instant::now();
+        let mut t = HintTimer::default();
+        t.read_done(true, b, true);
+        t.hint(at(b, 100));
+        assert_eq!(t.due(Some(b)), None);
+        t.banner(at(b, 200));
+        t.banner(at(b, 300));
+        assert_eq!(t.due(Some(b)), Some(b + HINT_MIN_GAP));
+        t.set_paused(true, at(b, 400));
+        t.banner(at(b, 500));
+        assert_eq!(t.due(Some(b)), None);
     }
 
     fn at(base: Instant, ms: u64) -> Instant {

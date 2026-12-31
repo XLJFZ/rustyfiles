@@ -95,6 +95,23 @@ fn not_listed(apps: &[App], shortcuts: Vec<(String, PathBuf)>) -> Vec<(String, P
         .collect()
 }
 
+/// [`not_listed`], with each shortcut called what `shown` says Windows calls it (its file name where it says nothing). Pure.
+///
+/// WHY (issue 8185): Windows keeps many system shortcuts under English file names and shows them in the display language (the
+/// folder's desktop.ini names them). Listed by file name, they stood in "All apps" in English beside a Russian Windows.
+/// The file name is compared first, so only the few shortcuts left over are asked about.
+fn not_listed_by_shown_name(apps: &[App], shortcuts: Vec<(String, PathBuf)>, shown: impl Fn(&Path) -> Option<String>) -> Vec<(String, PathBuf)> {
+    let left = not_listed(apps, shortcuts).into_iter().map(|(stem, link)| (shown(&link).unwrap_or(stem), link)).collect();
+    not_listed(apps, left)
+}
+
+/// The name Windows shows for a file: a shortcut without its `.lnk`, in the display language where its folder gives one.
+fn shown_name(file: &Path) -> Option<String> {
+    let w = wide(file);
+    let item: IShellItem = unsafe { SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None) }.ok()?;
+    display(&item, SIGDN_NORMALDISPLAY)
+}
+
 type TargetArgs = (Option<PathBuf>, Option<String>);
 
 /// Whether the program an entry points at has been uninstalled: a `.exe` on a lettered drive that is there, while the file is
@@ -123,7 +140,7 @@ fn program_is_gone(target: Option<&Path>) -> bool {
 /// HyperTask's entries made at 02:27 were still missing from it minutes later (2026-12-16), so a program installed in shell mode
 /// was never found by Start's search. A shortcut to a document or web page is left out, as in [`list`].
 fn unlisted_shortcuts(apps: &[App], known: &mut HashMap<String, TargetArgs>) -> Vec<App> {
-    not_listed(apps, start_menu_shortcuts(&crate::apps_direct::start_menu_roots()))
+    not_listed_by_shown_name(apps, start_menu_shortcuts(&crate::apps_direct::start_menu_roots()), shown_name)
         .into_iter()
         .filter_map(|(name, link)| {
             let info = crate::shortcut::resolve(&link).ok()?;
@@ -590,6 +607,23 @@ fn launch_directly(app: &App) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_shortcut_is_listed_by_the_name_windows_shows() {
+        let apps = [super::App { name: "Таблица символов".into(), id: "charmap".into() }];
+        let links = vec![
+            ("Character Map".to_string(), std::path::PathBuf::from(r"C:\s\Character Map.lnk")),
+            ("Steps Recorder".to_string(), std::path::PathBuf::from(r"C:\s\Steps Recorder.lnk")),
+            ("Tool".to_string(), std::path::PathBuf::from(r"C:\s\Tool.lnk")),
+        ];
+        let got = super::not_listed_by_shown_name(&apps, links, |p| match p.file_stem()?.to_str()? {
+            "Character Map" => Some("Таблица символов".into()),
+            "Steps Recorder" => Some("Средство записи действий".into()),
+            _ => None,
+        });
+        let names: Vec<_> = got.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["Средство записи действий", "Tool"]);
+    }
+
     #[test]
     fn a_store_app_is_activated_first_only_without_explorer() {
         let notepad = "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App";

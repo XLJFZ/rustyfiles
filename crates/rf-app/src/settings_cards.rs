@@ -136,8 +136,7 @@ pub(crate) fn cards(id: &'static str, p: &Palette, cards: Vec<Card>, enabled: bo
             // (a long name, which three lines may cut in some language, is said whole in the tip when the card has none of its own)
             let tip = c.tip.clone().or_else(|| (c.label.chars().count() > 36).then(|| c.label.clone()));
             let label = c.label.clone();
-            v_flex()
-                .id((id, i))
+            rf_ui::a11y::radio(v_flex().id((id, i)), label.clone(), selected)
                 .relative()
                 .min_w_0()
                 .min_h(px(CARD_MIN_H))

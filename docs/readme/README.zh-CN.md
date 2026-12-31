@@ -85,6 +85,7 @@
 > 已安装的副本会从 Releases 自动更新。rustyfiles.org 等网站，以及其他账号下的本仓库副本，都不是我的；rustyfiles.org 提供的下载文件也不是我们的文件。
 > rustyfiles 的任何人都不会请你把命令粘贴到 PowerShell 或“运行”框中来安装或修复：凡是这样要求的评论或消息，都是恶意软件。GitHub 会在每个发布文件旁边显示其 SHA-256，
 > 每个版本的发布说明末尾都附有它的 VirusTotal 扫描结果。
+> rustyfiles 没有 Telegram 群组或频道：在那里提供“测试版”的群组不是我们的。除 GitHub 外，我们在 [Discord](https://discord.gg/rustyfiles), [X](https://x.com/rustyfilesapp), [Reddit](https://www.reddit.com/r/rustyfilesapp/) 和 [YouTube](https://www.youtube.com/@rustyfilesapp)。
 
 <p align="center">
   <a href="https://trendshift.io/repositories/346358?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-346358"><img alt="rustyfiles 登上 Trendshift：当日热门仓库" src="https://trendshift.io/api/badge/trendshift/repositories/346358/daily" width="250" height="55"></a>
@@ -374,7 +375,7 @@ rustyfiles 自己的下载管理器，以附加组件形式提供：设置 › �
 - **HyperIsland**（设置 › 程序坞与桌面 › 应用，默认关闭）：中间的岛上方会浮现一个胶囊，显示刚刚发生的变化：音量、亮度、刚开始播放的歌曲（带进度拖动条）、耳机、充电器、键盘语言、可以安全移除的 U 盘，以及耗时较长的复制、移动和下载及其进度。
 - **表情面板和剪贴板历史。** <kbd>Win</kbd>+<kbd>.</kbd> 打开我们自己的表情、颜文字和符号面板，可以用你的语言搜索，并沿用你的主题和窗口材质。在外壳模式下，<kbd>Win</kbd>+<kbd>V</kbd> 显示剪贴板历史，每张复制的图片都有一个小缩略图。可在 设置 › 键盘和鼠标 › 全局快捷键 中开启它们。
 - **作为外壳。** 没有资源管理器时，<kbd>Win</kbd>+<kbd>R</kbd>、<kbd>Win</kbd>+<kbd>I</kbd> 和 <kbd>Win</kbd>+<kbd>Space</kbd> 仍可使用，Windows 设置可以打开，截图可用 <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>、控制中心的按钮或 `rustyfiles --snip` 进行；它的通知可以复制图片里的文字，由 Windows 自带的 OCR 识别。
-- **HyperMouse**（默认关闭）：指针移动时会产生模糊拖影，摇动鼠标时指针会变大。
+- **HyperMouse**（默认关闭）：指针移动时会产生模糊拖影，摇动鼠标时指针会变大。运动模糊的灵感来自 [zox](https://github.com/Tcpzox) 的想法。
 - **每台显示器的亮度。** Windows 只为笔记本电脑自带的屏幕提供滑块；Dock 的控制中心则为每台显示器提供一个。外接显示器通过 DDC/CI 进行设置，过去十五年里几乎所有桌面显示器都支持通过 DisplayPort、HDMI 和 DVI 使用它。
   如果某台显示器没有滑块，请检查其自身菜单中是否已开启 DDC/CI；部分扩展坞、KVM 切换器和转接器不会传递该信号。
 
@@ -562,6 +563,7 @@ rustyfiles 还很年轻，其作者每天都用它来代替资源管理器。mac
 ## 收录情况
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/)，作为文件资源管理器的替代品
+- [TechSpot Downloads](https://www.techspot.com/downloads/7958-rustyfiles.html)
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity)，位于 Productivity 分类中
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager)，位于 File manager 分类中
 - [Scoop](https://scoop.sh)，来自其自有的 bucket（参见 [安装](#安装)）

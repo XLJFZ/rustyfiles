@@ -47,17 +47,16 @@ pub struct Multi {
 }
 
 impl Multi {
-    /// [`Multi::shown`] for the item that had the name `old`.
+    /// The name a row shows for the item that had the name `old`.
     pub fn shown_named(&self, old: &str, modified_ms: i64, created_ms: i64) -> Option<String> {
-        let ei = self.items.iter().find(|i| i.old == old)?.ei;
-        self.shown(ei, modified_ms, created_ms)
+        let k = self.items.iter().position(|i| i.old == old)?;
+        Some(self.shown_at(k, modified_ms, created_ms))
     }
 
-    /// The name `ei` would get now, as its row shows it (tokens filled in), when it is one of the items.
-    pub fn shown(&self, ei: u32, modified_ms: i64, created_ms: i64) -> Option<String> {
-        let k = self.items.iter().position(|i| i.ei == ei)?;
+    /// Numbers follow the order when F2 was pressed, even if the folder has since been listed again.
+    fn shown_at(&self, k: usize, modified_ms: i64, created_ms: i64) -> String {
         let text = &self.items[k].text;
-        Some(if self.tokens { rename::fill_tokens(text, k as i64 + 1, modified_ms, created_ms) } else { text.clone() })
+        if self.tokens { rename::fill_tokens(text, k as i64 + 1, modified_ms, created_ms) } else { text.clone() }
     }
 }
 
@@ -221,10 +220,10 @@ impl FolderView {
         let fix = cx.global::<crate::settings::Settings>().fix_name_characters;
         let mut pairs: Vec<(String, String)> = Vec::new();
         let mut problems: Vec<String> = Vec::new();
-        for it in &m.items {
+        for (k, it) in m.items.iter().enumerate() {
             let e = self.entry(it.ei);
             let old = self.name_on_disk(it.ei);
-            let shown = m.shown(it.ei, e.modified_ms, e.created_ms).unwrap_or_default();
+            let shown = m.shown_at(k, e.modified_ms, e.created_ms);
             let mut text = shown.trim().to_string();
             if fix {
                 text = rename::tidy_name(&text);
@@ -333,21 +332,36 @@ impl FolderView {
 }
 
 fn rebind_multi_indices(m: &mut Multi, entries: &[rf_core::Entry]) -> bool {
-    let lead_old = m.items.iter().find(|i| i.ei == m.lead).map(|i| i.old.as_str());
-    let Some(lead_idx) = lead_old.and_then(|n| entries.iter().position(|e| e.name.as_ref() == n)) else {
-        return false;
-    };
+    let Some(lead) = m.items.iter().position(|i| i.ei == m.lead) else { return false };
+    // A refresh during a large rename used to search the whole listing for each selected name.
+    // Look up just those names in one pass. For a few items the direct searches cost less.
+    let indices = (m.items.len() > 16).then(|| {
+        let mut wanted: std::collections::HashMap<_, _> = m.items.iter().map(|it| (it.old.as_str(), None)).collect();
+        let mut left = wanted.len();
+        for (ei, e) in entries.iter().enumerate() {
+            if let Some(slot) = wanted.get_mut(e.name.as_ref()) && slot.is_none() {
+                *slot = Some(ei as u32);
+                left -= 1;
+                if left == 0 {
+                    break;
+                }
+            }
+        }
+        wanted
+    });
     let mut new_eis = Vec::with_capacity(m.items.len());
     for it in &m.items {
-        let Some(idx) = entries.iter().position(|e| e.name.as_ref() == it.old.as_str()) else {
-            return false;
+        let ei = match &indices {
+            Some(by_name) => by_name[it.old.as_str()],
+            None => entries.iter().position(|e| e.name.as_ref() == it.old.as_str()).map(|i| i as u32),
         };
-        new_eis.push(idx as u32);
+        let Some(ei) = ei else { return false };
+        new_eis.push(ei);
     }
+    m.lead = new_eis[lead];
     for (it, ei) in m.items.iter_mut().zip(new_eis) {
         it.ei = ei;
     }
-    m.lead = lead_idx as u32;
     true
 }
 
@@ -359,6 +373,29 @@ mod tests {
 
     fn entry(name: &str) -> Entry {
         Entry::new(name, EntryKind::File, 0, 0, 0, 0)
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_same_file_under_the_cursor_and_the_original_numbering() {
+        let items = (0..20).map(|i| Item {
+            ei: i, old: format!("Photo{i}.jpg"), text: "{n:02}.jpg".into(), hidden_ext: None, shown_ext: ".jpg".into(),
+        }).collect();
+        let mut m = Multi { lead: 5, items, before: String::new(), tokens: true };
+        let mut entries: Vec<_> = m.items.iter().rev().map(|it| entry(&it.old)).collect();
+        entries.insert(0, entry("photo5.jpg"));
+        entries.push(entry("Photo5.jpg"));
+        assert!(rebind_multi_indices(&mut m, &entries));
+        assert_eq!(m.lead, 15);
+        assert_eq!(m.shown_named("Photo5.jpg", 0, 0).as_deref(), Some("06.jpg"));
+        for (k, item) in m.items.iter().enumerate() {
+            assert_eq!(item.ei as usize, 20 - k);
+            assert_eq!(m.shown_at(k, 0, 0), format!("{:02}.jpg", k + 1));
+        }
+
+        entries.remove(1);
+        assert!(!rebind_multi_indices(&mut m, &entries));
+        assert_eq!(m.lead, 15);
+        assert_eq!(m.items[0].ei, 20);
     }
 
     #[test]

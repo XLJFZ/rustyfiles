@@ -198,8 +198,7 @@ pub fn switch_track(id: ElementId, p: &Palette, on: bool, disabled: bool, toggle
             s
         });
     }
-    let mut track = div()
-        .id(id)
+    let mut track = rf_ui::a11y::switch(div().id(id), if on { crate::t!("Açık") } else { crate::t!("Kapalı") }, on, !disabled)
         .group(group)
         // Tab reaches the switch, Enter / Space flips it (as the classic one)
         .tab_index(0)

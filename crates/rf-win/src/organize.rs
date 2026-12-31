@@ -599,6 +599,8 @@ fn move_into(src: &Path, dest: &Path, created: &mut Vec<PathBuf>) -> Result<Path
 pub struct UndoReport {
     pub restored: usize,
     pub failed: Vec<Failure>,
+    /// What the next Undo or Redo may take back. A failed move can have someone else's file in its place.
+    pub done: Record,
 }
 
 /// Puts the moved files back (newest first) and removes the folders the run made, when they are
@@ -606,6 +608,7 @@ pub struct UndoReport {
 /// The Recycle Bin part of the record is for the caller (the shell restores it).
 pub fn undo_moves(rec: &Record) -> UndoReport {
     let mut out = UndoReport::default();
+    out.done.token = rec.token;
     for (from, to) in rec.moves.iter().rev() {
         let fail = |out: &mut UndoReport, m: &'static str| out.failed.push(Failure { path: to.clone(), message: m.to_string() });
         if std::fs::symlink_metadata(verbatim(to)).is_err() {
@@ -620,10 +623,12 @@ pub fn undo_moves(rec: &Record) -> UndoReport {
             let _ = std::fs::create_dir_all(verbatim(dir));
         }
         match move_no_replace(to, from) {
-            Ok(()) => out.restored += 1,
+            Ok(()) => out.done.moves.push((from.clone(), to.clone())),
             Err(e) => out.failed.push(Failure { path: to.clone(), message: e.to_string() }),
         }
     }
+    out.done.moves.reverse();
+    out.restored = out.done.moves.len();
     for d in rec.created_dirs.iter().rev() {
         // (fails while anything is inside: that is wanted)
         remove_empty_dir(d);
@@ -634,21 +639,22 @@ pub fn undo_moves(rec: &Record) -> UndoReport {
 /// Does the moves of the record again (after an undo).
 pub fn redo_moves(rec: &Record) -> UndoReport {
     let mut out = UndoReport::default();
-    let mut created = Vec::new();
+    out.done.token = rec.token;
     for (from, to) in &rec.moves {
         if std::fs::symlink_metadata(verbatim(from)).is_err() || std::fs::symlink_metadata(verbatim(to)).is_ok() {
             out.failed.push(Failure { path: from.clone(), message: tx("Dosya taşınamadı").to_string() });
             continue;
         }
         let r = match to.parent() {
-            Some(dir) => ensure_dir(dir, &mut created).and_then(|_| move_no_replace(from, to)),
+            Some(dir) => ensure_dir(dir, &mut out.done.created_dirs).and_then(|_| move_no_replace(from, to)),
             None => move_no_replace(from, to),
         };
         match r {
-            Ok(()) => out.restored += 1,
+            Ok(()) => out.done.moves.push((from.clone(), to.clone())),
             Err(e) => out.failed.push(Failure { path: from.clone(), message: e.to_string() }),
         }
     }
+    out.restored = out.done.moves.len();
     out
 }
 
@@ -1148,6 +1154,27 @@ mod tests {
         let r = redo_moves(&rep.record);
         assert_eq!((r.restored, r.failed.len()), (3, 0), "{r:?}");
         assert!(d.p(r"hedef\Arşiv\jpg\a.jpg").exists() && d.p("yeni c.pdf").exists());
+    }
+
+    #[test]
+    fn undo_and_redo_skip_files_the_organizer_could_not_move_last_time() {
+        let d = Dir::new("partial-undo");
+        let moved = |name: &str| (d.p(name), d.write(&format!(r"sorted\{name}"), name));
+        let (a, b, c) = (moved("a"), moved("b"), moved("c"));
+        let rec = Record { token: 7, moves: vec![a.clone(), b.clone(), c.clone()], created_dirs: vec![d.p("sorted")], ..Default::default() };
+        d.write("b", "other");
+        let undo = undo_moves(&rec);
+        assert_eq!(undo.done.moves, vec![a.clone(), c.clone()]);
+        std::fs::rename(&b.1, d.p("aside")).unwrap();
+        d.write(r"sorted\c", "another");
+        let redo = redo_moves(&undo.done);
+        assert_eq!(redo.done.token, rec.token);
+        assert_eq!(redo.done.moves, vec![a]);
+        assert!(redo.done.created_dirs.is_empty());
+        assert_eq!(std::fs::read_to_string(&b.0).unwrap(), "other");
+        std::fs::rename(&c.0, d.p("also-aside")).unwrap();
+        assert_eq!(undo_moves(&redo.done).restored, 1);
+        assert_eq!(std::fs::read_to_string(&c.1).unwrap(), "another");
     }
 
     #[test]

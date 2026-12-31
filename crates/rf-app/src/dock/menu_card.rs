@@ -48,8 +48,8 @@ pub(crate) fn card(p: &Palette, s: &Settings, live: bool) -> Div {
     let (accent, border, hover, pressed, secondary) = (p.accent, p.border, p.hover, p.pressed, p.text_secondary);
     let chips = Hideable::ALL.into_iter().map(|row| {
         let shown = !s.dock_app_menu_hidden.iter().any(|h| h == row.key());
-        h_flex()
-            .id(SharedString::from(format!("dock-menu-row-{}", row.key())))
+        let label = name(row);
+        rf_ui::a11y::checkbox(h_flex().id(SharedString::from(format!("dock-menu-row-{}", row.key()))), label.clone(), shown)
             .h(px(28.))
             .px_2p5()
             .gap_1p5()
@@ -61,7 +61,7 @@ pub(crate) fn card(p: &Palette, s: &Settings, live: bool) -> Div {
             .text_sm()
             .when(!shown, |d| d.text_color(secondary))
             .child(Icon::new(if shown { L::Check } else { L::EyeOff }).size(icon::SM))
-            .child(name(row))
+            .child(label)
             .when(live, |d| {
                 d.cursor_pointer()
                     .hover(move |d| d.bg(pressed))

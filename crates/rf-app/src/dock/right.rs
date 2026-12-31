@@ -31,11 +31,14 @@ use rf_win::dock::monitors::Content;
 use rf_win::dock::panel as geo;
 use rf_win::dock::status_order::{self, Status};
 use rf_win::dock::tray_strip::{self as ts, PointerButton, Press, Step};
+use rf_win::sysstatus::brightness::BrightnessSnapshot;
 use rf_win::sysstatus::netspeed;
 use rf_win::sysstatus::network::NetworkSnapshot;
 
 use super::backdrop::IslandGlass;
 use super::host::{Kind, MonId};
+use super::clip_strip::{self, ClipStrip, Phase};
+use super::level_bar::{Kind as Bar, LevelBar};
 use super::look::Palette;
 use super::net_speed;
 use super::plan;
@@ -80,6 +83,12 @@ pub struct RightIsland {
     ime_icons: std::collections::HashMap<String, Option<std::sync::Arc<RenderImage>>>,
     /// A part of a wheel notch turned over the volume symbol and not used yet (a touchpad turns in small parts).
     vol_rest: f32,
+    /// The island as one bar, while the wheel is turned over a symbol and a moment after (`level_bar.rs`), and the count of its turns.
+    bar: Option<LevelBar>,
+    bar_serial: u64,
+    bright: Bright,
+    /// The clipboard history on the island, while the wheel is turned over the clock (`clip_strip.rs`).
+    clips: Clips,
     /// The network's speed as last read (`dock_network_speed`): `None` with the setting off, before the second reading and while no
     /// network card is up.
     speed: Option<net_speed::Texts>,
@@ -158,7 +167,7 @@ impl RightIsland {
             })
             .detach();
         }
-        let mut island = RightIsland { glass, mon, content, lines, seconds: clock_seconds_on(cx), clock_task: None, reported, tray_extra: 0.0, focus: None, drives_read: false, status_press: None, lang: Default::default(), lang_task: None, vol_rest: 0.0, tip_on: None, desktop_hold: None, ime_icons: Default::default(), speed: None, speed_task: None, tray_turn: rf_win::dock::grow::Motion::closed(), controls_from: None, controls_open: false, clock_measure: None };
+        let mut island = RightIsland { glass, mon, content, lines, seconds: clock_seconds_on(cx), clock_task: None, reported, tray_extra: 0.0, focus: None, drives_read: false, status_press: None, lang: Default::default(), lang_task: None, vol_rest: 0.0, bar: None, bar_serial: 0, bright: Bright::default(), clips: Clips::default(), tip_on: None, desktop_hold: None, ime_icons: Default::default(), speed: None, speed_task: None, tray_turn: rf_win::dock::grow::Motion::closed(), controls_from: None, controls_open: false, clock_measure: None };
         cx.observe_global::<super::sysstate::SysState>(|_, cx| cx.notify()).detach();
         island.start_clock(cx);
         island.network_speed_changed(cx);
@@ -226,7 +235,7 @@ impl RightIsland {
                 let changed = cx
                     .background_executor()
                     .spawn(async move {
-                        let mut empty = 0u8;
+                        let mut empty: u8 = if prev.no_window { 2 } else { 0 };
                         loop {
                             if !flag.load(std::sync::atomic::Ordering::Relaxed) {
                                 return None;
@@ -236,17 +245,7 @@ impl RightIsland {
                             // readings in a row it is the desktop, and the IME's mode becomes "×", as on Windows' taskbar)
                             empty = if now.no_window { empty.saturating_add(1) } else { 0 };
                             now.no_window = empty >= 2;
-                            let same = now.no_window == prev.no_window
-                                && now.layouts == prev.layouts
-                                && now.methods == prev.methods
-                                && now.has_ime == prev.has_ime
-                                && ((now.code == prev.code
-                                    && now.ime == prev.ime
-                                    && now.mode == prev.mode
-                                    && now.ime_layout == prev.ime_layout
-                                    && now.tool == prev.tool)
-                                    || now.code.is_empty());
-                            if !same {
+                            if !language_poll_same(&prev, &now) {
                                 return Some(now);
                             }
                             timers.timer(if now.shown() { LANG_EVERY } else { LANG_IDLE }).await;
@@ -256,6 +255,8 @@ impl RightIsland {
                 let Some(now) = changed else { break };
                 let Ok(kept) = this.update(cx, |me, cx| me.set_language(now, cx)) else { break };
                 last = kept;
+                // Wait before polling again so a normalisation difference in `set_language` can never turn into a 0 ms spin (#8303).
+                cx.background_executor().timer(if last.shown() { LANG_EVERY } else { LANG_IDLE }).await;
             }
         })
     }
@@ -1177,6 +1178,22 @@ fn filled_bolt(color: Hsla, size: f32) -> gpui::AnyElement {
     .into_any_element()
 }
 
+/// Whether a polled reading `now` yields the same indicator state as `prev` after [`RightIsland::set_language`]
+/// applies its normalisation: an elevated or busy foreground window that cannot answer `WM_IME_CONTROL` returns an
+/// empty `ime` which `set_language` keeps as `prev.ime` (#7520, #8303), so treating it as changed would spin the poller.
+fn language_poll_same(prev: &rf_win::inputlang::Current, now: &rf_win::inputlang::Current) -> bool {
+    let ime_kept = RightIsland::ime_mode_kept(prev, now);
+    now.no_window == prev.no_window
+        && now.layouts == prev.layouts
+        && now.methods == prev.methods
+        && now.has_ime == prev.has_ime
+        && (now.code.is_empty()
+            || (now.code == prev.code
+                && now.ime_layout == prev.ime_layout
+                && now.tool == prev.tool
+                && (ime_kept || (now.ime == prev.ime && now.mode == prev.mode))))
+}
+
 /// Whether the right island needs continuous input-language polling: HyperIsland announces a switch, over a full-screen window
 /// too, or the button is there and no full-screen window hides it.
 fn language_poll_needed(mon: MonId, cx: &App) -> bool {
@@ -1322,8 +1339,7 @@ pub(super) fn show_desktop_on(cx: &App) -> bool {
 /// The "Show desktop" strip: a thin bar with a hairline on its left, as at the end of Windows' taskbar. A click minimizes every window
 /// and shows the desktop, the next one brings them back (Win+D's own toggle, `shell::keylayer`).
 fn show_desktop_strip(pal: Palette, k: f32, vertical: bool) -> Stateful<Div> {
-    div()
-        .id("dock-show-desktop")
+    rf_ui::a11y::button(div().id("dock-show-desktop"), crate::t!("Masaüstünü göster"))
         .when(!vertical, |d| d.ml(px(plan::RIGHT_GAP * k)).w(px((plan::SHOW_DESKTOP_W + plan::SIDE_PAD) * k)).mr(px(-plan::SIDE_PAD * k)).h(px(plan::BUTTON * k)))
         .when(vertical, |d| d.mt(px(plan::RIGHT_GAP * k)).h(px((plan::SHOW_DESKTOP_W + plan::SIDE_PAD) * k)).mb(px(-plan::SIDE_PAD * k)).w(px(plan::BUTTON * k)))
         .flex_shrink_0()
@@ -1367,8 +1383,11 @@ fn bell_button(pal: Palette, badge: Option<usize>, k: f32, on_click: impl Fn(&mu
     // the accent the app wears (Settings > Appearance moves it, and the Windows accent is the default) with the colour that goes on
     // it, as the dock's panels take their pair: `Look`'s two colours.
     let look = super::panel_parts::Look::of(pal);
-    div()
-        .id("dock-bell")
+    let label = match badge {
+        Some(count) => format!("{} ({})", crate::t!("Bildirimler"), badge_text(count)),
+        None => crate::t!("Bildirimler").to_string(),
+    };
+    rf_ui::a11y::button(div().id("dock-bell"), label)
         .relative()
         .size(px(plan::BUTTON * k))
         .flex()
@@ -1413,22 +1432,29 @@ impl RightIsland {
     /// The wheel was turned over the volume symbol: the system's volume goes 2 % up or down a notch, as over Windows' own symbol (issue
     /// 136). An upward turn lifts the mute so the level can grow (issue 3420). A downward turn leaves the mute as it is.
     fn volume_scrolled(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
-        let lines = match ev.delta {
-            ScrollDelta::Lines(p) => if p.y != 0.0 { p.y } else { p.x },
-            ScrollDelta::Pixels(p) => f32::from(p.y) / 16.0,
-            // (a wheel set to one screen at a time: a page is one notch)
-        };
-        let notches = rf_win::appvolume::take_notches(&mut self.vol_rest, rf_win::appvolume::notches_of_lines(lines, rf_win::appvolume::wheel_lines()));
+        let notches = wheel_notches(&mut self.vol_rest, ev);
         if notches == 0 {
             return;
         }
-        let Some((after, muted)) = turn_system_volume(notches, wheel_step(cx.try_global::<crate::settings::Settings>(), true)) else { return };
+        let step = wheel_step(cx.try_global::<crate::settings::Settings>(), true);
+        if self.volume_on_bar(notches, step, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        // (a dock at the screen's side has no room for the bar: the tip says the level, and HyperIsland would say it a second time)
+        let tell = !(bar_wanted(cx) && super::host::vertical(cx));
+        let Some((after, muted)) = turn_system_volume(notches, step, tell) else { return };
         cx.stop_propagation();
         // the tip above the symbol says the new level at once (the snapshot may not have it yet)
-        if self.tip_on == Some(OwnTip::Status(Status::Volume))
-            && let Some(mut anchor) = self.own_anchor(OwnTip::Status(Status::Volume), cx)
+        self.tip_says(Status::Volume, volume_tip(Some((after, muted))), cx);
+    }
+
+    /// The tip of `which`, while it is up, says `text`.
+    fn tip_says(&self, which: Status, text: String, cx: &mut Context<Self>) {
+        if self.tip_on == Some(OwnTip::Status(which))
+            && let Some(mut anchor) = self.own_anchor(OwnTip::Status(which), cx)
         {
-            anchor.text = volume_tip(Some((after, muted)));
+            anchor.text = text;
             // After this update, not inside it (issue 193, the dock crashed on a wheel turn over the volume): showing the tip reads
             // this island (its glass), and the toolkit stops the process for a read of an island that is being updated.
             cx.defer(move |cx| {
@@ -1437,18 +1463,500 @@ impl RightIsland {
             });
         }
     }
+
+    /// Whether the island can become the bar for `which` now: its symbol is on it, it lies along a level edge, and no panel has grown
+    /// out of it.
+    fn bar_fits(&self, which: Status, cx: &App) -> bool {
+        !super::host::vertical(cx)
+            && super::panel::open_on(self.mon, cx).is_none()
+            && super::grow_host::island_fade(self.mon, Kind::Right, cx).is_none()
+            && self.status_buttons(cx).contains(&which)
+    }
+
+    /// Turns the system's volume and shows the level on this island. False, with nothing turned, when the bar is off or has no room.
+    /// Also for the wheel over an app's icon that turns the system's volume (`middle.rs`): the level is the system's, not the app's.
+    pub(super) fn volume_on_bar(&mut self, notches: i32, step: u8, cx: &mut Context<Self>) -> bool {
+        if !bar_wanted(cx) || !self.bar_fits(Status::Volume, cx) {
+            return false;
+        }
+        let Some(before) = rf_win::sysstatus::audio::snapshot().filter(|s| s.available).map(|s| s.volume) else { return false };
+        // (not told to HyperIsland: it opened beside the bar with the same number)
+        let Some((after, muted)) = turn_system_volume(notches, step, false) else { return false };
+        self.show_bar(Bar::Volume, &[before], &[after], muted, cx);
+        true
+    }
+
+    /// The wheel was turned over the network symbol: with its switch on, every display that answers goes a step brighter or darker.
+    /// The displays are asked when the first notch comes (DDC/CI takes its time, on a thread of its own); what is turned meanwhile
+    /// counts from their answer on.
+    fn brightness_scrolled(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        if !cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_network_brightness) {
+            return;
+        }
+        let notches = wheel_notches(&mut self.bright.rest, ev);
+        if notches == 0 {
+            return;
+        }
+        cx.stop_propagation();
+        self.bright.waiting += notches;
+        if self.bright.screens.is_none() {
+            let external = cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.dock_monitor_brightness);
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<Vec<BrightnessSnapshot>>();
+            self.bright.read = false;
+            self.bright.screens = Some(rf_win::sysstatus::brightness::open_all(external, move |list| {
+                let _ = tx.unbounded_send(list.to_vec());
+            }));
+            cx.spawn(async move |this, cx| {
+                use futures::StreamExt as _;
+                let Some(list) = rx.next().await else { return };
+                let _ = this.update(cx, |me, cx| {
+                    me.bright.levels = list.iter().enumerate().filter(|(_, s)| s.available).map(|(i, s)| (i, *s, s.fraction())).collect();
+                    me.bright.read = true;
+                    me.turn_brightness(cx);
+                });
+            })
+            .detach();
+        }
+        self.turn_brightness(cx);
+        // the displays are let go a while after the last turn: their own buttons may change them, and that cannot be heard
+        self.bright.serial += 1;
+        let serial = self.bright.serial;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SCREENS_FOR).await;
+            let _ = this.update(cx, |me, _| {
+                if me.bright.serial == serial {
+                    me.bright = Bright { serial, ..Default::default() };
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The notches turned so far go to the displays, once they have answered.
+    fn turn_brightness(&mut self, cx: &mut Context<Self>) {
+        if !self.bright.read {
+            return;
+        }
+        let notches = std::mem::take(&mut self.bright.waiting);
+        let before: Vec<f32> = self.bright.levels.iter().map(|(_, _, l)| *l).collect();
+        if notches == 0 || before.is_empty() {
+            return;
+        }
+        let after = super::level_bar::step_all(&before, notches);
+        for ((i, snap, level), now) in self.bright.levels.iter_mut().zip(&after) {
+            *level = *now;
+            if let Some(screens) = &self.bright.screens {
+                screens.set(*i, snap.value_at(*now));
+            }
+        }
+        super::hyperisland::sources::note_dock_brightness();
+        if self.bar_fits(Status::Network, cx) {
+            self.show_bar(Bar::Brightness, &before, &after, false, cx);
+        } else {
+            let levels: Vec<String> = after.iter().map(|l| format!("{} %", (l * 100.0).round() as u32)).collect();
+            self.tip_says(Status::Network, format!("{}: {}", crate::t!("Parlaklık"), levels.join(" / ")), cx);
+        }
+    }
+
+    /// The island becomes the bar (or stays it) with the levels gone from `before` to `after`, and is itself again a moment after the
+    /// last turn.
+    fn show_bar(&mut self, kind: Bar, before: &[f32], after: &[f32], muted: bool, cx: &mut Context<Self>) {
+        let (now, animate) = (super::backdrop::now_ms(), crate::settings::animations());
+        if !self.bar.as_ref().is_some_and(|b| b.kind == kind && !b.gone(now)) {
+            self.bar = Some(LevelBar::new(kind, before));
+        }
+        let Some(bar) = self.bar.as_mut() else { return };
+        // (a new bar's count starts again: the timer of the one before it must not close it)
+        self.bar_serial += 1;
+        bar.turned(after, muted, now, animate);
+        bar.serial = self.bar_serial;
+        let serial = self.bar_serial;
+        // (the symbol the tip hangs over is on its way, and the bar says what the tip would)
+        if self.tip_on.take().is_some() {
+            cx.defer(|cx| super::tray_tip::hover(None, cx));
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(super::level_bar::STAY_MS)).await;
+            let _ = this.update(cx, |me, cx| {
+                if me.bar_serial == serial {
+                    me.close_bar(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The wheel was turned over the clock, or anywhere on the island once the strip is on it: the next copied entry, or the one before.
+    fn clock_scrolled(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        if !cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_clock_clips) {
+            return;
+        }
+        // (down the wheel is down the list)
+        let down = -wheel_notches(&mut self.clips.rest, ev);
+        if down == 0 {
+            return;
+        }
+        cx.stop_propagation();
+        if let Some(strip) = self.clips.strip.as_mut().filter(|s| s.phase() != Phase::Leaving) {
+            strip.turn(down, super::backdrop::now_ms(), crate::settings::animations());
+            cx.notify();
+            return;
+        }
+        self.clips.waiting = (self.clips.waiting + down).max(0);
+        if self.clips.waiting == 0 || self.clips.loading {
+            return;
+        }
+        let Some(rows) = crate::clip_panel::snapshot(cx) else {
+            self.clips.waiting = 0;
+            return;
+        };
+        self.clips.loading = true;
+        cx.spawn(async move |this, cx| {
+            let mut rows = rows.await;
+            // (the newest first, a pinned one at its own time: the panel lists those on top)
+            rows.sort_by_key(|r| std::cmp::Reverse((r.at_ms, r.id)));
+            let _ = this.update(cx, |me, cx| me.open_clips(rows, cx));
+        })
+        .detach();
+    }
+
+    fn open_clips(&mut self, rows: Vec<crate::clip_panel::Row>, cx: &mut Context<Self>) {
+        self.clips.loading = false;
+        let down = std::mem::take(&mut self.clips.waiting);
+        let fits = !super::host::vertical(cx) && super::panel::open_on(self.mon, cx).is_none() && super::grow_host::island_fade(self.mon, Kind::Right, cx).is_none();
+        if rows.is_empty() || down == 0 || !fits {
+            return;
+        }
+        let mut strip = ClipStrip::new(rows);
+        strip.turn(down, super::backdrop::now_ms(), crate::settings::animations());
+        self.clips.strip = Some(strip);
+        self.bar = None;
+        // (the clock the tip hangs over is on its way out)
+        if self.tip_on.take().is_some() {
+            cx.defer(|cx| super::tray_tip::hover(None, cx));
+        }
+        cx.notify();
+        // Looked at while it is there: an entry rested on long enough, a tick shown long enough, and the pointer, whose leaving the
+        // toolkit does not tell when it never moved over the strip itself.
+        self.clips.watch = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+                if !this.update(cx, |me, cx| me.watch_clips(cx)).unwrap_or(false) {
+                    return;
+                }
+            }
+        }));
+        use futures::StreamExt as _;
+        self.clips.pictures = crate::clip_panel::file_pictures(cx).map(|mut made| {
+            cx.spawn(async move |this, cx| {
+                while let Some((id, picture)) = made.next().await {
+                    let shown = this.update(cx, |me, cx| {
+                        let Some(strip) = me.clips.strip.as_mut() else { return false };
+                        if let Some(row) = strip.rows.iter_mut().find(|r| r.id == id) {
+                            row.thumb = Some(picture);
+                            cx.notify();
+                        }
+                        true
+                    });
+                    if !shown.unwrap_or(false) {
+                        return;
+                    }
+                }
+            })
+        });
+    }
+
+    /// One look at the strip; false when it is over.
+    fn watch_clips(&mut self, cx: &mut Context<Self>) -> bool {
+        let (now, animate) = (super::backdrop::now_ms(), crate::settings::animations());
+        let away = rf_win::dock::hit::pointer_over_window(self.glass.borrow().hwnd()) == Some(false);
+        let Some(strip) = self.clips.strip.as_mut() else { return false };
+        match strip.phase() {
+            Phase::Leaving => {
+                // (an island that is not drawn would keep it)
+                if strip.gone(now) {
+                    self.clips.strip = None;
+                    self.clips.pictures = None;
+                    cx.notify();
+                    return false;
+                }
+            }
+            Phase::Copying => {}
+            Phase::Looking if away => {
+                strip.leave(now, animate);
+                cx.notify();
+            }
+            Phase::Copied if strip.told(now) => {
+                strip.leave(now, animate);
+                cx.notify();
+            }
+            Phase::Looking if strip.due(now) => self.copy_clip(cx),
+            Phase::Looking | Phase::Copied => {}
+        }
+        true
+    }
+
+    /// The entry the strip stands on goes to the clipboard.
+    fn copy_clip(&mut self, cx: &mut Context<Self>) {
+        let Some(strip) = self.clips.strip.as_mut().filter(|s| s.phase() == Phase::Looking) else { return };
+        let Some(id) = strip.current().map(|r| r.id) else { return };
+        strip.copying(super::backdrop::now_ms());
+        let copy = crate::clip_panel::copy_entry(id, cx);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let done = match copy {
+                Some(copy) => copy.await,
+                None => false,
+            };
+            let _ = this.update(cx, |me, cx| {
+                // (the same entry: one turned to meanwhile is not the copied one)
+                if let Some(strip) = me.clips.strip.as_mut().filter(|s| s.current().is_some_and(|r| r.id == id)) {
+                    strip.copied(done, super::backdrop::now_ms(), crate::settings::animations());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The entries of the strip and the outline that fills, over the island's row. The wheel and a click anywhere on it are the strip's.
+    fn clips_element(&self, strip: &ClipStrip<crate::clip_panel::Row>, pages: &[clip_strip::Page], now: u64, pal: Palette, k: f32, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let height = super::host::side_height_on(self.mon, cx);
+        let accent: Hsla = gpui::rgb(cx.try_global::<super::look::Env>().map_or(0x0078D4, |e| e.accent)).into();
+        let copied = strip.phase() == Phase::Copied;
+        let mut el = div().id("dock-clip-strip").absolute().inset_0().overflow_hidden();
+        for p in pages {
+            let Some(row) = p.page.checked_sub(1).and_then(|i| strip.rows.get(i)) else { continue };
+            let (icon, title) = crate::clip_panel::label(&row.shown);
+            let under = if copied { crate::t!("Kopyalandı").to_string() } else { copied_ago(row.at_ms) };
+            let picture = match row.thumb.clone() {
+                _ if copied => Icon::new(L::Check).size(px(18. * k)).text_color(accent).into_any_element(),
+                Some(t) => img(t).max_w(px(44. * k)).max_h(px((height - 14.) * k)).object_fit(ObjectFit::Contain).rounded(px(4. * k)).into_any_element(),
+                None => Icon::new(icon).size(px(STATUS_GLYPH * k)).text_color(pal.text().hsla()).into_any_element(),
+            };
+            el = el.child(
+                h_flex()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(p.below * height * k))
+                    .h(px(height * k))
+                    .pl(px(12. * k))
+                    .pr(px(16. * k))
+                    .gap(px(10. * k))
+                    .items_center()
+                    .opacity(p.alpha)
+                    .child(h_flex().flex_none().min_w(px(24. * k)).justify_center().child(picture))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().text_size(px(plan::CLOCK_TIME_SIZE * k)).line_height(px(plan::CLOCK_TIME_LINE * k)).child(title))
+                            .child(div().truncate().text_size(px(plan::CLOCK_DATE_SIZE * k)).line_height(px(plan::CLOCK_DATE_LINE * k)).text_color(pal.text_secondary().hsla()).child(under)),
+                    ),
+            );
+        }
+        let (filled, alpha) = strip.outline(now);
+        if filled > 0.0 && alpha > 0.0 {
+            let (line, radius) = (clip_strip::LINE * k, rf_win::dock::layout::radius() * k);
+            el = el.child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        // (inside the glass by half its width, so the island's edge cuts nothing off)
+                        let half = line / 2.0;
+                        let (w, h) = (f32::from(bounds.size.width) - line, f32::from(bounds.size.height) - line);
+                        let (x0, y0) = (f32::from(bounds.origin.x) + half, f32::from(bounds.origin.y) + half);
+                        for side in clip_strip::outline(w, h, radius - half, filled) {
+                            if side.len() < 2 {
+                                continue;
+                            }
+                            let points: Vec<Point<Pixels>> = side.iter().map(|(x, y)| point(px(x0 + x), px(y0 + y))).collect();
+                            let mut path = PathBuilder::stroke(px(line));
+                            path.add_polygon(&points, false);
+                            if let Ok(path) = path.build() {
+                                window.paint_path(path, accent.opacity(alpha));
+                            }
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
+        // (on its way back it takes nothing: the clock and the symbols are themselves again)
+        el.when(strip.phase() != Phase::Leaving, |d| {
+            d.occlude()
+                .on_scroll(cx.listener(|me, ev: &ScrollEvent, _, cx| me.clock_scrolled(ev, cx)))
+                .on_mouse_down(MouseButton::Left, cx.listener(|me, _, _, cx| {
+                    cx.stop_propagation();
+                    me.copy_clip(cx)
+                }))
+        })
+        .into_any_element()
+    }
+
+    fn close_bar(&mut self, cx: &mut Context<Self>) {
+        if let Some(bar) = self.bar.as_mut().filter(|b| b.is_open()) {
+            bar.close(super::backdrop::now_ms(), crate::settings::animations());
+            cx.notify();
+        }
+    }
+
+    /// Where the symbol of `which` stands on the island (dock units from its left edge), as `status_geo` places the buttons.
+    fn symbol_place(&self, which: Status, cx: &App) -> f32 {
+        let widths = self.status_widths(cx);
+        let i = self.status_buttons(cx).iter().position(|s| *s == which).unwrap_or(0);
+        plan::SIDE_PAD + self.tray_extra + widths[..i].iter().map(|w| w + plan::RIGHT_GAP).sum::<f32>()
+    }
+
+    /// The bar over the island's row, and the wheel over it: wherever the pointer is on the island, it goes on turning what it began
+    /// with. A click anywhere brings the island back at once, so nobody presses a symbol that cannot be seen.
+    fn bar_element(&self, bar: &LevelBar, look: &super::level_bar::Look, icons: (L, L), pal: Palette, k: f32, cx: &mut Context<Self>) -> gpui::AnyElement {
+        use super::level_bar::{SYMBOL_LEFT, TRACK_LEFT, TRACK_RIGHT, rows};
+        let (network, volume) = icons;
+        let kind = bar.kind;
+        let height = super::host::side_height_on(self.mon, cx);
+        let (ink, track) = (pal.text().hsla(), pal.text().hsla().opacity(0.24));
+        let own = self.symbol_place(if kind == Bar::Volume { Status::Volume } else { Status::Network }, cx);
+        let symbol = |icon: L, alpha: f32, turn: f32| {
+            div().absolute().inset_0().flex().items_center().justify_center().opacity(alpha).child(Icon::new(icon).rotate(radians(turn)).size(px(STATUS_GLYPH * k)).text_color(ink))
+        };
+        let swap = look.slide.clamp(0.0, 1.0);
+        let icon = div()
+            .absolute()
+            .left(px(look.symbol_x(own) * k))
+            .top(px((height - plan::BUTTON) / 2.0 * k))
+            .size(px(plan::BUTTON * k))
+            .map(|d| match kind {
+                Bar::Volume => d.child(symbol(volume, 1.0, 0.0)),
+                // the network's symbol turns into the sun on the way
+                Bar::Brightness => d.child(symbol(network, 1.0 - (swap * 2.0).min(1.0), 0.0)).child(symbol(L::Sun, (swap * 2.0 - 0.5).clamp(0.0, 1.0), (swap - 1.0) * std::f32::consts::FRAC_PI_2)),
+            });
+        let (n, row_h) = rows(look.levels.len(), height);
+        let (thick, text) = if n == 1 { (6.0, 13.0) } else { (5.0f32.min(row_h * 0.4), 12.0f32.min(row_h * 0.7)) };
+        let top = (height - row_h * n as f32) / 2.0;
+        // (the bar comes out of the symbol: its left end follows it)
+        let left = TRACK_LEFT + (look.symbol_x(own) - SYMBOL_LEFT).max(0.0);
+        let mut el = div().id("dock-level-bar").absolute().inset_0().overflow_hidden().child(icon);
+        for (i, (fill, level)) in look.levels.iter().take(n).enumerate() {
+            let y = top + row_h * i as f32;
+            el = el
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(left * k))
+                        .right(px(TRACK_RIGHT * k))
+                        .top(px((y + (row_h - thick) / 2.0) * k))
+                        .h(px(thick * k))
+                        .rounded_full()
+                        .bg(track)
+                        .opacity(look.bar)
+                        // (muted: the level it has is still told, faintly)
+                        .child(div().h_full().w(relative(*fill)).rounded_full().bg(if bar.muted { ink.opacity(0.45) } else { ink })),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .right(px(14.0 * k))
+                        .top(px(y * k))
+                        .h(px(row_h * k))
+                        .line_height(px(row_h * k))
+                        .text_size(px(text * k))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .font_features(clock_features())
+                        .whitespace_nowrap()
+                        .opacity(look.bar)
+                        .child(format!("{}%", (level * 100.0).round() as u32)),
+                );
+        }
+        // (on its way back it takes nothing: the symbols are themselves again)
+        el.when(bar.is_open(), |d| {
+            d.occlude()
+                .on_scroll(cx.listener(move |me, ev: &ScrollEvent, _, cx| match kind {
+                    Bar::Volume => me.volume_scrolled(ev, cx),
+                    Bar::Brightness => me.brightness_scrolled(ev, cx),
+                }))
+                .on_mouse_down(MouseButton::Left, cx.listener(|me, _, _, cx| {
+                    cx.stop_propagation();
+                    me.close_bar(cx)
+                }))
+        })
+        .into_any_element()
+    }
+}
+
+/// The clipboard history on the island (`clip_strip.rs`).
+#[derive(Default)]
+struct Clips {
+    strip: Option<ClipStrip<crate::clip_panel::Row>>,
+    /// The history is being read, and the notches turned meanwhile.
+    loading: bool,
+    waiting: i32,
+    /// A part of a notch not used yet.
+    rest: f32,
+    watch: Option<Task<()>>,
+    pictures: Option<Task<()>>,
+}
+
+/// "5 min ago" for an entry copied at `at_ms`, in the file list's words.
+fn copied_ago(at_ms: u64) -> String {
+    use rf_core::format::{Relative, ago};
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let minutes = (now.saturating_sub(at_ms) / 60_000) as i64;
+    match minutes {
+        0 => ago(Relative::Now, 0),
+        1..60 => ago(Relative::Minute, minutes),
+        60..1440 => ago(Relative::Hour, minutes / 60),
+        _ => ago(Relative::Day, minutes / 1440),
+    }
+}
+
+/// The displays the wheel over the network symbol turns, while it is used (`brightness_scrolled`).
+#[derive(Default)]
+struct Bright {
+    screens: Option<rf_win::sysstatus::brightness::Screens>,
+    /// They have answered.
+    read: bool,
+    /// Those that can be turned: the place in the list, the reading and the level now.
+    levels: Vec<(usize, BrightnessSnapshot, f32)>,
+    /// A part of a notch not used yet, and the notches turned before the displays answered.
+    rest: f32,
+    waiting: i32,
+    serial: u64,
+}
+
+/// How long the displays are kept after the last turn.
+const SCREENS_FOR: Duration = Duration::from_secs(20);
+
+/// The switch "the right island becomes a bar while the volume is turned" (on by default).
+fn bar_wanted(cx: &App) -> bool {
+    cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.dock_volume_bar)
+}
+
+/// The whole notches of this turn of the wheel; what is left of one is kept in `rest`.
+fn wheel_notches(rest: &mut f32, ev: &ScrollEvent) -> i32 {
+    let lines = match ev.delta {
+        ScrollDelta::Lines(p) => if p.y != 0.0 { p.y } else { p.x },
+        ScrollDelta::Pixels(p) => f32::from(p.y) / 16.0,
+        // (a wheel set to one screen at a time: a page is one notch)
+    };
+    rf_win::appvolume::take_notches(rest, rf_win::appvolume::notches_of_lines(lines, rf_win::appvolume::wheel_lines()))
 }
 
 /// Turns the system's volume by `notches` of the wheel: `step` % a notch (2 unless the user picked another) from the level Windows reports, and an upward turn lifts the mute
 /// so the level can grow (issue 3420). The new level and whether it is muted come back for the tip or the icon to show at once (the
 /// snapshot may not have it yet); `None` when there is no sound device to turn. The volume symbol of the right island and, with
 /// `dock_scroll_volume_overall`, the wheel over a dock icon both turn the system by this one rule (issue 3604).
-pub(super) fn turn_system_volume(notches: i32, step: u8) -> Option<(f32, bool)> {
+pub(super) fn turn_system_volume(notches: i32, step: u8, tell: bool) -> Option<(f32, bool)> {
     let now = rf_win::sysstatus::audio::snapshot().filter(|s| s.available)?;
     let after = rf_win::sysstatus::audio::step_towards(now.volume, volume_after_notches(now.volume, notches, step), now.steps);
     let unmute = wheel_unmutes(now.muted, notches, after);
-    // (the user's own change: HyperIsland shows it, as it does for the volume keys)
-    super::hyperisland::sources::note_user_change();
+    // (the user's own change: HyperIsland shows it, as it does for the volume keys, unless the dock itself does: `tell`)
+    if tell {
+        super::hyperisland::sources::note_user_change();
+    }
     rf_win::sysstatus::audio::set_volume(after);
     if unmute {
         rf_win::sysstatus::audio::set_muted(false);
@@ -1628,8 +2136,8 @@ impl Render for RightIsland {
         // the room kept so that 9:59 -> 10:00 does not move the island: that rest is left empty before the plate, not inside it)
         let clock_w = self.clock_measure.as_ref().map_or_else(|| self.clock_width(), |(_, _, _, w)| *w);
         let clock_rest = self.clock_width() - clock_w;
-        let clock = v_flex()
-            .id("dock-clock")
+        let clock_label = if self.lines.date.is_empty() { self.lines.time.clone() } else { format!("{} {}", self.lines.time, self.lines.date) };
+        let clock = rf_ui::a11y::toggle_button(v_flex().id("dock-clock"), clock_label, open == Some(super::panel::CALENDAR))
             // (the gap after the separator that follows the buttons; without buttons there is no separator)
             .when(!vertical, |d| d.ml(px((clock_rest + if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP }) * k)).w(px(clock_w * k)))
             .when(vertical, |d| d.mt(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w_full())
@@ -1652,7 +2160,42 @@ impl Render for RightIsland {
             })
             .on_hover(cx.listener(|me, on: &bool, _, cx| me.own_hover(OwnTip::Clock, *on, cx)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| super::tray_tip::press(cx))
-            .on_click(move |_, _, cx| open_calendar(mon, cx));
+            .on_click(move |_, _, cx| open_calendar(mon, cx))
+            // the wheel over it, with its switch on: the clipboard history
+            .on_scroll(cx.listener(|me, ev: &ScrollEvent, _, cx| me.clock_scrolled(ev, cx)));
+
+        // the island as one bar (`level_bar.rs`): its look now, and another frame while it moves. A panel that grows out of the
+        // island, or a dock that went to a side edge, ends it at once
+        let bar_now = super::backdrop::now_ms();
+        if self.bar.as_ref().is_some_and(|b| b.gone(bar_now) || vertical || grown.is_some()) {
+            self.bar = None;
+        }
+        let bar = self.bar.clone().map(|b| (b.look(bar_now), b));
+        if bar.as_ref().is_some_and(|(_, b)| b.moving(bar_now)) {
+            window.request_animation_frame();
+        }
+        let flying = bar.as_ref().map(|(_, b)| if b.kind == Bar::Volume { Status::Volume } else { Status::Network });
+        let row_alpha = bar.as_ref().map_or(1.0, |(l, _)| l.row);
+        let bar_el = bar.map(|(l, b)| self.bar_element(&b, &l, (network_icon, volume_icon), pal, k, cx));
+
+        // the clipboard history in the row's place (`clip_strip.rs`), ended by the same things
+        if self.clips.strip.as_ref().is_some_and(|s| s.gone(bar_now) || vertical || grown.is_some()) {
+            self.clips.strip = None;
+        }
+        // (taken for the drawing and put back: every entry would be copied for every frame otherwise)
+        let clips = self.clips.strip.take().map(|s| (s.pages(bar_now), s));
+        if clips.as_ref().is_some_and(|(_, s)| s.moving(bar_now)) {
+            window.request_animation_frame();
+        }
+        // (how far the row is up its strip, in island heights, and how opaque it still is)
+        let row_at = clips.as_ref().map(|(pages, _)| pages.iter().find(|p| p.page == 0).map_or((-1.0, 0.0), |p| (p.below, p.alpha)));
+        let row_alpha = row_alpha * row_at.map_or(1.0, |(_, a)| a);
+        let row_top = row_at.map(|(below, _)| below * super::host::side_height_on(self.mon, cx) * k);
+        let clips_el = clips.map(|(pages, s)| {
+            let el = self.clips_element(&s, &pages, bar_now, pal, k, cx);
+            self.clips.strip = Some(s);
+            el
+        });
 
         // The island's own buttons with a gap between two of them. One that is being dragged is faint, and a thin mark in the accent
         // colour stands where it would land (as in the tray strip beside them).
@@ -1673,12 +2216,17 @@ impl Render for RightIsland {
                     Status::Volume => icon_button("dock-volume", volume_icon, pal, k).into_any_element(),
                     Status::Battery => battery_button(cx, pal, k),
                 };
+                let status_label = match which {
+                    Status::ImeMode if self.ime_off() => crate::t!("IME devre dışı").to_string(),
+                    Status::ImeMode => self.lang.mode.map_or_else(|| self.lang.ime.clone(), |m| super::island_menu::mode_name(m).to_string()),
+                    Status::Language if self.lang.ime_layout => self.lang.tool.as_ref().map_or_else(|| super::status_card::name(which).to_string(), |t| t.name.clone()),
+                    _ => super::status_card::name(which).to_string(),
+                };
                 row = row.child(
-                    div()
+                    rf_ui::a11y::toggle_button(div().id(("dock-status", i)), status_label, lit == Some(which))
                         .when(!vertical, |d| d.ml(px(if i == 0 { 0.0 } else { plan::RIGHT_GAP } * k))).when(vertical, |d| d.mt(px(if i == 0 { 0.0 } else { plan::RIGHT_GAP } * k)))
                         .when(dragged.is_some_and(|(w, _)| w == which), |d| d.opacity(0.35))
                         .when(lit == Some(which), |d| d.rounded(px(8. * k)).bg(hover))
-                        .id(("dock-status", i))
                         .on_hover(cx.listener(move |me, on: &bool, _, cx| me.own_hover(OwnTip::Status(which), *on, cx)))
                         .on_mouse_down(MouseButton::Left, cx.listener(move |me, e: &MouseDownEvent, _, cx| {
                             super::tray_tip::press(cx);
@@ -1696,6 +2244,10 @@ impl Render for RightIsland {
                         })
                         // the wheel over it: the system's volume, as over Windows' own symbol (issue 136)
                         .when(which == Status::Volume, |d| d.on_scroll(cx.listener(|me, ev: &ScrollEvent, _, cx| me.volume_scrolled(ev, cx))))
+                        // and over the network symbol, with its switch on, the brightness of every display
+                        .when(which == Status::Network, |d| d.on_scroll(cx.listener(|me, ev: &ScrollEvent, _, cx| me.brightness_scrolled(ev, cx))))
+                        // (the bar draws the symbol it slides away with)
+                        .when(flying == Some(which), |d| d.opacity(0.0))
                         .child(button),
                 );
             }
@@ -1734,6 +2286,7 @@ impl Render for RightIsland {
             super::host::island_box(pal, fallback, k, super::host::bar_line_side(cx))
         };
         box_el
+            .when(clips_el.is_some(), |d| d.overflow_hidden())
             .children(snow)
             .child(super::drop_hint::end_lost_drag())
             // a right click: the island's menu for what is under the pointer (`island_menu`; Shift+Right-click always opens the full
@@ -1752,6 +2305,8 @@ impl Render for RightIsland {
             .child(
             h_flex()
                 .size_full()
+                .when(row_alpha < 1.0, |d| d.opacity(row_alpha))
+                .when_some(row_top, |d, top| d.relative().top(px(top)))
                 .when(!vertical, |d| d.px(px(plan::SIDE_PAD * k))).when(vertical, |d| d.flex_col().py(px(plan::SIDE_PAD * k)))
                 .items_center()
                 .children(tray)
@@ -1788,6 +2343,8 @@ impl Render for RightIsland {
                     )
                 }),
         )
+        .children(bar_el)
+        .children(clips_el)
     }
 }
 
@@ -1956,5 +2513,19 @@ mod tests {
         assert!(!RightIsland::ime_mode_kept(&prev, &desktop), "the desktop keeps its cross");
         let plain = rf_win::inputlang::Current { code: "ENG".into(), ..Default::default() };
         assert!(!RightIsland::ime_mode_kept(&prev, &plain), "a layout without an IME has no mode button");
+    }
+
+    #[test]
+    fn elevated_or_busy_ime_and_desktop_readings_do_not_spin_the_language_poller() {
+        let prev = rf_win::inputlang::Current { layouts: 2, methods: 2, has_ime: true, code: "CHS".into(), ime: "\u{4e2d}".into(), ime_layout: true, ..Default::default() };
+        let elevated = rf_win::inputlang::Current { ime: String::new(), ..prev.clone() };
+        assert!(super::language_poll_same(&prev, &elevated), "an elevated foreground window whose IME query fails matches prev");
+        let switched_ime = rf_win::inputlang::Current { ime: "\u{82f1}".into(), ..prev.clone() };
+        assert!(!super::language_poll_same(&prev, &switched_ime), "a real IME mode change still wakes the UI");
+        let switched_lang = rf_win::inputlang::Current { code: "ENG".into(), ime: String::new(), ime_layout: false, ..prev.clone() };
+        assert!(!super::language_poll_same(&prev, &switched_lang), "switching layout still wakes the UI");
+        let desktop_prev = rf_win::inputlang::Current { no_window: true, ime: String::new(), ..prev.clone() };
+        let desktop_now = rf_win::inputlang::Current { no_window: true, code: String::new(), ime: String::new(), ..prev.clone() };
+        assert!(super::language_poll_same(&desktop_prev, &desktop_now), "staying on the desktop does not re-trigger");
     }
 }

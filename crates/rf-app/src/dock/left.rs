@@ -1055,8 +1055,7 @@ impl Render for LeftIsland {
         } else {
             start_button::logo(frames, logo_k, scale_factor, pal.mix, crate::seasonal::on_dock(cx), cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_start_logo_round)).into_any_element()
         };
-        let logo = div()
-            .id("dock-logo")
+        let logo = rf_ui::a11y::button(div().id("dock-logo"), t!("Başlat"))
             .relative()
             // the button takes a click on the island's whole end, not on the logo's square alone: up to the glass's edge and as high as
             // the glass (issue 5797); the logo stays where it was. In the shared island it is an icon of the row like the apps'.
@@ -1140,7 +1139,7 @@ impl Render for LeftIsland {
                 })
             })
             .when(!field_hidden, |d| {
-                d.on_click(move |ev, _, cx| {
+                rf_ui::a11y::button(d, t!("Ara")).on_click(move |ev, _, cx| {
                     if !is_left_click(ev) {
                         return;
                     }
@@ -1223,6 +1222,9 @@ impl Render for LeftIsland {
                     let (for_click, for_menu, menu_pic) = (app.clone(), app.clone(), picture.clone());
                     let (for_carry, carry_pic) = (app.clone(), picture.clone());
                     let (for_preview, preview_pic) = (app.clone(), picture.clone());
+                    let for_wheel = app.clone();
+                    // (the size of the launcher's box, so that the number can be read: the picture in it is 24)
+                    let level = super::host::middle_island_on(self.mon, cx).and_then(|m| m.read(cx).level_of(&app.key, PIN * k * mag_at(pins_base + i as f32 * (PIN + PIN_GAP) + PIN / 2.0)));
                     let mon = self.mon;
                     let (running, in_front) = (app.running(), app.active);
                     let (dw, dh) = super::look::running_dot_size(in_front);
@@ -1234,8 +1236,7 @@ impl Render for LeftIsland {
                         None => text_14(div(), pk).child(plan::initial(&app.name)).into_any_element(),
                     };
                     row = row.child(
-                        div()
-                            .id(("dock-left-pin", i))
+                        rf_ui::a11y::toggle_button(div().id(("dock-left-pin", i)), app.name.clone(), in_front)
                             .size(px(PIN * pk))
                             .flex()
                             .items_center()
@@ -1247,6 +1248,7 @@ impl Render for LeftIsland {
                             .active(move |s| s.bg(plate))
                             .relative()
                             .child(face)
+                            .children(level)
                             .when(running, |d| {
                                 d.child(
                                     div()
@@ -1263,6 +1265,14 @@ impl Render for LeftIsland {
                             // a running app's windows, as over its icon on the middle island (the user, 2026-12-23: the left island's apps
                             // had no preview)
                             .on_hover(cx.listener(move |me, on: &bool, window, cx| me.launcher_hover(*on, &for_preview, &preview_pic, window, cx)))
+                            // the wheel over it: the volume, as over an app's icon on the middle island
+                            .on_scroll(cx.listener(move |me, ev: &ScrollEvent, _, cx| {
+                                if me.carry.is_none()
+                                    && let Some(mid) = super::host::middle_island_on(me.mon, cx)
+                                {
+                                    mid.update(cx, |m, cx| m.app_scrolled(&for_wheel, ev, cx));
+                                }
+                            }))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |me, _: &MouseDownEvent, _, cx| me.launcher_pressed(i, for_carry.clone(), carry_pic.clone(), cx)))
                             .on_click(cx.listener(move |me, ev, _, cx| {
                                 if !is_left_click(ev) { return; }

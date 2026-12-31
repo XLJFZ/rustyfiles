@@ -40,6 +40,8 @@ pub const IN_USE_H: f32 = 20.0;
 pub const DETAIL_PAD: f32 = 8.0;
 pub const DETAIL_HEAD_H: f32 = 32.0;
 pub const DETAIL_ROW_H: f32 = 30.0;
+/// A detail row with a subtitle line under its title (connected / connecting Bluetooth device).
+pub const DETAIL_TWO_LINE_ROW_H: f32 = 42.0;
 /// The rows a detail's card shows without the panel growing for it, when it has that many: see [`sections`].
 pub const DETAIL_USABLE_ROWS: usize = 5;
 /// A press on a radio's button is the state its tile shows for this long, while Windows has not yet said so.
@@ -151,6 +153,8 @@ pub struct Shown {
     pub brightness: usize,
     /// What is opened out, and how many rows it has; `None` while nothing is.
     pub detail: Option<(Detail, usize)>,
+    /// How many of those rows have a second line ([`DETAIL_TWO_LINE_ROW_H`]).
+    pub tall_rows: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -267,7 +271,11 @@ pub fn layout(s: &Shown) -> Layout {
     let (before, covered, mut after) = if upwards { (Vec::new(), all, tail) } else { (all, tail, Vec::new()) };
     after.push(Section::Bottom);
     let room = covered.iter().map(section_height).sum::<f32>() + GAP * covered.len().saturating_sub(1) as f32;
-    let area = Area { kind, height: room.max(detail_height(rows.min(DETAIL_USABLE_ROWS))), covered, room, upwards };
+    // (two-line rows make the card taller. It was no taller than five rows of ONE line, so four devices, two of them connected, pushed
+    // the link to Windows' Bluetooth page under the card's edge)
+    let usable = rows.min(DETAIL_USABLE_ROWS);
+    let wants = detail_height(usable) + s.tall_rows.min(usable) as f32 * (DETAIL_TWO_LINE_ROW_H - DETAIL_ROW_H);
+    let area = Area { kind, height: room.max(wants), covered, room, upwards };
     Layout { before, area: Some(area), after }
 }
 
@@ -420,6 +428,12 @@ impl Unfold {
     pub fn settled(&self, now_ms: u64) -> bool {
         self.remaining_ms(now_ms) == 0
     }
+}
+
+/// Whether the Wi-Fi detail offers Windows' own list of networks: location is off, so there is no list of ours, and Explorer is the
+/// shell (`explorer_shell`), which that list belongs to. The panel adds its row to [`detail_rows`].
+pub fn windows_wifi_list(wifi: &WifiSnapshot, explorer_shell: bool) -> bool {
+    explorer_shell && wifi.power == Power::On && wifi.listing == Listing::Denied
 }
 
 /// How many rows a detail has under its head, for what the sources say now (the view builds the same rows: a line that says why
@@ -602,7 +616,7 @@ pub enum Quick {
     Cast,
 }
 
-/// What the three switching buttons are at now.
+/// What the quick buttons reflect now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct QuickState {
     pub dark: bool,
@@ -612,6 +626,9 @@ pub struct QuickState {
     /// Windows' energy saver (battery saver before it) is on. It holds the power mode at best power efficiency: a mode asked for
     /// then is taken and at once undone, and Windows' own Settings do not let the mode be changed while it is on.
     pub saver: bool,
+    pub night_light: bool,
+    pub focus: bool,
+    pub airplane: bool,
 }
 
 impl Quick {
@@ -690,6 +707,9 @@ impl Quick {
             Quick::Dark => s.dark,
             Quick::Awake => s.awake,
             Quick::Power => s.saver || s.power.is_some_and(|m| m != PowerMode::Balanced),
+            Quick::NightLight => s.night_light,
+            Quick::Focus => s.focus,
+            Quick::Airplane => s.airplane,
             _ => false,
         }
     }
@@ -959,6 +979,37 @@ pub fn bluetooth_text(s: &BluetoothSnapshot, w: Words) -> TileText {
         },
     };
     TileText { title: "Bluetooth".into(), subtitle, active: s.power == Power::On }
+}
+
+/// What the Bluetooth tile shows while an audio connect request is in flight: if nothing is connected yet, shows
+/// "Connecting…" instead of "On" so the tile stays consistent with the Bluetooth list below it.
+pub fn bluetooth_tile_text(s: &BluetoothSnapshot, connecting: bool, w: Words) -> TileText {
+    let mut text = bluetooth_text(s, w);
+    if connecting && s.power == Power::On && s.connected.is_empty() {
+        text.subtitle = (w.tr)("Bağlanıyor…").to_string();
+    }
+    text
+}
+
+/// Whether a pending connect (`true`) or disconnect (`false`) click is still active for `address`.
+/// Clears immediately once `connected` matches what was asked or `wait_ms` has elapsed.
+pub fn bt_busy_for(busy: Option<(&str, bool, u64)>, address: Option<&str>, connected: bool, wait_ms: u64) -> Option<bool> {
+    let (addr, want_connected, age_ms) = busy?;
+    let dev_addr = address?;
+    (dev_addr.eq_ignore_ascii_case(addr) && age_ms < wait_ms && want_connected != connected).then_some(want_connected)
+}
+
+/// Whether a pending Bluetooth sound action has finished (or been invalidated by radio off, device removal, or timeout)
+/// and should be cleared when `snap` arrives.
+pub fn bt_busy_done(busy: (&str, bool, u64), snap: &BluetoothSnapshot, wait_ms: u64) -> bool {
+    let (addr, want_connected, age_ms) = busy;
+    if snap.power != Power::On || age_ms >= wait_ms {
+        return true;
+    }
+    match snap.devices.iter().find(|d| d.address.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(addr))) {
+        Some(d) => d.connected == want_connected,
+        None => true,
+    }
 }
 
 pub fn battery_text(s: &BatterySnapshot, w: Words) -> TileText {
@@ -1467,10 +1518,23 @@ mod tests {
     /// a machine has and has not, a detail has a place, a folded detail is the panel without one, and an open one never makes the
     /// panel shorter.
     #[test]
+    fn two_line_rows_make_the_card_taller_and_a_long_list_scrolls() {
+        let list = |rows, tall_rows| Shown { tiles: 2, detail: Some((Detail::Bluetooth, rows)), tall_rows, ..Default::default() };
+        let tall = |s: &Shown| layout(s).area.unwrap().height;
+        assert_eq!(tall(&list(3, 1)), detail_height(3) + DETAIL_TWO_LINE_ROW_H - DETAIL_ROW_H);
+        let more = |rows: usize| rows as f32 * (DETAIL_TWO_LINE_ROW_H - DETAIL_ROW_H);
+        // four devices, two of them connected, and the link under them: all five rows are seen
+        assert_eq!(tall(&list(5, 2)), detail_height(5) + more(2));
+        // a longer list is as tall as five rows, however many are connected
+        assert_eq!(tall(&list(6, 2)), detail_height(DETAIL_USABLE_ROWS) + more(2));
+        assert_eq!(tall(&list(12, 9)), detail_height(DETAIL_USABLE_ROWS) + more(DETAIL_USABLE_ROWS));
+    }
+
+    #[test]
     fn a_detail_has_its_place_on_every_machine() {
         for bits in 0u32..(1 << 8) {
             let on = |bit: u32| bits & (1 << bit) != 0;
-            let base = Shown { tiles: [0, 1, 2, 3][(bits & 3) as usize], media: on(2), sound: on(3), brightness: [0, 1, 2, 4][((bits >> 6) & 3) as usize] * usize::from(on(4)), in_use: on(5), detail: None };
+            let base = Shown { tiles: [0, 1, 2, 3][(bits & 3) as usize], media: on(2), sound: on(3), brightness: [0, 1, 2, 4][((bits >> 6) & 3) as usize] * usize::from(on(4)), in_use: on(5), ..Default::default() };
             for d in [Detail::Outputs, Detail::Inputs, Detail::Wifi, Detail::Bluetooth, Detail::Network] {
                 for rows in [1usize, 2, 6, 30] {
                     let open = Shown { detail: Some((d, rows)), ..base };
@@ -1606,6 +1670,10 @@ mod tests {
         assert_eq!(detail_rows(Detail::Wifi, None, None, Some(&wifi(Power::On, &[("a", 1, false), ("b", 2, false), ("c", 3, true)])), None, None), 4);
         let denied = WifiSnapshot { listing: Listing::Denied, ..wifi(Power::On, &[]) };
         assert_eq!(detail_rows(Detail::Wifi, None, None, Some(&denied), None, None), 4);
+        // Windows' own list is offered only while there is none of ours, and only where Explorer is there to show it
+        assert!(windows_wifi_list(&denied, true) && !windows_wifi_list(&denied, false));
+        assert!(!windows_wifi_list(&wifi(Power::On, &[]), true));
+        assert!(!windows_wifi_list(&WifiSnapshot { power: Power::Off, ..denied.clone() }, true));
         assert_eq!(detail_rows(Detail::Wifi, None, None, None, None, None), 2);
         // Bluetooth: the same shape
         assert_eq!(detail_rows(Detail::Bluetooth, None, None, None, Some(&bt(Power::Off, &[])), None), 2);
@@ -1646,7 +1714,7 @@ mod tests {
 
     #[test]
     fn the_sections_stand_in_their_order_and_a_list_of_devices_covers_all_that_is_above_the_sound_card() {
-        let all = Shown { in_use: true, tiles: 3, media: true, sound: true, brightness: 4, detail: None };
+        let all = Shown { in_use: true, tiles: 3, media: true, sound: true, brightness: 4, ..Default::default() };
         assert_eq!(sections(&all), vec![Section::InUse, Section::Tiles(2), Section::Media, Section::Sound, Section::Brightness(4), Section::Bottom]);
         // one card for the speaker and the microphone, one for the displays however many: the panel is no taller for them
         assert_eq!(height(&all), 2.0 * PAD + IN_USE_H + 2.0 * TILE_H + GAP + MEDIA_H + SOUND_H + BRIGHTNESS_H + BOTTOM_H + 5.0 * GAP);
@@ -1746,7 +1814,7 @@ mod tests {
     #[test]
     fn the_quick_buttons_are_the_ones_not_hidden_and_say_what_they_are_at() {
         let none = |_: &str| false;
-        let state = QuickState { dark: true, awake: false, power: Some(PowerMode::Balanced), saver: false };
+        let state = QuickState { dark: true, awake: false, power: Some(PowerMode::Balanced), saver: false, ..Default::default() };
         assert_eq!(quick_buttons(&none, &state), Quick::ALL);
         // no power mode told by Windows: no such button
         let no_power = QuickState { power: None, ..state };
@@ -1758,7 +1826,10 @@ mod tests {
         assert!(quick_buttons(&|k| k == "quick", &state).is_empty());
         // lit, symbol and words
         assert!(Quick::Dark.lit(&state) && !Quick::Awake.lit(&state) && !Quick::Power.lit(&state) && !Quick::Cast.lit(&state));
-        let fast = QuickState { power: Some(PowerMode::Performance), awake: true, dark: false, saver: false };
+        assert!(!Quick::NightLight.lit(&state) && !Quick::Focus.lit(&state) && !Quick::Airplane.lit(&state));
+        let sys_on = QuickState { night_light: true, focus: true, airplane: true, ..state };
+        assert!(Quick::NightLight.lit(&sys_on) && Quick::Focus.lit(&sys_on) && Quick::Airplane.lit(&sys_on));
+        let fast = QuickState { power: Some(PowerMode::Performance), awake: true, dark: false, saver: false, ..Default::default() };
         assert!(Quick::Power.lit(&fast) && Quick::Awake.lit(&fast) && !Quick::Dark.lit(&fast));
         assert_eq!([Quick::Power.icon(&state), Quick::Power.icon(&fast), Quick::Power.icon(&QuickState { power: Some(PowerMode::Efficiency), ..state })], [L::Gauge, L::Zap, L::Leaf]);
         assert_eq!(Quick::Power.tip(&state, TR), "Güç modu: dengeli");
@@ -1919,6 +1990,37 @@ mod tests {
         assert!(!bluetooth_text(&bt(Power::Disabled, &[]), TR).active);
         // a radio that is off lists nobody even if a stale name were there
         assert_eq!(bluetooth_text(&bt(Power::Off, &["Kulaklık"]), TR).subtitle, "Kapalı");
+        // tile stays consistent while connecting with nothing else connected yet
+        assert_eq!(bluetooth_tile_text(&bt(Power::On, &[]), true, EN).subtitle, "Connecting…");
+        assert_eq!(bluetooth_tile_text(&bt(Power::On, &["Kulaklık"]), true, EN).subtitle, "Kulaklık");
+        assert_eq!(bluetooth_tile_text(&bt(Power::Off, &[]), true, EN).subtitle, "Off");
+    }
+
+    #[test]
+    fn bluetooth_busy_state_clears_as_soon_as_device_matches_target_state() {
+        use rf_win::sysstatus::bluetooth::Device;
+        let wait = 8_000;
+        let addr = "AA11BB22CC33";
+        // still waiting while disconnected and within timeout
+        assert_eq!(bt_busy_for(Some((addr, true, 500)), Some("aa11bb22cc33"), false, wait), Some(true));
+        // clears the instant the device is connected (or timeout elapses)
+        assert_eq!(bt_busy_for(Some((addr, true, 500)), Some(addr), true, wait), None);
+        assert_eq!(bt_busy_for(Some((addr, true, wait)), Some(addr), false, wait), None);
+        assert_eq!(bt_busy_for(Some((addr, true, 500)), Some("OTHER0000000"), false, wait), None);
+
+        let snap = |power, connected| BluetoothSnapshot {
+            available: true,
+            power,
+            devices: vec![Device { name: "Headset".into(), address: Some(addr.into()), connected, paired: true, audio: true, ..Default::default() }],
+            connected: if connected { vec!["Headset".into()] } else { Vec::new() },
+            version: None,
+        };
+        assert!(!bt_busy_done((addr, true, 500), &snap(Power::On, false), wait));
+        assert!(bt_busy_done((addr, true, 500), &snap(Power::On, true), wait), "reached target connected state");
+        assert!(bt_busy_done((addr, true, wait), &snap(Power::On, false), wait), "timed out");
+        assert!(bt_busy_done((addr, true, 500), &snap(Power::Off, false), wait), "radio turned off");
+        assert!(bt_busy_done(("MISSING00000", true, 500), &snap(Power::On, false), wait), "device vanished");
+        assert!(DETAIL_TWO_LINE_ROW_H >= 40.0 && DETAIL_TWO_LINE_ROW_H > DETAIL_ROW_H, "two-line Bluetooth row has room for both lines without clipping");
     }
 
     #[test]

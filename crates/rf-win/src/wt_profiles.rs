@@ -173,9 +173,9 @@ fn parse_list(text: &str) -> (Vec<Raw>, Vec<String>) {
 }
 
 /// JSON with comments (`//`, `/* */`) and trailing commas, as Windows Terminal writes and reads it, made plain JSON: the comments
-/// are left out, a comma before `}` or `]` too. Strings are kept as they are.
+/// are left out, a comma before `}` or `]` too, and a byte-order mark at the start. Strings are kept as they are.
 fn plain_json(text: &str) -> String {
-    let b = text.as_bytes();
+    let b = text.strip_prefix('\u{feff}').unwrap_or(text).as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let (mut i, mut in_str) = (0, false);
     while i < b.len() {
@@ -430,6 +430,16 @@ mod tests {
         assert_eq!(v["a"], "x // not a comment");
         assert_eq!(v["b"], serde_json::json!([1, 2]));
         assert_eq!(v["c"]["d"], "\"q\"");
+    }
+
+    #[test]
+    fn a_file_with_a_byte_order_mark_is_read() {
+        // (as Windows PowerShell's `-Encoding Utf8` writes it, which Microsoft's page on fragments says to use)
+        let text = "\u{feff}{\"disabledProfileSources\": [\"Git\"], \"profiles\": [{\"name\": \"Git Bash\", \"commandline\": \"bash.exe\"}]}";
+        let (list, disabled) = parse_list(text);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "Git Bash");
+        assert_eq!(disabled, ["Git"]);
     }
 
     #[test]

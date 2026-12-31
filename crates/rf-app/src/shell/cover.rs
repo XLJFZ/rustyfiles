@@ -266,6 +266,8 @@ struct Shared {
     peers: Peers,
     note: Option<String>,
     names: Vec<(VirtualKind, String)>,
+    /// One foreground `ImageCache` shared across all cover monitors (avoids spawning one `ThumbPool` per display).
+    images: Entity<crate::image_cache::ImageCache>,
 }
 
 struct CoverHost {
@@ -813,8 +815,9 @@ fn on_event(ev: Event, cx: &mut App) {
             let note = layout_note
                 .or(note.map(|_| crate::t!("İstenen klasör kullanılmadı; gerçek masaüstü korumalı gösteriliyor").to_string()))
                 .or(protected.then(|| crate::t!("Gerçek masaüstü korumalı: deneme kopyasına RUSTYFILES_DESKTOP_DIR verilmedi").to_string()));
+            let images = cx.new(crate::image_cache::ImageCache::new_foreground);
             let host = cx.global_mut::<CoverHost>();
-            host.shared = Some(Shared { template: backend, store: SharedStore::new(store), peers: Peers::default(), note, names });
+            host.shared = Some(Shared { template: backend, store: SharedStore::new(store), peers: Peers::default(), note, names, images });
             reconcile(cx);
             // (only now that the copied layout is the one in use)
             if copied {
@@ -822,12 +825,15 @@ fn on_event(ev: Event, cx: &mut App) {
             }
         }
         Event::Items(changes) => {
+            // (counts only: people post this log. A desktop that shows a new file or wallpaper only after F5 wrote nothing at all)
+            log::info!("cover: {} change(s) of the items for {} monitor(s)", changes.len(), views(cx).len());
             for v in views(cx) {
                 v.update(cx, |v, cx| v.items_changed(changes.clone(), cx));
             }
         }
         Event::Wallpaper { wp, rewritten } => {
             let wp = *wp;
+            log::info!("cover: the wallpaper changed (rewritten: {rewritten}) for {} monitor(s)", views(cx).len());
             cx.global_mut::<CoverHost>().wallpaper = Some(wp.clone());
             for v in views(cx) {
                 v.update(cx, |v, cx| v.wallpaper_changed(wp.clone(), rewritten, cx));
@@ -951,6 +957,20 @@ fn row_patch(live: bool, shell: bool, bare: bool) -> RowPatch {
     if bare { RowPatch::WholeRow } else { RowPatch::Corners }
 }
 
+/// Hands off any active internal desktop file drag to Windows OLE drag before another window
+/// (such as the Alt+Tab switcher or its chosen target) takes focus.
+pub fn handoff_drag(cx: &mut App) {
+    let handles: Vec<WindowHandle<DesktopView>> = cx
+        .try_global::<CoverHost>()
+        .map(|h| h.windows.iter().map(|w| w.handle).collect())
+        .unwrap_or_default();
+    for handle in handles {
+        let _ = handle.update(cx, |v, window, cx| {
+            let _ = v.handoff_drag_to_ole(window, cx);
+        });
+    }
+}
+
 /// The toolkit's display for a monitor, if it reports one that matches.
 fn display_of(m: &MonitorInfo, cx: &App) -> Option<DisplayId> {
     cx.displays().into_iter().find(|d| {
@@ -986,12 +1006,13 @@ fn create(infos: &[MonitorInfo], index: usize, cx: &mut App) {
     let Some(host) = cx.try_global::<CoverHost>() else { return };
     let Some(shared) = host.shared.as_ref() else { return };
     let hosted = Hosted {
-        backend: Arc::new(shared.template.with_monitors(infos.to_vec(), index)),
+        backend: Arc::new(shared.template.with_monitors(infos.to_vec(), index, &shared.store.get())),
         store: shared.store.clone(),
         peers: shared.peers.clone(),
         note: shared.note.clone(),
         wallpaper: host.wallpaper.clone(),
         virtual_names: shared.names.clone(),
+        images: shared.images.clone(),
     };
     let live_active = host.live_wallpaper && rf_win::desktop::wallhost::monitor_has_live_wallpaper(m.rect, &rf_win::desktop::wallhost::active_wallpaper_rects());
     let show_icons = cx.try_global::<Settings>().map_or(rf_core::desktop::virtuals::IconChoice::Follow, |s| s.desktop_show_icons);

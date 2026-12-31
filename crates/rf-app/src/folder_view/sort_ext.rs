@@ -346,8 +346,7 @@ impl FolderView {
     pub(super) fn sortx_header(&self, id: &'static str, label: &'static str, width: f32, key: SortKey, p: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let place = self.header_sort_place(key);
         let active = place.is_some();
-        h_flex()
-            .id(id)
+        rf_ui::a11y::toggle_button(h_flex().id(id), label, active)
             .h_full()
             .px_2()
             .gap_1()

@@ -76,8 +76,7 @@ impl Render for ToolbarView {
         for (i, (mode, icon, label)) in modes().into_iter().enumerate() {
             let on = mode == current;
             bar = bar.child(
-                h_flex()
-                    .id(("snip-mode", i))
+                rf_ui::a11y::radio(h_flex().id(("snip-mode", i)), label, on)
                     .h(px(36.))
                     .px(px(12.))
                     .gap(px(7.))
@@ -92,8 +91,7 @@ impl Render for ToolbarView {
             );
         }
         bar.child(div().w(px(1.)).h(px(22.)).mx(px(4.)).flex_shrink_0().bg(look.pal.separator().hsla())).child(
-            h_flex()
-                .id("snip-close")
+            rf_ui::a11y::button(h_flex().id("snip-close"), t!("Kapat"))
                 .size(px(36.))
                 .flex_shrink_0()
                 .items_center()

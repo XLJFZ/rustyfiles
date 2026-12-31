@@ -120,9 +120,9 @@ fn mixer_icon_source(app: &MixerApp) -> Option<IconSource> {
     }
 }
 
-/// Cache key for a volume-mixer application icon at a given physical pixel size.
-fn mixer_icon_key(src: &IconSource, px_size: u32) -> String {
-    format!("{src:?}@{px_size}")
+/// Cache key for a volume-mixer application icon at a given physical pixel size, in the dark theme or the light one.
+fn mixer_icon_key(src: &IconSource, px_size: u32, dark: bool) -> String {
+    format!("{src:?}@{px_size}@{dark}")
 }
 #[cfg(test)]
 const MIXER_SLIDER_W: f32 = cc_model::SLIDER_W;
@@ -181,8 +181,10 @@ enum Ev {
     Mic(audio::AudioSnapshot),
     /// The output devices and the programs that play on them, with their levels (read while the mixer is out).
     Mixer(Vec<MixerDevice>),
-    /// What was read off the interface's thread: who uses the microphone and the camera, Windows' dark mode, the power mode.
-    Seen(InUse, bool, Option<PowerMode>),
+    /// What was read off the interface's thread: who uses the microphone and the camera.
+    Seen(InUse),
+    /// Live Windows state for the quick buttons (dark mode, power mode, Night light, Do not disturb, Airplane mode).
+    Toggles(toggles::SystemToggles),
     Wifi(WifiSnapshot),
     Bluetooth(BluetoothSnapshot),
     Battery(BatterySnapshot),
@@ -194,7 +196,8 @@ struct Live {
     media: Media,
     _mic: Subscription,
     wifi: wifi::Wifi,
-    _bluetooth: Subscription,
+    bluetooth: bluetooth::Bluetooth,
+    _toggles: Subscription,
     _battery: Option<Subscription>,
     brightness: brightness::Screens,
 }
@@ -252,9 +255,12 @@ pub struct CcView {
     /// The default input device (the microphone), as the sound card's snapshot is the default output's.
     mic: Option<audio::AudioSnapshot>,
     in_use: InUse,
-    /// Windows' dark mode and power mode as last read (a press on their buttons changes them here at once).
+    /// Windows' dark mode, power mode, Night light, Do not disturb and Airplane mode as last read.
     dark: bool,
     power: Option<PowerMode>,
+    night_light: bool,
+    dnd: bool,
+    airplane: bool,
     wifi: Option<WifiSnapshot>,
     bluetooth: Option<BluetoothSnapshot>,
     battery: Option<BatterySnapshot>,
@@ -385,6 +391,9 @@ impl CcView {
             in_use: InUse::default(),
             dark: false,
             power: None,
+            night_light: false,
+            dnd: false,
+            airplane: false,
             wifi: None,
             bluetooth: None,
             battery: None,
@@ -525,7 +534,15 @@ impl CcView {
     }
 
     fn quick_state(&self) -> QuickState {
-        QuickState { dark: self.dark, awake: toggles::is_awake(), power: self.power, saver: self.battery.is_some_and(|b| b.saver) }
+        QuickState {
+            dark: self.dark,
+            awake: toggles::is_awake(),
+            power: self.power,
+            saver: self.battery.is_some_and(|b| b.saver),
+            night_light: self.night_light,
+            focus: self.dnd,
+            airplane: self.airplane,
+        }
     }
 
     /// The quick buttons the row shows now (`cc_model::quick_buttons`).
@@ -538,7 +555,13 @@ impl CcView {
         let audio = sysstate::audio(cx);
         let tiles = self.tiles_now(cx).len();
         let (wifi, bt) = (self.wifi_now(), self.bt_now());
+        // (a connected Bluetooth device, or one that is on its way, says so under its name)
+        let tall_rows = match (self.detail_now(), &bt) {
+            (Some(Detail::Bluetooth), Some(b)) if b.power == RadioPower::On => b.devices.iter().filter(|d| d.connected || self.bt_busy_on(d).is_some()).count(),
+            _ => 0,
+        };
         Shown {
+            tall_rows,
             in_use: self.in_use.any() && !hidden("inuse", cx),
             tiles,
             media: self.media.as_ref().is_some_and(|m| m.session.is_some()) && !hidden("media", cx),
@@ -550,9 +573,21 @@ impl CcView {
                 let mixer = if d == Detail::Mixer { cc_model::mixer_rows(&self.mixer_apps()) } else { 0 };
                 // (two: the field, and "Connect automatically" under it)
                 let asking = 2 * usize::from(d == Detail::Wifi && self.wifi_asking.is_some());
-                (d, cc_model::detail_rows(d, audio.as_ref(), self.mic.as_ref(), wifi.as_ref(), bt.as_ref(), net.as_ref()) + mixer + asking)
+                // (and the way to Windows' own Wi-Fi list, where there is one)
+                let windows_list = usize::from(d == Detail::Wifi && wifi.as_ref().is_some_and(|w| cc_model::windows_wifi_list(w, self.windows_shell)));
+                (d, cc_model::detail_rows(d, audio.as_ref(), self.mic.as_ref(), wifi.as_ref(), bt.as_ref(), net.as_ref()) + mixer + asking + windows_list)
             }),
         }
+    }
+
+    /// What was asked of this device's sound a moment ago (connect or let go), while Bluetooth has not yet said so.
+    fn bt_busy_on(&self, d: &bluetooth::Device) -> Option<bool> {
+        cc_model::bt_busy_for(
+            self.bt_busy.as_ref().map(|(a, c, at)| (a.as_str(), *c, at.elapsed().as_millis() as u64)),
+            d.address.as_deref(),
+            d.connected,
+            BT_WAIT.as_millis() as u64,
+        )
     }
 
     fn now_ms(&self) -> u64 {
@@ -653,6 +688,9 @@ impl CcView {
         self.shown = true;
         self.closing = false;
         self.anim = None;
+        if let Some(live) = &self.live {
+            live.bluetooth.refresh();
+        }
         if self.take_detail_ask(cx) {
             self.refit(cx);
         }
@@ -714,14 +752,14 @@ impl CcView {
 
     /// Evicts stale-scale and inactive mixer icons above the cache cap and retires them from GPUI's sprite atlas.
     fn prune_mixer_icons(&self, cx: &mut Context<Self>) {
-        let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
+        let (scale, dark) = cx.try_global::<Env>().map_or((1.0, true), |e| (e.scale, e.dark));
         let px_size = (MIXER_ICON * scale.max(1.0)).ceil() as u32;
         let keep: std::collections::HashSet<String> = self
             .mixer
             .iter()
             .flat_map(|dev| &dev.apps)
             .filter_map(mixer_icon_source)
-            .map(|src| mixer_icon_key(&src, px_size))
+            .map(|src| mixer_icon_key(&src, px_size, dark))
             .collect();
         let evicted = self.icons.borrow_mut().prune_returning(MIXER_ICON_LIMIT, |k| keep.contains(k));
         super::tray_strip::retire(evicted, cx);
@@ -754,6 +792,12 @@ impl CcView {
             && let Some(live) = &self.live
         {
             live.wifi.scan();
+        }
+        // and Bluetooth is read afresh when its list opens
+        if self.is_open(Detail::Bluetooth)
+            && let Some(live) = &self.live
+        {
+            live.bluetooth.refresh();
         }
         // and the mixer is read when it opens out
         if self.is_open(Detail::Mixer) {
@@ -948,15 +992,33 @@ impl CcView {
             return;
         }
         let (address, connect) = (address.to_string(), !connected);
-        let asked = address.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = btaudio::set_connected(&asked, connect) {
+        if self.bt_busy.as_ref().is_some_and(|(a, c, at)| a.eq_ignore_ascii_case(&address) && *c == connect && at.elapsed() < BT_WAIT) {
+            return;
+        }
+        let started = Instant::now();
+        self.bt_busy = Some((address.clone(), connect, started));
+        self.redraw_in(BT_WAIT + Duration::from_millis(100), cx);
+        // (its row has a second line now)
+        self.refit(cx);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let asked = address.clone();
+            let result = cx.background_executor().spawn(async move { btaudio::set_connected(&asked, connect) }).await;
+            if let Err(e) = &result {
                 log::warn!("control centre: the Bluetooth device's sound was not {}: {e}", if connect { "connected" } else { "let go" });
             }
-        });
-        self.bt_busy = Some((address, connect, Instant::now()));
-        self.redraw_in(BT_WAIT + Duration::from_millis(100), cx);
-        cx.notify();
+            let _ = this.update(cx, |me, cx| {
+                if result.is_err() && me.bt_busy.as_ref().is_some_and(|(_, _, at)| *at == started) {
+                    me.bt_busy = None;
+                }
+                if let Some(live) = &me.live {
+                    live.bluetooth.refresh();
+                }
+                me.refit(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Starts what runs while the panel is open: the media session, Wi-Fi, Bluetooth, the battery (if there is one), the brightness,
@@ -969,7 +1031,7 @@ impl CcView {
         let mic = audio::subscribe_input(move |s| {
             let _ = t_mic.unbounded_send(Ev::Mic(s.clone()));
         });
-        let (t_media, t_wifi, t_bt, t_bat, t_br) = (tx.clone(), tx.clone(), tx.clone(), tx.clone(), tx);
+        let (t_media, t_wifi, t_bt, t_toggles, t_bat, t_br) = (tx.clone(), tx.clone(), tx.clone(), tx.clone(), tx.clone(), tx);
         let wifi = wifi::subscribe(move |s| {
             let _ = t_wifi.unbounded_send(Ev::Wifi(s.clone()));
         });
@@ -978,6 +1040,9 @@ impl CcView {
         });
         let bluetooth = bluetooth::subscribe(move |s| {
             let _ = t_bt.unbounded_send(Ev::Bluetooth(s.clone()));
+        });
+        let toggles_sub = toggles::subscribe(move |s| {
+            let _ = t_toggles.unbounded_send(Ev::Toggles(*s));
         });
         // the battery is cheap to read: read it now, follow it only on a machine that has one
         let now = power::read();
@@ -991,7 +1056,7 @@ impl CcView {
         let brightness = brightness::open_all(external, move |list| {
             let _ = t_br.unbounded_send(Ev::Brightness(list.to_vec()));
         });
-        self.live = Some(Live { media, _mic: mic, wifi, _bluetooth: bluetooth, _battery: battery, brightness });
+        self.live = Some(Live { media, _mic: mic, wifi, bluetooth, _toggles: toggles_sub, _battery: battery, brightness });
         network::refresh();
         let events = cx.spawn(async move |this, cx| {
             while let Some(ev) = rx.next().await {
@@ -1009,12 +1074,11 @@ impl CcView {
                 }
             }
         });
-        // who uses the microphone and the camera, Windows' dark mode and the power mode: read off this thread now, and the first
-        // of them again every few seconds while the panel is open
+        // who uses the microphone and the camera: read off this thread now, and again every few seconds while the panel is open
         let seen = cx.spawn(async move |this, cx| {
             loop {
-                let read = cx.background_executor().spawn(async { (inuse::read(), toggles::is_dark(), toggles::power_mode()) }).await;
-                if this.update(cx, |me, cx| me.apply(Ev::Seen(read.0, read.1, read.2), cx)).is_err() {
+                let read = cx.background_executor().spawn(async { inuse::read() }).await;
+                if this.update(cx, |me, cx| me.apply(Ev::Seen(read), cx)).is_err() {
                     break;
                 }
                 cx.background_executor().timer(IN_USE_POLL).await;
@@ -1103,10 +1167,15 @@ impl CcView {
                     }
                 }
             }
-            Ev::Seen(using, dark, power) => {
+            Ev::Seen(using) => {
                 self.in_use = using;
-                self.dark = dark;
-                self.power = power;
+            }
+            Ev::Toggles(t) => {
+                self.dark = t.dark;
+                self.power = t.power;
+                self.night_light = t.night_light;
+                self.dnd = t.focus;
+                self.airplane = t.airplane;
             }
             // (Windows has said what was pressed for: the pressed state has done its work)
             Ev::Wifi(w) => {
@@ -1121,6 +1190,9 @@ impl CcView {
             Ev::Bluetooth(b) => {
                 if self.bt_ask.is_some_and(|(on, _)| (b.power == RadioPower::On) == on) {
                     self.bt_ask = None;
+                }
+                if self.bt_busy.as_ref().is_some_and(|(addr, want, at)| cc_model::bt_busy_done((addr, *want, at.elapsed().as_millis() as u64), &b, BT_WAIT.as_millis() as u64)) {
+                    self.bt_busy = None;
                 }
                 self.bluetooth = Some(b);
             }
@@ -1178,10 +1250,14 @@ impl CcView {
                     self.open_settings(page, cx);
                     return;
                 }
-                if let Some(next) = self.power.map(toggles::next_mode)
-                    && toggles::set_power_mode(next)
-                {
-                    self.power = Some(next);
+                if let Some(next) = self.power.map(toggles::next_mode) {
+                    if toggles::set_power_mode(next) {
+                        self.power = Some(next);
+                    } else {
+                        // (nothing to switch here: Windows' page of power, where the plan is, instead of a press that does nothing)
+                        self.open_settings("ms-settings:powersleep", cx);
+                        return;
+                    }
                 }
             }
             // (Windows' own "project" panel is a program of Windows: started, and ours gets out of its way)
@@ -1303,6 +1379,23 @@ impl CcView {
                 if !rf_win::dock::triggers::quick_settings() {
                     log::warn!("control centre: the keys that open Windows' quick settings were not accepted");
                 }
+            })
+            .detach();
+        });
+    }
+
+    /// Puts the panel away and opens Windows' own list of Wi-Fi networks (issue 8492), once our window has gone as in
+    /// `open_windows_panel`: the list closes too when another window takes the focus.
+    fn open_windows_wifi(&mut self, cx: &mut Context<Self>) {
+        if !self.shown || self.closing {
+            return;
+        }
+        self.closing = true;
+        cx.defer(|cx| {
+            super::panel::close(CloseCause::Chosen, cx);
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(Duration::from_millis(350)).await;
+                open_uri("ms-availablenetworks:");
             })
             .detach();
         });
@@ -1459,8 +1552,12 @@ impl CcView {
         let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
         let glyph = if lit { look.on_accent } else { look.pal.text().hsla() };
         let ring = if lit { look.on_accent } else { look.accent };
-        div()
-            .id(id)
+        let base = div().id(id);
+        let base = match tip {
+            Some(tip) => rf_ui::a11y::button(base, tip),
+            None => base,
+        };
+        base
             .size(px(size))
             .flex_shrink_0()
             .flex()
@@ -1500,7 +1597,7 @@ impl CcView {
             Some(kind) => {
                 let stop = self.stop(id, 1, cx);
                 let tip = if text.active { t!("Kapat") } else { t!("Aç") };
-                self.round_button((id, 1usize), icon, 40.0, text.active, look, (Some(&stop), Some(tip))).on_click(cx.listener(move |this, _, _, cx| {
+                rf_ui::a11y::toggle_button(self.round_button((id, 1usize), icon, 40.0, text.active, look, (Some(&stop), Some(tip))), tip, text.active).on_click(cx.listener(move |this, _, _, cx| {
                     // (the press is the button's: the tile under it does not open)
                     cx.stop_propagation();
                     match kind {
@@ -1511,8 +1608,7 @@ impl CcView {
             }
             None => self.round_button((id, 1usize), icon, 40.0, text.active, look, (None, None)),
         };
-        h_flex()
-            .id(id)
+        rf_ui::a11y::toggle_button(h_flex().id(id), text.title.clone(), open)
             .flex_1()
             .min_w_0()
             .h(px(cc_model::TILE_H))
@@ -1577,7 +1673,10 @@ impl CcView {
                 },
                 Tile::Bluetooth => {
                     let b = self.bt_now().unwrap_or_default();
-                    self.tile("cc-bluetooth", cc_model::bluetooth_icon(&b), cc_model::bluetooth_text(&b, words), None, look, act, Some(Switch::Radio(RadioKind::Bluetooth)), cx)
+                    let connecting = self.bt_busy.as_ref().is_some_and(|(addr, want, at)| {
+                        *want && at.elapsed() < BT_WAIT && b.devices.iter().any(|d| d.address.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(addr)) && !d.connected)
+                    });
+                    self.tile("cc-bluetooth", cc_model::bluetooth_icon(&b), cc_model::bluetooth_tile_text(&b, connecting, words), None, look, act, Some(Switch::Radio(RadioKind::Bluetooth)), cx)
                 }
                 Tile::Battery => {
                     let b = self.battery.unwrap_or_default();
@@ -1604,7 +1703,8 @@ impl CcView {
         let several = media.sources > 1;
         let source = div().id("cc-source").truncate().text_xs().text_color(secondary).child(cc_model::media_source_line(&app, media.source, media.sources)).when(several, |d| {
             let (stop, ring, hover) = (self.stop("cc-source", 0, cx), look.accent, look.pal.text().hsla());
-            d.cursor_pointer()
+            rf_ui::a11y::button(d, t!("Sonraki kaynak"))
+                .cursor_pointer()
                 .track_focus(&stop)
                 .rounded(px(4.))
                 .border_1()
@@ -1644,8 +1744,7 @@ impl CcView {
             let c = if on { look.pal.text().hsla() } else { secondary.opacity(0.45) };
             let ring = look.accent;
             let focus = self.stop(id, 0, cx);
-            div()
-                .id(id)
+            rf_ui::a11y::menu_button(div().id(id), tip, on)
                 .size(px(32.))
                 .flex()
                 .items_center()
@@ -1720,7 +1819,7 @@ impl CcView {
     }
 
     /// A slider `width` wide (the cards' are `SLIDER_W`; a mixer row's is narrower).
-    fn slider_of(&self, which: usize, frac: f32, width: f32, look: &Look, cx: &mut Context<Self>) -> AnyElement {
+    fn slider_of(&self, which: usize, frac: f32, width: f32, look: &Look, label: SharedString, cx: &mut Context<Self>) -> AnyElement {
         let width = width.max(crate::liquid::SL_REST_W + 2.0 * crate::liquid::SL_BORDER);
         let group: SharedString = format!("cc-slider-{which}").into();
         let dragging = self.drag == Some(which);
@@ -1730,8 +1829,7 @@ impl CcView {
         let (track, lane) = crate::liquid::slider_parts(which + 40, group.clone(), &look.theme, width - 2.0 * crate::liquid::SL_BORDER, frac, dragging);
         let focus = self.stop("cc-slider", which, cx);
         let ring = look.accent;
-        div()
-            .id(("cc-slider", which))
+        rf_ui::a11y::slider(div().id(("cc-slider", which)), label, f64::from(frac), 0.0, 1.0)
             .group(group)
             .relative()
             .w(px(width))
@@ -1842,7 +1940,7 @@ impl CcView {
             let mut item = h_flex().w(px(cc_model::swap_width(share, open_w))).h_full().flex_shrink_0().gap(px(cc_model::ROW_GAP)).items_center().overflow_hidden().child(head);
             // (a side that is only its button has no slider to stop at with the keyboard)
             if share > 0.02 {
-                item = item.child(self.slider_of(which, frac, slider_w, look, cx));
+                item = item.child(self.slider_of(which, frac, slider_w, look, if side == 0 { t!("Hoparlör") } else { t!("Mikrofon") }.into(), cx));
             }
             row = row.child(item);
         }
@@ -1867,7 +1965,7 @@ impl CcView {
                 .child(
                     row.children(has_mixer.then(|| {
                         let stop = self.stop("cc-mixer", 0, cx);
-                        self.round_button("cc-mixer", L::AppWindow, cc_model::HEAD, self.is_open(Detail::Mixer), look, (Some(&stop), Some(t!("Uygulama sesleri"))))
+                        rf_ui::a11y::toggle_button(self.round_button("cc-mixer", L::AppWindow, cc_model::HEAD, self.is_open(Detail::Mixer), look, (Some(&stop), Some(t!("Uygulama sesleri")))), t!("Uygulama sesleri"), self.is_open(Detail::Mixer))
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_detail(Detail::Mixer, cx)))
                     }))
                     .child(chevron),
@@ -1948,18 +2046,27 @@ impl CcView {
     /// it is a choice (a keyboard stop, lit under the pointer); without, a line to read.
     #[allow(clippy::too_many_arguments)]
     fn detail_row(&self, id: (&'static str, usize), icon: Option<L>, text: String, note: Option<String>, mark: Option<L>, look: &Look, click: Option<RowClick>, cx: &mut Context<Self>) -> AnyElement {
-        self.detail_row_body(id, icon, div().flex_1().min_w_0().truncate().child(text), note, mark, look, click, cx)
+        let label = text.clone();
+        self.detail_row_body(id, icon, div().flex_1().min_w_0().truncate().child(text), label, None, note, mark, look, click, cx)
     }
 
     /// A [`Self::detail_row`] whose middle is `body` (it takes the room that is left).
     #[allow(clippy::too_many_arguments)]
-    fn detail_row_body(&self, id: (&'static str, usize), icon: Option<L>, body: impl IntoElement, note: Option<String>, mark: Option<L>, look: &Look, click: Option<RowClick>, cx: &mut Context<Self>) -> AnyElement {
+    fn detail_row_body(&self, id: (&'static str, usize), icon: Option<L>, body: impl IntoElement, label: String, checked: Option<bool>, note: Option<String>, mark: Option<L>, look: &Look, click: Option<RowClick>, cx: &mut Context<Self>) -> AnyElement {
+        self.detail_row_sized(id, cc_model::DETAIL_ROW_H, icon, body, label, checked, note, mark, look, click, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn detail_row_sized(&self, id: (&'static str, usize), height: f32, icon: Option<L>, body: impl IntoElement, label: String, checked: Option<bool>, note: Option<String>, mark: Option<L>, look: &Look, click: Option<RowClick>, cx: &mut Context<Self>) -> AnyElement {
         let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
         let secondary = look.pal.text_secondary().hsla();
         let ring = look.accent;
-        let row = h_flex()
-            .id(id)
-            .h(px(cc_model::DETAIL_ROW_H))
+        let base = match checked {
+            Some(on) => rf_ui::a11y::checkbox(h_flex().id(id), label, on),
+            None => rf_ui::a11y::list_item(h_flex().id(id), label, icon == Some(L::Check)),
+        };
+        let row = base
+            .h(px(height))
             .flex_shrink_0()
             .px(px(8.))
             .gap(px(8.))
@@ -2073,6 +2180,7 @@ impl CcView {
     #[allow(clippy::too_many_arguments)]
     fn mixer_row(&self, slot: usize, id: (&'static str, usize), picture: AnyElement, tip: SharedString, frac: f32, muted: bool, slider_width: f32, look: &Look, cx: &mut Context<Self>) -> AnyElement {
         let secondary = look.pal.text_secondary().hsla();
+        let slider_tip = tip.clone();
         let value = if muted {
             Icon::new(L::VolumeX).size(icon::XS).text_color(secondary).into_any_element()
         } else {
@@ -2095,7 +2203,7 @@ impl CcView {
                     .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
                     .child(picture),
             )
-            .child(self.slider_of(SL_APP + slot, frac, slider_width, look, cx))
+            .child(self.slider_of(SL_APP + slot, frac, slider_width, look, slider_tip, cx))
             .child(h_flex().w(px(MIXER_VALUE_W)).flex_shrink_0().justify_end().child(value))
             .into_any_element()
     }
@@ -2106,9 +2214,9 @@ impl CcView {
         let Some(src) = mixer_icon_source(app) else {
             return Icon::new(L::Volume2).size(px(MIXER_ICON * 0.85)).text_color(look.pal.text().hsla()).into_any_element();
         };
-        let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
+        let (scale, dark) = cx.try_global::<Env>().map_or((1.0, true), |e| (e.scale, e.dark));
         let px_size = (MIXER_ICON * scale.max(1.0)).ceil() as u32;
-        let key = mixer_icon_key(&src, px_size);
+        let key = mixer_icon_key(&src, px_size, dark);
         if let Some(img) = self.icons.borrow().get(&key) {
             return gpui::img(img).size(px(MIXER_ICON)).into_any_element();
         }
@@ -2205,6 +2313,11 @@ impl CcView {
             RadioPower::On if w.listing == Listing::Denied => {
                 // (the names of the networks in range are location data to Windows: with location off it does not give them)
                 rows.push(self.detail_note(t!("Ağları listelemek için Windows'ta konum izni gerekiyor"), look));
+                // (Windows' own list needs no permission: another network can be chosen there without turning location on, issue 8492)
+                if cc_model::windows_wifi_list(&w, self.windows_shell) {
+                    let click: RowClick = Rc::new(|this, _, cx| this.open_windows_wifi(cx));
+                    rows.push(self.detail_row(("cc-wifi-windows", 0), Some(L::PanelRight), t!("Windows Wi-Fi listesi").to_string(), None, None, look, Some(click), cx));
+                }
                 rows.push(self.detail_link("cc-wifi-location", t!("Konum ayarları"), "ms-settings:privacy-location", look, cx));
             }
             RadioPower::On => {
@@ -2259,7 +2372,7 @@ impl CcView {
         let mark = if self.wifi_auto { L::SquareCheck } else { L::Square };
         let body = div().flex_1().min_w_0().truncate().text_xs().child(t!("Otomatik bağlan"));
         // (measured on the user's screen: so the box stands under the left edge of the field above, and its text under the field's text)
-        v_flex().flex_shrink_0().pl(px(20.)).child(self.detail_row_body(("cc-wifi-auto", 0), Some(mark), body, None, None, look, Some(click), cx)).into_any_element()
+        v_flex().flex_shrink_0().pl(px(20.)).child(self.detail_row_body(("cc-wifi-auto", 0), Some(mark), body, t!("Otomatik bağlan").to_string(), Some(self.wifi_auto), None, None, look, Some(click), cx)).into_any_element()
     }
 
     /// The row with the field for a network's password, and the button that connects with it.
@@ -2314,7 +2427,7 @@ impl CcView {
                         L::Bluetooth
                     };
                     // what was asked of its sound a moment ago, while Bluetooth has not yet said so
-                    let busy = self.bt_busy.as_ref().filter(|(a, connect, at)| d.address.as_deref() == Some(a.as_str()) && at.elapsed() < BT_WAIT && *connect != d.connected).map(|(_, connect, _)| *connect);
+                    let busy = self.bt_busy_on(d);
                     let state = match busy {
                         Some(true) => Some(t!("Bağlanıyor…")),
                         Some(false) => Some(t!("Bağlantı kesiliyor…")),
@@ -2329,13 +2442,14 @@ impl CcView {
                     });
                     let row = match state {
                         Some(state) => {
-                            // (two lines in the height of one row, so that the card's height stays what `cc_model` counts)
                             let body = v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .child(div().line_height(px(15.)).truncate().child(d.name.clone()))
-                                .child(div().text_size(px(11.)).line_height(px(13.)).text_color(look.pal.text_secondary().hsla()).truncate().child(state));
-                            self.detail_row_body(("cc-bt-device", i), Some(icon), body, battery, None, look, click, cx)
+                                .justify_center()
+                                .gap(px(1.))
+                                .child(div().line_height(px(18.)).truncate().child(d.name.clone()))
+                                .child(div().text_xs().line_height(px(16.)).text_color(look.pal.text_secondary().hsla()).truncate().child(state));
+                            self.detail_row_sized(("cc-bt-device", i), cc_model::DETAIL_TWO_LINE_ROW_H, Some(icon), body, format!("{} {}", d.name, state), None, battery, None, look, click, cx)
                         }
                         None => self.detail_row(("cc-bt-device", i), Some(icon), d.name.clone(), battery, None, look, click, cx),
                     };
@@ -2476,8 +2590,7 @@ impl CcView {
             let head = if several {
                 let (stop, ring) = (self.stop("cc-screen", i, cx), look.accent);
                 let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
-                div()
-                    .id(("cc-screen", i))
+                rf_ui::a11y::option(div().id(("cc-screen", i)), format!("{} {}", t!("Parlaklık"), i + 1), is_open)
                     .size(px(cc_model::HEAD))
                     .flex_shrink_0()
                     .flex()
@@ -2501,7 +2614,7 @@ impl CcView {
             };
             let mut item = h_flex().w(px(cc_model::swap_width(share, open_w))).h_full().flex_shrink_0().gap(px(cc_model::ROW_GAP)).items_center().overflow_hidden().child(head);
             if share > 0.02 {
-                item = item.child(self.slider_of(SL_SCREEN + i, b.fraction(), slider_w, look, cx));
+                item = item.child(self.slider_of(SL_SCREEN + i, b.fraction(), slider_w, look, if several { format!("{} {}", t!("Parlaklık"), i + 1).into() } else { t!("Parlaklık").into() }, cx));
             }
             row = row.child(item);
         }
@@ -2524,8 +2637,9 @@ impl CcView {
         let mut left = h_flex().gap(px(gap)).items_center();
         for q in quick {
             let stop = self.stop("cc-quick", q as usize, cx);
+            let tip = q.tip(&state, words);
             left = left.child(
-                self.round_button(("cc-quick", q as usize), q.icon(&state), size, q.lit(&state), look, (Some(&stop), Some(q.tip(&state, words))))
+                rf_ui::a11y::toggle_button(self.round_button(("cc-quick", q as usize), q.icon(&state), size, q.lit(&state), look, (Some(&stop), Some(tip))), tip, q.lit(&state))
                     .on_click(cx.listener(move |this, _, _, cx| this.press_quick(q, cx))),
             );
         }

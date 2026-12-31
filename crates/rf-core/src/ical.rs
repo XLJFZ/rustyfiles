@@ -318,7 +318,8 @@ pub fn occurrences(events: &[Event], from: NaiveDate, to: NaiveDate, offset_minu
             }
         };
         match &e.rule {
-            None => push(Duration::zero()),
+            None if !e.except.contains(&e.start) => push(Duration::zero()),
+            None => {},
             Some(r) => {
                 // (a limit written in UTC is on the PC's own day, as the occurrences are: its UTC date can be the next one)
                 let except: Vec<NaiveDate> = e.except.iter().map(|w| w.local(&offset_minutes).0).collect();
@@ -870,6 +871,25 @@ BEGIN:VEVENT\nUID:a\nSUMMARY:Later\nRECURRENCE-ID:20261202T200000Z\nDTSTART:2026
         let got = occurrences(&parse(ics), day, day, |_| -300);
         let times = got.iter().map(|o| (o.summary.as_str(), o.time)).collect::<Vec<_>>();
         assert_eq!(times, [("Class", NaiveTime::from_hms_opt(11, 0, 0)), ("Later", NaiveTime::from_hms_opt(16, 0, 0))]);
+    }
+
+    #[test]
+    fn a_series_of_added_dates_can_leave_out_its_first_date() {
+        let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Synthetic fixture//EN\r\nBEGIN:VEVENT\r\nUID:class@example.test\r\nDTSTAMP:20261201T000000Z\r\nSUMMARY:Class\r\nDTSTART;VALUE=DATE:20261201\r\nRDATE;VALUE=DATE:20261203\r\nEXDATE;VALUE=DATE:20261201\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let on = |text: &str| days(&occurrences(&parse(text), d(2026, 12, 1), d(2026, 12, 4), |_| 0));
+        assert_eq!(on(text), [d(2026, 12, 3)]);
+        assert_eq!(on(&text.replace("EXDATE;VALUE=DATE:20261201\r\n", "")), [d(2026, 12, 1), d(2026, 12, 3)]);
+        assert_eq!(on(&text.replace("EXDATE;VALUE=DATE:20261201", "EXDATE;VALUE=DATE:20261203")), [d(2026, 12, 1)]);
+        assert_eq!(on(&text.replace("RDATE;VALUE=DATE:20261203\r\nEXDATE;VALUE=DATE:20261201\r\n", "")), [d(2026, 12, 1)]);
+        assert_eq!(on(&text.replace("RDATE;VALUE=DATE:20261203", "RRULE:FREQ=DAILY;COUNT=3")), [d(2026, 12, 2), d(2026, 12, 3)]);
+    }
+
+    #[test]
+    fn the_first_time_and_an_added_time_on_the_same_day_can_be_left_out_separately() {
+        let text = "BEGIN:VEVENT\nUID:a\nSUMMARY:Class\nDTSTART:20261201T090000Z\nRDATE:20261201T150000Z\nEXDATE:20261201T090000Z\nEND:VEVENT\n";
+        let on = |text: &str| occurrences(&parse(text), d(2026, 12, 1), d(2026, 12, 1), |_| 0).into_iter().map(|o| o.time).collect::<Vec<_>>();
+        assert_eq!(on(text), [NaiveTime::from_hms_opt(15, 0, 0)]);
+        assert_eq!(on(&text.replace("EXDATE:20261201T090000Z", "EXDATE:20261201T150000Z")), [NaiveTime::from_hms_opt(9, 0, 0)]);
     }
 
     #[test]

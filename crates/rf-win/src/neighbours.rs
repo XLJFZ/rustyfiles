@@ -25,7 +25,7 @@ use crate::wide::{from_wide, wide};
 /// 0.9.4 opened it). Another packaged app may do anything with the launcher's activation, so it is started through the shell as
 /// before.
 pub fn opens_in_packaged_app(path: &Path) -> bool {
-    default_packaged_aumid(path).is_some_and(|id| walks_its_neighbours(&id))
+    default_packaged_aumid(path).is_some_and(|id| walks_its_neighbours(&id) && !needs_the_file_alone(&id, path))
 }
 
 /// The AppUserModelID of the packaged app Windows opens files of this kind with (`None` when that program is not a packaged one).
@@ -49,6 +49,18 @@ pub fn walks_its_neighbours(aumid: &str) -> bool {
     ["microsoft.windows.photos_", "microsoft.photoslegacy_", "microsoft.zunemusic_", "microsoft.zunevideo_"].iter().any(|f| family.starts_with(f))
 }
 
+/// Whether the app gets this file alone, although it is one of [`walks_its_neighbours`]: a video for Photos Legacy, the older version
+/// of Photos. Pure.
+///
+/// WHY (issue 4368, on 1.3.1): a video opened with a double click left Photos Legacy on a blank screen. It played from "Open with",
+/// and from a double click with `open_packaged_alone` on; both hand over the one file. Its pictures keep the folder, for Previous
+/// and Next.
+fn needs_the_file_alone(aumid: &str, path: &Path) -> bool {
+    let family = aumid.split('!').next().unwrap_or("").to_ascii_lowercase();
+    family.starts_with("microsoft.photoslegacy_")
+        && path.extension().and_then(|e| e.to_str()).and_then(rf_core::propcols::category_of_ext) == Some(rf_core::propcols::Category::Video)
+}
+
 /// Whether Windows opens files of this kind with Photos, which takes a descending order from the folder view the shell hands it
 /// (`openrules::open_in_order`).
 pub fn opens_in_photos(path: &Path) -> bool {
@@ -62,6 +74,26 @@ pub fn opens_in_photos(path: &Path) -> bool {
 pub fn follows_the_view(aumid: &str) -> bool {
     let family = aumid.split('!').next().unwrap_or("").to_ascii_lowercase();
     ["microsoft.windows.photos_", "microsoft.photoslegacy_"].iter().any(|f| family.starts_with(f))
+}
+
+/// Whether Windows opens files of this kind with a Photos from before 2026, which stays an empty window after [`launch`].
+///
+/// WHY (issues 428, 4850 and 8449): a double click left Photos 2024 empty, with the picture shown from File Explorer and from "Open
+/// with". Updating Photos to 2026 helped one reporter. Another's pictures opened once downloaded ones went through the shell with the
+/// list as their folder view, as from Explorer (issue 5975), so an old Photos gets every picture that way.
+pub fn opens_in_old_photos(path: &Path) -> bool {
+    let Some(id) = default_packaged_aumid(path) else { return false };
+    let family = id.split('!').next().unwrap_or("");
+    if !family.to_ascii_lowercase().starts_with("microsoft.windows.photos_") {
+        return false;
+    }
+    let full = crate::dock::iconload::package_full_names(family);
+    crate::dock::iconpick::newest_package(&full).is_some_and(|i| is_old_photos(&full[i]))
+}
+
+/// By the version in a package's full name: Photos counts by the year up to `2026.…`, then as `2608.…`. Pure.
+fn is_old_photos(full_name: &str) -> bool {
+    full_name.split('_').nth(1).and_then(|v| v.split('.').next()).and_then(|major| major.parse::<u32>().ok()).is_some_and(|major| major < 2026)
 }
 
 /// Whether Windows opens files of this kind with Media Player, which plays several files given to it at once as a list
@@ -352,6 +384,17 @@ fn wait_for_app(family: &str) {
 mod tests {
     use super::*;
 
+    /// Issues 428, 4850 and 8449: the versions reported empty, and those seen to show the picture.
+    #[test]
+    fn a_photos_from_before_2026_is_old() {
+        let full = |v: &str| format!("Microsoft.Windows.Photos_{v}_x64__8wekyb3d8bbwe");
+        assert!(is_old_photos(&full("2024.11010.23003.0")));
+        assert!(is_old_photos(&full("24.24070.23002.0")));
+        assert!(!is_old_photos(&full("2026.11090.22001.0")));
+        assert!(!is_old_photos(&full("2608.1401.21.0")));
+        assert!(!is_old_photos("Microsoft.Windows.Photos"), "a version that cannot be read changes nothing");
+    }
+
     #[test]
     fn only_an_appx_progid_is_a_packaged_app() {
         assert!(is_packaged_progid("AppX43hnxtbyyps62jhe9sqpdzxn1790zetc"));
@@ -368,6 +411,18 @@ mod tests {
         assert!(walks_its_neighbours("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"));
         assert!(!walks_its_neighbours("57469Pictureflect.PictureflectPhotoViewer_xxxx!App"), "another app opens through the shell");
         assert!(!walks_its_neighbours(""));
+    }
+
+    #[test]
+    fn photos_legacy_gets_a_video_without_its_folder() {
+        const LEGACY: &str = "Microsoft.PhotosLegacy_8wekyb3d8bbwe!App";
+        assert!(needs_the_file_alone(LEGACY, Path::new(r"C:\v\clip.mp4")));
+        assert!(needs_the_file_alone("microsoft.photoslegacy_8wekyb3d8bbwe!App", Path::new(r"C:\v\CLIP.WMV")), "the letter case does not matter");
+        assert!(!needs_the_file_alone(LEGACY, Path::new(r"C:\v\photo.jpg")), "pictures keep Previous and Next");
+        assert!(!needs_the_file_alone(LEGACY, Path::new(r"C:\v\clip")), "a name without an extension is no video");
+        for other in ["Microsoft.Windows.Photos_8wekyb3d8bbwe!App", "Microsoft.ZuneVideo_8wekyb3d8bbwe!Microsoft.ZuneVideo", "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"] {
+            assert!(!needs_the_file_alone(other, Path::new(r"C:\v\clip.mp4")), "{other} still gets the folder");
+        }
     }
 
     #[test]

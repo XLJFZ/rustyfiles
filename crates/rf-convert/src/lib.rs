@@ -369,7 +369,7 @@ pub fn target_name(source: &Path, ext: &str) -> String {
 /// extension. A name too long for a folder is shortened from the stem: a source already at the limit, converted to a longer
 /// extension, otherwise fails outright, and so does the number on a name that only just fits. Both limits count — 255 UTF-16
 /// units on Windows, 255 bytes on Linux and macOS — so the result fits wherever the converter runs.
-pub(crate) fn candidate_name(name: &str, n: u32) -> String {
+pub fn candidate_name(name: &str, n: u32) -> String {
     let (stem, ext) = match name.rfind('.') {
         Some(i) if i > 0 => (&name[..i], &name[i..]),
         _ => (name, ""),

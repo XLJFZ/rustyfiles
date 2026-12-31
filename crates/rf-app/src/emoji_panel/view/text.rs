@@ -55,7 +55,7 @@ impl Panel {
         for (i, label) in t.names.into_iter().enumerate() {
             let sample = if t.faces { ["＾ᴗ＾", "♡", "T_T", "ಠ_ಠ", "⊙_⊙", "ᵔᴥᵔ"][i] }
                 else { ["…", "±", "→", "€", "α", "◆"][i] };
-            strip = strip.child(div().id(("text-group", i)).w(px(((l.width - 2. * PAD) / 6.).min(52.))).h(px(32.))
+            strip = strip.child(rf_ui::a11y::toggle_button(div().id(("text-group", i)), label, i == active).w(px(((l.width - 2. * PAD) / 6.).min(52.))).h(px(32.))
                 .flex().items_center().justify_center().rounded(radius::MEDIUM).cursor_pointer()
                 .text_size(sample_size).text_color(p.text_secondary)
                 .when(i == active, |d| d.bg(p.selection).text_color(p.accent))
@@ -97,7 +97,7 @@ impl Panel {
                     size * ((width - 14.) / measure(&item, px(size), &font, window)).min(1.)
                 } else { 21. };
                 let selected = g.selected == id;
-                viewport = viewport.child(div().id(("text-item", id)).absolute().left(px(inset + col as f32 * width)).top(px(y))
+                viewport = viewport.child(rf_ui::a11y::option(div().id(("text-item", id)), item.clone(), selected).absolute().left(px(inset + col as f32 * width)).top(px(y))
                     .w(px(width)).h(px(CELL)).flex().items_center().justify_center().rounded(radius::MEDIUM).cursor_pointer()
                     .when(selected, |d| d.bg(p.selection))
                     .when(selected && !pages.tabs && !g.strip, |d| d.border_2().border_color(p.accent))

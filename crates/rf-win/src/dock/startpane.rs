@@ -83,6 +83,8 @@ pub struct Facts {
     pub pinned_dock: bool,
     /// An app: it cannot be pinned to the dock (no launchable shortcut, executable, or package identity), so `PinDock` is hidden.
     pub no_dock_pin: bool,
+    /// An app: Windows cannot start it as administrator (Calculator and other packaged apps, issue 8108), so `Admin` is hidden.
+    pub no_admin: bool,
     /// An app: it is a shortcut pinned to Start (issue 4730), nothing that is installed, so `Uninstall` is hidden.
     pub shortcut: bool,
     /// A file, a folder or a program file: an installed app is that very program (or, for a program file, bears its
@@ -94,7 +96,10 @@ pub struct Facts {
 pub fn actions(kind: Kind, f: Facts) -> Vec<Act> {
     match kind {
         Kind::App => {
-            let mut v = vec![Act::Open, Act::Admin];
+            let mut v = vec![Act::Open];
+            if !f.no_admin {
+                v.push(Act::Admin);
+            }
             if f.has_program {
                 v.push(Act::Location);
             }
@@ -209,7 +214,7 @@ mod tests {
     #[test]
     fn opening_is_always_first_and_every_kind_has_it() {
         for kind in [Kind::App, Kind::Program, Kind::File, Kind::Folder, Kind::Link, Kind::Web, Kind::Setting, Kind::Answer, Kind::StartMain] {
-            for f in [Facts::default(), Facts { has_program: true, pinned_start: true, pinned_dock: true, no_dock_pin: false, shortcut: false, pin_start: true }] {
+            for f in [Facts::default(), Facts { has_program: true, pinned_start: true, pinned_dock: true, no_dock_pin: false, no_admin: true, shortcut: false, pin_start: true }] {
                 let a = actions(kind, f);
                 assert_eq!(a[0], Act::Open, "{kind:?}");
                 let unique: std::collections::HashSet<Act> = a.iter().copied().collect();
@@ -224,6 +229,9 @@ mod tests {
         assert_eq!(classic, [Act::Open, Act::Admin, Act::Location, Act::PinStart, Act::PinDock, Act::Uninstall]);
         let packaged = actions(Kind::App, Facts { has_program: false, pinned_start: true, ..Default::default() });
         assert_eq!(packaged, [Act::Open, Act::Admin, Act::UnpinStart, Act::PinDock, Act::Uninstall]);
+        let calculator = actions(Kind::App, Facts { no_admin: true, ..Default::default() });
+        assert_eq!(calculator, [Act::Open, Act::PinStart, Act::PinDock, Act::Uninstall]);
+        assert!(!starts_group(&calculator, 0) && starts_group(&calculator, 1));
         let dock_pinned = actions(Kind::App, Facts { has_program: true, pinned_start: true, pinned_dock: true, ..Default::default() });
         assert_eq!(dock_pinned, [Act::Open, Act::Admin, Act::Location, Act::UnpinStart, Act::UnpinDock, Act::Uninstall]);
         assert!(starts_group(&dock_pinned, 3) && !starts_group(&dock_pinned, 4) && starts_group(&dock_pinned, 5));

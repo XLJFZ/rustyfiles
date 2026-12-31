@@ -14,13 +14,16 @@
 //!
 //! Everything here blocks for a moment: off the interface's thread. The two requests are the user's click and nothing else.
 
+use windows::Win32::Devices::Bluetooth::{
+    BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS, BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindNextDevice,
+};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     DIGCF_PRESENT, GUID_DEVCLASS_BLUETOOTH, GUID_DEVCLASS_SYSTEM, HDEVINFO, SP_DEVINFO_DATA, SetupDiCreateDeviceInfoList, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo,
     SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW, SetupDiGetDevicePropertyW, SetupDiOpenDeviceInfoW,
 };
 use windows::Win32::Devices::Properties::{DEVPROP_TYPE_BYTE, DEVPROP_TYPE_GUID, DEVPROPTYPE};
-use windows::Win32::Foundation::DEVPROPKEY;
-use windows::Win32::Media::Audio::{DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATE_UNPLUGGED, IDeviceTopology, IMMDevice, IMMDeviceEnumerator, IMMEndpoint, MMDeviceEnumerator, eAll, eCapture};
+use windows::Win32::Foundation::{DEVPROPKEY, HANDLE};
+use windows::Win32::Media::Audio::{DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED, DEVICE_STATE_NOTPRESENT, DEVICE_STATE_UNPLUGGED, IDeviceTopology, IMMDevice, IMMDeviceEnumerator, IMMEndpoint, MMDeviceEnumerator, eAll, eCapture};
 use windows::Win32::Media::KernelStreaming::{IKsControl, KSIDENTIFIER, KSIDENTIFIER_0, KSIDENTIFIER_0_0, KSPROPERTY_TYPE_GET};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::core::{GUID, Interface, PCWSTR};
@@ -245,34 +248,88 @@ unsafe fn container_of(endpoint_id: &str) -> Option<[u8; 16]> {
     }
 }
 
-/// The Bluetooth audio endpoints (there or unplugged), each with the filter it hangs on. Opens nothing on the filter.
-fn walk() -> Vec<(Sound, windows::core::Result<IMMDevice>)> {
+/// Twelve capital hex digits for a Bluetooth device address in Windows' `BLUETOOTH_ADDRESS` layout.
+pub fn address_of_u64(raw: u64) -> String {
+    format!("{:012X}", raw & 0xFFFF_FFFF_FFFF)
+}
+
+/// The NUL-terminated UTF-16 name from a `BLUETOOTH_DEVICE_INFO::szName` buffer.
+pub fn classic_name(raw: &[u16]) -> String {
+    let end = raw.iter().position(|c| *c == 0).unwrap_or(raw.len());
+    String::from_utf16_lossy(&raw[..end])
+}
+
+/// Paired classic Bluetooth devices `(name, address_hex12, connected)` from Windows' cached device record (`fIssueInquiry = false`).
+/// Answers synchronously in a few milliseconds without waiting on WinRT's AQS device enumeration.
+pub fn classic_paired() -> Vec<(String, String, bool)> {
+    let params = BLUETOOTH_DEVICE_SEARCH_PARAMS {
+        dwSize: size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32,
+        fReturnAuthenticated: true.into(),
+        fReturnRemembered: true.into(),
+        fReturnUnknown: false.into(),
+        fReturnConnected: true.into(),
+        fIssueInquiry: false.into(),
+        cTimeoutMultiplier: 0,
+        hRadio: HANDLE::default(),
+    };
+    let fresh = || BLUETOOTH_DEVICE_INFO { dwSize: size_of::<BLUETOOTH_DEVICE_INFO>() as u32, ..Default::default() };
+    let mut info = fresh();
+    let mut out: Vec<(String, String, bool)> = Vec::new();
+    unsafe {
+        let Ok(find) = BluetoothFindFirstDevice(&params, &mut info) else { return out };
+        loop {
+            if info.fRemembered.as_bool() || info.fAuthenticated.as_bool() {
+                let name = classic_name(&info.szName);
+                let address = address_of_u64(info.Address.Anonymous.ullLong);
+                if !name.trim().is_empty() && !out.iter().any(|(_, a, _)| *a == address) {
+                    out.push((name, address, info.fConnected.as_bool()));
+                }
+            }
+            info = fresh();
+            if BluetoothFindNextDevice(find, &mut info).is_err() {
+                break;
+            }
+        }
+        let _ = BluetoothFindDeviceClose(find);
+    }
+    out
+}
+
+/// The Bluetooth audio endpoints matching `mask`, each with the filter it hangs on when `need_filter` is set. Opens nothing on the filter.
+fn walk(mask: DEVICE_STATE, need_filter: bool) -> Vec<(Sound, Option<windows::core::Result<IMMDevice>>)> {
     let mut out = Vec::new();
     init_mta();
     unsafe {
         let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return out };
-        let Ok(list) = en.EnumAudioEndpoints(eAll, DEVICE_STATE(DEVICE_STATE_ACTIVE.0 | DEVICE_STATE_UNPLUGGED.0)) else { return out };
+        let Ok(list) = en.EnumAudioEndpoints(eAll, mask) else { return out };
         for i in 0..list.GetCount().unwrap_or(0) {
             let Ok(endpoint) = list.Item(i) else { continue };
             let Ok(topology) = endpoint.Activate::<IDeviceTopology>(CLSCTX_ALL, None) else { continue };
             let Ok(connector) = topology.GetConnector(0) else { continue };
             let Ok(raw) = connector.GetDeviceIdConnectedTo() else { continue };
             let id = raw.to_string().unwrap_or_default().to_ascii_lowercase();
-            let filter = en.GetDevice(PCWSTR(raw.0));
-            CoTaskMemFree(Some(raw.0 as *const _));
             // (only a filter of the Bluetooth audio drivers: its id names the Bluetooth enumerator)
             if !id.contains("bth") {
+                CoTaskMemFree(Some(raw.0 as *const _));
                 continue;
             }
-            let container = endpoint.GetId().ok().and_then(|own| {
-                let text = own.to_string().ok();
-                CoTaskMemFree(Some(own.0 as *const _));
-                container_of(&text?)
-            });
+            let filter = need_filter.then(|| en.GetDevice(PCWSTR(raw.0)));
+            CoTaskMemFree(Some(raw.0 as *const _));
+            let active = endpoint.GetState().is_ok_and(|state| state == DEVICE_STATE_ACTIVE);
+            // Only active endpoints (for `sound_links` voice matching) or filter requests (for `owner` in `set_connected`) need the container GUID.
+            let container = (active || need_filter)
+                .then(|| {
+                    endpoint.GetId().ok().and_then(|own| {
+                        let text = own.to_string().ok();
+                        CoTaskMemFree(Some(own.0 as *const _));
+                        container_of(&text?)
+                    })
+                })
+                .flatten();
             let sound = Sound {
                 address: address_in(&id),
                 capture: endpoint.cast::<IMMEndpoint>().and_then(|e| e.GetDataFlow()).is_ok_and(|flow| flow == eCapture),
-                active: endpoint.GetState().is_ok_and(|state| state == DEVICE_STATE_ACTIVE),
+                active,
                 filter: id,
                 container,
             };
@@ -282,14 +339,15 @@ fn walk() -> Vec<(Sound, windows::core::Result<IMMDevice>)> {
     out
 }
 
-/// What the Bluetooth audio endpoints are now.
+/// What the Bluetooth audio endpoints are now. Includes `NOTPRESENT` and `DISABLED` endpoints (with `active = false`) so a
+/// headset whose audio endpoint disappears or is disabled on power-off still counts as an audio device (issue 8002).
 pub fn sounds() -> Vec<Sound> {
-    walk().into_iter().map(|(sound, _)| sound).collect()
+    walk(DEVICE_STATE(DEVICE_STATE_ACTIVE.0 | DEVICE_STATE_UNPLUGGED.0 | DEVICE_STATE_NOTPRESENT.0 | DEVICE_STATE_DISABLED.0), false).into_iter().map(|(sound, _)| sound).collect()
 }
 
 /// The endpoints that take the two requests: the address of the device each belongs to, and the filter's control.
 fn endpoints() -> Vec<(String, IKsControl)> {
-    let (sounds, filters): (Vec<Sound>, Vec<_>) = walk().into_iter().unzip();
+    let (sounds, filters): (Vec<Sound>, Vec<_>) = walk(DEVICE_STATE(DEVICE_STATE_ACTIVE.0 | DEVICE_STATE_UNPLUGGED.0), true).into_iter().unzip();
     // (a speaker and a microphone can hang on one filter: it is asked once)
     let mut asked: Vec<&str> = Vec::new();
     filters
@@ -301,7 +359,7 @@ fn endpoints() -> Vec<(String, IKsControl)> {
                 return None;
             }
             asked.push(&sounds[i].filter);
-            let control = filter.and_then(|f| unsafe { f.Activate::<IKsControl>(CLSCTX_ALL, None) }).ok()?;
+            let control = filter?.and_then(|f| unsafe { f.Activate::<IKsControl>(CLSCTX_ALL, None) }).ok()?;
             Some((address, control))
         })
         .collect()
@@ -413,6 +471,18 @@ mod tests {
         assert_eq!(address_in(r"BTHHFENUM\BTHHFPAUDIO\8&1ECA2556&0&97"), None);
         // thirteen digits are not twelve
         assert_eq!(address_in(r"X\DEV_F00DCAFE00012\1"), None);
+    }
+
+    #[test]
+    fn classic_address_and_name_match_winrt_format() {
+        assert_eq!(address_of_u64(0x94DB_56AB_CDEF), "94DB56ABCDEF");
+        assert_eq!(address_of_u64(0x0000_0000_0A0B), "000000000A0B");
+        let mut raw = [0u16; 16];
+        for (i, c) in "SoundStar".encode_utf16().enumerate() {
+            raw[i] = c;
+        }
+        assert_eq!(classic_name(&raw), "SoundStar");
+        assert_eq!(classic_name(&[0u16; 4]), "");
     }
 
     /// On the PC it is run on, by hand: how many devices report a battery level and how many have sound. Reads only.

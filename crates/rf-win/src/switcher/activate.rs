@@ -136,6 +136,14 @@ fn raise(target: windows::Win32::Foundation::HWND) {
     let _ = unsafe { SetWindowPos(target, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS) };
 }
 
+/// Whether `raise_attached` may attach to the foreground window's thread: never to itself, and
+/// never to another thread of our own process while an OLE drag is running (attaching resets
+/// `GetKeyboardState` on the shared input queue, which makes `SHDoDragDrop` see the mouse button
+/// as released and cancel the drag).
+fn should_attach_for_raise(theirs: u32, mine: u32, their_pid: u32, my_pid: u32, our_drag: bool) -> bool {
+    theirs != 0 && theirs != mine && !(our_drag && their_pid == my_pid)
+}
+
 impl ActivateOps for Win32Ops {
     fn exists(&mut self, hwnd: isize) -> bool {
         crate::window::exists(hwnd)
@@ -195,13 +203,16 @@ impl ActivateOps for Win32Ops {
     }
 
     fn raise_attached(&mut self, hwnd: isize) {
-        use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
         use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow};
         unsafe {
             let front = GetForegroundWindow();
-            let theirs = GetWindowThreadProcessId(front, None);
+            let mut their_pid = 0u32;
+            let theirs = GetWindowThreadProcessId(front, Some(&mut their_pid));
             let mine = GetCurrentThreadId();
-            let attached = theirs != 0 && theirs != mine && AttachThreadInput(mine, theirs, true).as_bool();
+            let my_pid = GetCurrentProcessId();
+            let attached = should_attach_for_raise(theirs, mine, their_pid, my_pid, crate::dnd::our_drag_running())
+                && AttachThreadInput(mine, theirs, true).as_bool();
             let target = crate::dock::launch::focus_target(h(hwnd));
             raise(target);
             let _ = SetForegroundWindow(target);
@@ -464,6 +475,15 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5), "it waited for the program: {:?}", started.elapsed());
         wake.send(()).unwrap();
         program.join().unwrap();
+    }
+
+    #[test]
+    fn raise_attached_does_not_attach_to_our_own_process_while_a_drag_is_running() {
+        assert!(should_attach_for_raise(2, 1, 100, 100, false), "same process without a drag may attach");
+        assert!(!should_attach_for_raise(2, 1, 100, 100, true), "attaching to our own process during a drag resets key state");
+        assert!(should_attach_for_raise(2, 1, 200, 100, true), "another process's thread does not share our drag queue");
+        assert!(!should_attach_for_raise(1, 1, 200, 100, false), "never attach to self");
+        assert!(!should_attach_for_raise(0, 1, 200, 100, false), "never attach to an unknown thread");
     }
 
     #[test]

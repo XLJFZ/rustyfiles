@@ -95,19 +95,48 @@ pub fn send(steps: &[KeyStep]) -> bool {
     unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize == inputs.len() }
 }
 
+/// The window to bring forward before a click's keys are sent, `None` when the keys can go as they are. Only when the window in
+/// front is above us (`front_above`) and the window under the pointer is one of our own: the click that asked for the keys landed
+/// on it, which is what lets Windows give it the foreground. Pure.
+fn window_to_bring_forward(front_above: bool, under: isize, under_pid: u32, own_pid: u32) -> Option<isize> {
+    (front_above && under != 0 && under_pid == own_pid).then_some(under)
+}
+
+/// [`send`] for a click on the dock. While an administrator window is in front, Windows' UIPI drops the keys of a program that is
+/// not elevated and `SendInput` still reports them as sent, so the Start button did nothing until another window took the front
+/// (issue 3200). The Dock never takes the foreground itself (WS_EX_NOACTIVATE), so it is taken here first.
+fn send_for_click(steps: &[KeyStep]) -> bool {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow, WindowFromPoint};
+    unsafe {
+        let front = GetForegroundWindow();
+        let front_above = !front.is_invalid() && crate::cliphist::paste::target_is_higher_integrity(front.0 as isize);
+        let mut at = POINT::default();
+        if front_above && GetCursorPos(&mut at).is_ok() {
+            let under = WindowFromPoint(at);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(under, Some(&mut pid));
+            if let Some(hwnd) = window_to_bring_forward(front_above, under.0 as isize, pid, std::process::id()) {
+                let _ = SetForegroundWindow(windows::Win32::Foundation::HWND(hwnd as *mut _));
+            }
+        }
+    }
+    send(steps)
+}
+
 /// The user clicked the Windows logo: open the Start menu.
 pub fn start_menu() -> bool {
-    send(&start_menu_steps())
+    send_for_click(&start_menu_steps())
 }
 
 /// The user clicked the network or the volume glyph: open quick settings.
 pub fn quick_settings() -> bool {
-    send(&quick_settings_steps())
+    send_for_click(&quick_settings_steps())
 }
 
 /// The user clicked the clock or the bell: open the notification centre.
 pub fn notification_center() -> bool {
-    send(&notification_center_steps())
+    send_for_click(&notification_center_steps())
 }
 
 #[cfg(test)]
@@ -137,6 +166,14 @@ mod tests {
         assert_eq!(notification_center_steps_for_build(21999), win_a);
         assert_eq!(notification_center_steps_for_build(0), win_a);
         assert_eq!(notification_center_steps_for_build(22000), win_n);
+    }
+
+    #[test]
+    fn the_foreground_is_taken_only_from_an_administrator_window_and_only_by_our_own() {
+        assert_eq!(window_to_bring_forward(true, 7, 100, 100), Some(7));
+        assert_eq!(window_to_bring_forward(false, 7, 100, 100), None, "an ordinary window keeps the front");
+        assert_eq!(window_to_bring_forward(true, 7, 200, 100), None, "not our window under the pointer");
+        assert_eq!(window_to_bring_forward(true, 0, 100, 100), None);
     }
 
     #[test]

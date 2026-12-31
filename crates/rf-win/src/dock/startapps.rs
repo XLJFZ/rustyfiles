@@ -58,6 +58,24 @@ pub fn launch_as_admin(app: &App) -> anyhow::Result<()> {
     crate::sta::call_launch(START_LIMIT, move || own_link(&app.id).map_or_else(|| run_as_admin(&app), |link| run_file_as_admin(&link))).unwrap_or_else(|| anyhow::bail!("the shell did not answer in {START_LIMIT:?}"))
 }
 
+/// Whether "Run as administrator" can work for a packaged app, by its AppUserModelID (issue 8108: Calculator had the row, and Windows
+/// answered with an error). Reads the package's manifest once: not for the interface thread.
+pub fn can_run_as_admin(aumid: &str) -> bool {
+    super::iconload::elevates(aumid)
+}
+
+/// The same as far as it is known now.
+pub fn can_run_as_admin_known(aumid: &str) -> Option<bool> {
+    super::iconload::elevates_known(aumid)
+}
+
+/// Starts a packaged app with administrator rights through its place in "All apps", the way the Start panel starts one
+/// (`launch_as_admin`): the Dock menu asks for a packaged app by its AppUserModelID alone (issue 8108).
+pub fn launch_packaged_as_admin(aumid: &str) -> anyhow::Result<()> {
+    let parsing = crate::apps::parsing_of(aumid);
+    crate::sta::call_launch(START_LIMIT, move || run_target_as_admin(std::ffi::OsStr::new(&parsing), None)).unwrap_or_else(|| anyhow::bail!("the shell did not answer in {START_LIMIT:?}"))
+}
+
 /// Starts a program file with administrator rights (a result of the search that is a program: `cmd.exe`, a tool on the path). As
 /// with an app, Windows shows its consent prompt because the user chose this.
 pub fn launch_file_as_admin(path: &std::path::Path) -> anyhow::Result<()> {
@@ -66,12 +84,17 @@ pub fn launch_file_as_admin(path: &std::path::Path) -> anyhow::Result<()> {
 }
 
 fn run_file_as_admin(path: &std::path::Path) -> anyhow::Result<()> {
+    run_target_as_admin(path.as_os_str(), path.parent())
+}
+
+/// The one "runas" ask: a file, or a shell place by its parsing name when there is no file.
+fn run_target_as_admin(target: &std::ffi::OsStr, dir: Option<&std::path::Path>) -> anyhow::Result<()> {
     use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows::core::{PCWSTR, w};
     crate::shell::ensure_com();
-    let file = crate::wide::wide(path.as_os_str());
-    let dir = path.parent().map(crate::wide::wide);
+    let file = crate::wide::wide(target);
+    let dir = dir.map(crate::wide::wide);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOASYNC,

@@ -1,13 +1,13 @@
 //! The app's side of the Glass backdrop, HyperGlass (the engine is `rf_win::glass`): the switch that forces it for one run, the reason it
 //! was given up (for the settings page) and the one rule the app's own popups follow.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Mutex, OnceLock};
 
 use std::time::{Duration, Instant};
 
-use gpui::{Bounds, IntoElement, Pixels, Styled, Window, canvas, div, px};
+use gpui::{App, Bounds, IntoElement, Pixels, Styled, Window, canvas, div, px};
 use rf_win::glass::LensSpec;
 
 /// `RUSTYFILES_GLASS=1`: every main window uses the Glass backdrop for this run, whatever the saved setting says (and nothing is saved).
@@ -249,6 +249,36 @@ fn phase_at(last_move: Option<Instant>, now: Instant) -> LensPhase {
     }
 }
 
+/// How long the phase lasts from `now` on if nothing moves any more (`None`: at rest, it stays).
+fn phase_lasts(last_move: Option<Instant>, now: Instant) -> Option<Duration> {
+    let still = now.saturating_duration_since(last_move?);
+    [SETTLE, SETTLE + OVERLAP].into_iter().find(|&end| still < end).map(|end| end - still)
+}
+
+/// The slots that a wake is on its way for (`wake_after`).
+static WAKES: Mutex<BTreeSet<(isize, u8)>> = Mutex::new(BTreeSet::new());
+
+fn wakes() -> std::sync::MutexGuard<'static, BTreeSet<(isize, u8)>> {
+    WAKES.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Draws the row again when its phase is over, one wake a slot. WHY NOT A FRAME AFTER THIS ONE: the phase was looked at in every frame
+/// until it was over, and each of them laid out and drew the whole window: about ten drawings for one new size of the window (240 Hz screen).
+fn wake_after(window: &Window, cx: &mut App, hwnd: isize, slot: u8, wait: Duration) {
+    if !wakes().insert((hwnd, slot)) {
+        return;
+    }
+    let row = window.current_view();
+    window
+        .spawn(cx, async move |cx| {
+            cx.background_executor().timer(wait).await;
+            // (moved again meanwhile: that drawing finds the phase still on, and waits for the rest of it)
+            wakes().remove(&(hwnd, slot));
+            let _ = cx.update(|_, cx| cx.notify(row));
+        })
+        .detach();
+}
+
 /// Notes the row's place at this paint and says which phase the slot is in. A new entry, or another key (the selection moved), is at
 /// rest; the same key at another place is a move.
 fn note(track: &mut Option<Track>, key: u64, rect: [f32; 4], clip: [f32; 4], now: Instant) -> LensPhase {
@@ -301,8 +331,8 @@ pub fn lens_stand_in(dark: bool, height: f32) -> impl IntoElement {
 
 /// Called from a canvas inside the selected row, on every paint: puts the lens on the row (`rect`) and cuts it at `clip` (the viewport
 /// the row scrolls in). Only while this window shows glass, and only when something changed since the last call. While the row moves
-/// the lens is off (see [`LensPhase`]) and a frame is asked for, so the phase is looked at again when nothing else redraws.
-pub fn report_lens(window: &mut Window, slot: u8, key: u64, shape: LensShape, rect: Bounds<Pixels>, clip: Bounds<Pixels>) {
+/// the lens is off (see [`LensPhase`]) and the row is drawn again when that phase is over, also when nothing else redraws.
+pub fn report_lens(window: &mut Window, cx: &mut App, slot: u8, key: u64, shape: LensShape, rect: Bounds<Pixels>, clip: Bounds<Pixels>) {
     let hwnd = crate::look::window::hwnd_of(window);
     if hwnd == 0 || !shown(hwnd) {
         return;
@@ -314,28 +344,30 @@ pub fn report_lens(window: &mut Window, slot: u8, key: u64, shape: LensShape, re
         clear_lens(hwnd, slot, false);
         return;
     }
-    let phase = {
+    let now = Instant::now();
+    let (phase, lasts) = {
         let mut t = tracks();
         let mut cur = t.get(&(hwnd, slot)).copied();
-        let ph = note(&mut cur, key, r, c, Instant::now());
+        let ph = note(&mut cur, key, r, c, now);
         if let Some(cur) = cur {
             t.insert((hwnd, slot), cur);
         }
-        ph
+        (ph, phase_lasts(cur.and_then(|c| c.last_move), now))
     };
+    if let Some(wait) = lasts {
+        wake_after(window, cx, hwnd, slot, wait);
+    }
     match phase {
         LensPhase::Moving => {
             if lenses().changed(hwnd, slot, None) {
                 rf_win::glass::set_lens(hwnd, slot, None, false);
             }
-            window.request_animation_frame();
         }
         LensPhase::Settling => {
             // back at once, under the stand-in that is still painted: no fade, there is nothing to fade from
             if lenses().changed(hwnd, slot, spec) {
                 rf_win::glass::set_lens(hwnd, slot, spec, false);
             }
-            window.request_animation_frame();
         }
         LensPhase::Rest => {
             if lenses().changed(hwnd, slot, spec) {
@@ -355,7 +387,7 @@ pub fn lens_probe(slot: u8, key: u64) -> impl IntoElement {
 /// [`lens_probe`] for a lens that is not a list row's pill: the selected tab, the round glass of the "+" button.
 pub fn lens_probe_shaped(slot: u8, key: u64, shape: LensShape) -> impl IntoElement {
     canvas(
-        move |bounds, window, _| {
+        move |bounds, window, cx| {
             let mut clip = window.content_mask().bounds;
             if matches!(shape, LensShape::Tab { .. }) {
                 // A tab that is still growing to its width clips its own content, so the mask here is the tab's own box and not the
@@ -368,7 +400,7 @@ pub fn lens_probe_shaped(slot: u8, key: u64, shape: LensShape) -> impl IntoEleme
                 }
                 clip = Bounds { origin: gpui::point(px(use_clip[0]), px(use_clip[1])), size: gpui::size(px(use_clip[2]), px(use_clip[3])) };
             }
-            report_lens(window, slot, key, shape, bounds, clip);
+            report_lens(window, cx, slot, key, shape, bounds, clip);
         },
         |_, _, _, _| {},
     )
@@ -487,6 +519,19 @@ mod tests {
         assert_eq!(super::strip_clip(beyond, beyond, Some(strip)), ([40.0, 0.0, 1020.0, 34.0], false));
         // nothing remembered yet (the very first tab opens animated): the mask as it is
         assert_eq!(super::strip_clip(own, own, None), (own, false));
+    }
+
+    #[test]
+    fn a_moving_row_is_woken_when_its_phase_is_over() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(super::phase_lasts(None, t0), None, "never moved: nothing to wait for");
+        for past in [ms(0), ms(100), SETTLE, SETTLE + ms(50)] {
+            let (now, lasts) = (t0 + past, super::phase_lasts(Some(t0), t0 + past).unwrap());
+            assert_eq!(super::phase_at(Some(t0), now + lasts - ms(1)), super::phase_at(Some(t0), now), "{past:?}: not earlier");
+            assert_ne!(super::phase_at(Some(t0), now + lasts), super::phase_at(Some(t0), now), "{past:?}: the next phase is there");
+        }
+        assert_eq!(super::phase_lasts(Some(t0), t0 + SETTLE + OVERLAP), None, "at rest again: no more wakes");
     }
 
     #[test]

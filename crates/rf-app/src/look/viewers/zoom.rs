@@ -28,6 +28,11 @@ pub fn zoom_offset(offset: (f32, f32), cursor: (f32, f32), old: f32, new: f32) -
     (cursor.0 - (cursor.0 - offset.0) * k, cursor.1 - (cursor.1 - offset.1) * k)
 }
 
+/// Keeps the shown width when a bigger picture takes over from the one on screen (#8512).
+pub fn keep_shown_width(zoom: f32, old_width: f32, new_width: f32) -> f32 {
+    if new_width > 0.0 { zoom * old_width / new_width } else { zoom }
+}
+
 /// Alandan küçük eksende resim ortalanır; büyük eksende kenar alanın içine kaçmaz.
 pub fn clamp_offset(offset: (f32, f32), shown: (f32, f32), area: (f32, f32)) -> (f32, f32) {
     let axis = |o: f32, s: f32, a: f32| if s <= a { ((a - s) / 2.0).round() } else { o.clamp(a - s, 0.0) };
@@ -78,6 +83,14 @@ mod tests {
         // görüntü (0,0)'da 1x; imleç (100,100); 2x'e çıkınca imlecin altındaki resim noktası aynı kalır
         let o = zoom_offset((0.0, 0.0), (100.0, 100.0), 1.0, 2.0);
         assert_eq!(o, (-100.0, -100.0));
+    }
+
+    #[test]
+    fn full_picture_keeps_the_shown_width_of_the_thumbnail() {
+        // 256 wide thumbnail at 2x shows 512 wide. The 3200 wide full picture must show 512 wide too.
+        let z = keep_shown_width(2.0, 256.0, 3200.0);
+        assert!((z * 3200.0 - 512.0).abs() < 1e-4, "{z}");
+        assert_eq!(keep_shown_width(2.0, 256.0, 0.0), 2.0);
     }
 
     #[test]

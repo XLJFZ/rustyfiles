@@ -576,10 +576,15 @@ fn card_svg(r: &Results) -> String {
 <rect width="{w}" height="{h}" fill="url(#glow)"/>
 <rect width="{w}" height="{h}" fill="url(#glow2)"/>
 {}
+<text x="{:.0}" y="84" {BODY} font-size="19" fill="{DIM}">{}</text>
 <text x="{}" y="74" {BODY} font-size="21" fill="{DIM}" text-anchor="end">{}</text>
 <text x="{}" y="98" {BODY} font-size="15" fill="{FAINT}" text-anchor="end">{}</text>
 "##,
         crate::brand::wordmark_nested(m as f32, 46.0, 50.0, INK),
+        // (beside the wordmark: the row of rustyfiles says "in the background" where the other rows have their version, so a card
+        // never said which rustyfiles it was)
+        m + 50.0 * crate::brand::wordmark_aspect() as f64 + 14.0,
+        esc(&r.version),
         w - m,
         esc(&format!("{} · {}", t!("Bilgisayarımdaki hız testi"), card_date(r.when))),
         w - m,
@@ -788,8 +793,8 @@ fn copy_text(window: &Window, cx: &mut App) {
 // ---------------------------------------------------------------- page
 
 fn button(id: impl Into<ElementId>, p: &Palette, icon: L, label: impl Into<SharedString>, primary: bool, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
-    h_flex()
-        .id(id)
+    let label: SharedString = label.into();
+    rf_ui::a11y::button(h_flex().id(id), label.clone())
         .h(px(32.))
         .px_3()
         .gap_2()
@@ -800,7 +805,7 @@ fn button(id: impl Into<ElementId>, p: &Palette, icon: L, label: impl Into<Share
         .when(!primary, |d| d.bg(p.hover).border_1().border_color(p.border).hover(|s| s.bg(p.pressed)))
         .active(|s| s.opacity(0.8))
         .child(Icon::new(icon).size(icon::SM))
-        .child(label.into())
+        .child(label)
         .on_click(move |_, window, cx| run(window, cx))
         .into_any_element()
 }
@@ -924,8 +929,7 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                 "Ortanca değerler (3 çalıştırma, ısınma turu sayılmaz). Süre: uygulama başlatıldığından pencere içeriği 500 ms boyunca değişmeyene dek. * işaretli değerlerde uygulama zaten çalışıyordu: işlemci pencere açıldıktan sonrasını, bellek tüm süreci gösterir. Bellek, Görev Yöneticisi'nin gösterdiği değerdir."
             )))
             .child(
-                div()
-                    .id("bench-delete")
+                rf_ui::a11y::link(div().id("bench-delete"), t!("Test dosyalarını sil"))
                     .cursor_pointer()
                     .text_color(p.accent)
                     .hover(|s| s.underline())
@@ -944,8 +948,7 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
 }
 
 fn chip(p: &Palette, id: impl Into<ElementId>, label: &str, on: bool, locked: bool, toggle: impl Fn(&mut App) + 'static) -> AnyElement {
-    h_flex()
-        .id(id)
+    rf_ui::a11y::toggle_button(h_flex().id(id), label.to_string(), on)
         .h(px(28.))
         .px_3()
         .gap_1p5()
@@ -971,8 +974,7 @@ fn race_card(p: &Palette, r: &Results, race: OpenTest, elapsed: f64) -> AnyEleme
         let t = o.test;
         let on = t == race;
         tabs = tabs.child(
-            div()
-                .id(("bench-tab", i))
+            rf_ui::a11y::tab(div().id(("bench-tab", i)), test_label(t), on)
                 .px_3()
                 .h(px(28.))
                 .flex()
@@ -1326,6 +1328,8 @@ mod tests {
     fn card_renders() {
         for (name, r) in [("rf-bench-card.png", crate::bench::last_results().filter(|r| !r.open.is_empty())), ("rf-bench-card-sample.png", Some(sample()))] {
             let Some(r) = r else { continue };
+            // (whose numbers they are: a card without it could not be set beside an older one)
+            assert!(super::card_svg(&r).contains(&format!(">{}</text>", super::esc(&r.version))));
             let pic = rf_win::bench::render_card(&super::card_svg(&r), 1.0, crate::brand::FONTS).unwrap();
             assert_eq!((pic.width, pic.height), (1200, 675));
             std::fs::write(std::env::temp_dir().join(name), &pic.png).unwrap();

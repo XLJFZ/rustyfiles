@@ -18,7 +18,7 @@ pub(super) struct Source {
 pub(super) fn read(path: &Path, ext: &str) -> Option<Source> {
     use std::os::windows::fs::MetadataExt;
     if !matches!(ext, "jpg" | "jpeg" | "jfif" | "jpe" | "png" | "apng" | "psd" | "psb" | "jxl" |
-        "avif" | "heic" | "heif" | "hif" | "tif" | "tiff" | "dng" | "nef" | "arw" | "cr3" | "webp") {
+        "avif" | "heic" | "heif" | "hif" | "tif" | "tiff" | "dng" | "nef" | "arw" | "cr3" | "webp" | "tga") {
         return None;
     }
     if crate::drives::is_network_path(path) { return None; }
@@ -35,6 +35,12 @@ pub(super) fn read(path: &Path, ext: &str) -> Option<Source> {
         }
         "avif" | "heic" | "heif" | "hif" => heif::depth(&mut file),
         "cr3" => cr3::depth(&mut file),
+        "tga" => {
+            let mut header = [0; 18];
+            file.read_exact(&mut header).ok()?;
+            let size = crate::look::decode::tga_size(&header, info.len())?;
+            return Some(Source { dimensions: Some(size), ..Source::default() });
+        }
         "jxl" => {
             let (size, depth) = crate::look::decode::jxl_header(&mut std::io::BufReader::new(file))?;
             source.dimensions = Some(size);
@@ -103,6 +109,33 @@ fn jpeg(file: &mut (impl Read + Seek)) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tga_dimensions_come_from_the_header_with_or_without_compression() {
+        let path = std::env::temp_dir().join(format!("rf-tga-size-{}.tga", std::process::id()));
+        let size = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            let dimensions = read(&path, "tga").and_then(|s| s.dimensions);
+            std::fs::remove_file(&path).unwrap();
+            dimensions
+        };
+        let mut data = vec![0; 18];
+        data[2] = 2;
+        data[12..16].copy_from_slice(&[2, 0, 1, 0]);
+        data[16] = 24;
+        data.extend([0, 0, 255, 0, 255, 0]);
+        assert_eq!(size(&data), Some((2, 1)));
+        assert_eq!(size(&data[..23]), None);
+
+        data.truncate(18);
+        data[2] = 10;
+        data[12..14].copy_from_slice(&257u16.to_le_bytes());
+        data.extend([255, 0, 0, 255, 255, 0, 255, 0, 128, 255, 0, 0]);
+        assert_eq!(size(&data), Some((257, 1)));
+        assert_eq!(size(&data[..18]), None);
+        data[14] = 0;
+        assert_eq!(size(&data), None);
+    }
 
     #[test]
     fn jpeg_uses_frame_precision_and_ignores_app_data() {

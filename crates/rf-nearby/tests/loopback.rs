@@ -172,6 +172,31 @@ fn a_file_that_shrank_after_the_offer_does_not_arrive_as_complete() {
     assert_eq!(std::fs::read(b.inbox.path().join("report.txt")).unwrap(), b"cut");
 }
 
+/// A log that is written to while the other device's user still looks at the offer: the part that was offered arrives, and so do the
+/// files beside it.
+#[test]
+fn a_file_that_grew_after_the_offer_arrives_as_it_was_offered() {
+    let a = device("A", true);
+    let b = device("B", true);
+    b.nearby.set_visibility(Visibility::Everyone);
+    let src = tempfile::tempdir().unwrap();
+    let top = src.path().join("work");
+    std::fs::create_dir(&top).unwrap();
+    std::fs::write(top.join("app.log"), b"first line\n").unwrap();
+    std::fs::write(top.join("notes.txt"), b"notes").unwrap();
+
+    a.nearby.send_to_address(addr(&b), vec![top.to_string_lossy().into()]).unwrap();
+    let Ev::Offer(offer) = next(&b.events) else { panic!() };
+    assert_eq!(offer.total_bytes, 16);
+    std::fs::write(top.join("app.log"), b"first line\nsecond line\n").unwrap();
+    b.nearby.accept(offer.id, b.inbox.path().to_string_lossy().into());
+    let Ev::Finished(_, received) = next(&b.events) else { panic!() };
+    let Ev::Finished(_, sent) = next(&a.events) else { panic!() };
+    assert!(received.ok && sent.ok, "{received:?} {sent:?}");
+    assert_eq!(std::fs::read(b.inbox.path().join("work/app.log")).unwrap(), b"first line\n");
+    assert_eq!(std::fs::read(b.inbox.path().join("work/notes.txt")).unwrap(), b"notes");
+}
+
 #[test]
 fn a_declined_offer_sends_nothing() {
     let a = device("A", true);
@@ -293,6 +318,36 @@ fn a_broken_transfer_goes_on_and_a_damaged_part_is_sent_again() {
     assert!(r.ok, "{r:?}");
     same_tree(&top, &dest.path().join("project"));
     assert!(!stage.exists());
+}
+
+#[test]
+fn a_folder_arrives_without_what_a_broken_transfer_left_under_other_names() {
+    let a = device("A", true);
+    let b = device("B", true);
+    b.nearby.set_visibility(Visibility::Everyone);
+    let src = tempfile::tempdir().unwrap();
+    let top = sample(src.path());
+    let dest = tempfile::tempdir().unwrap();
+    // an earlier transfer of a folder of this name broke off; the files it was at are not in the folder any more
+    let stage = dest.path().join(format!("project{}", rf_nearby::PART));
+    std::fs::create_dir_all(stage.join("sub")).unwrap();
+    std::fs::create_dir_all(stage.join("empty")).unwrap();
+    std::fs::create_dir_all(stage.join("old").join("deep")).unwrap();
+    for half in ["video.mp4", "sub/half.zip", "empty/half.txt", "old/deep/half.jpg"] {
+        std::fs::write(stage.join(half), b"half").unwrap();
+    }
+    let big = std::fs::read(top.join("sub").join("big.bin")).unwrap();
+    std::fs::write(stage.join("sub").join("big.bin"), &big[..5 << 20]).unwrap();
+
+    a.nearby.send_to_address(addr(&b), vec![top.to_string_lossy().into()]).unwrap();
+    let Ev::Offer(offer) = next(&b.events) else { panic!() };
+    b.nearby.accept(offer.id, dest.path().to_string_lossy().into());
+    let Ev::Finished(_, r) = next(&b.events) else { panic!() };
+    assert!(r.ok, "{r:?}");
+    let arrived = dest.path().join("project");
+    same_tree(&top, &arrived);
+    let count = |p: &Path| walkdir(p).len();
+    assert_eq!(count(&arrived), count(&top), "{:?}", walkdir(&arrived));
 }
 
 #[test]

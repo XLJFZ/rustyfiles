@@ -14,7 +14,7 @@ pub(super) const UNIT: f32 = 4.;
 pub(super) const GAP: f32 = 4.;
 /// A group header: 9 units.
 const HEADER_UNITS: usize = 9;
-/// What is not a picture (a folder, a document) is drawn as a small tile of the Grid, after the group's pictures: a name has to
+/// What is not a picture (a folder, a document) is drawn as a small tile of the Grid: a name has to
 /// be readable there, and a folder must stay reachable (hiding them would leave no way into a subfolder from this layout).
 pub(super) const OTHER_W: f32 = 76.;
 pub(super) const OTHER_PITCH: f32 = 104.;
@@ -102,7 +102,7 @@ pub(super) struct Line {
 pub(super) struct Layout {
     pub lines: Vec<Line>,
     pub total: usize,
-    /// The visible indices in the order they are drawn (pictures, then the others, group by group), and where each one is in it.
+    /// The visible indices in the order they are drawn, group by group, and where each one is in it.
     pub order: Vec<usize>,
     pub pos_of: Vec<usize>,
     /// The line each visible index is on.
@@ -127,22 +127,41 @@ pub(super) fn sections(rows: &[super::Row], count: usize) -> Vec<Section> {
     out
 }
 
+fn tile_rows(indices: &[usize], width: f32, order: &mut Vec<usize>, push: &mut impl FnMut(LineKind, usize)) {
+    let per_row = (((width + GAP) / (OTHER_W + GAP)).floor() as usize).max(1);
+    for chunk in indices.chunks(per_row) {
+        let items = chunk.iter().enumerate().map(|(k, &vi)| (vi, k as f32 * (OTHER_W + GAP))).collect();
+        order.extend(chunk.iter().copied());
+        push(LineKind::Others { items }, (OTHER_PITCH / UNIT) as usize);
+    }
+}
+
 /// The layout of `sections` for a view `width` wide: `is_pic` says which items are pictures, `aspect` gives a picture's shape
 /// (a square until its thumbnail's is known) and `target_h` is the height a row aims for. Pure.
-pub(super) fn layout(sections: &[Section], count: usize, is_pic: impl Fn(usize) -> bool, aspect: impl Fn(usize) -> f32, width: f32, target_h: f32) -> Layout {
+pub(super) fn layout(
+    sections: &[Section], count: usize, leading_folder: impl Fn(usize) -> bool, is_pic: impl Fn(usize) -> bool,
+    aspect: impl Fn(usize) -> f32, width: f32, target_h: f32,
+) -> Layout {
     let mut lines: Vec<Line> = Vec::new();
     let mut total = 0;
     let mut order = Vec::with_capacity(count);
-    let mut push = |kind: LineKind, units: usize, lines: &mut Vec<Line>| {
+    let mut push = |kind: LineKind, units: usize| {
         lines.push(Line { kind, first: total, units });
         total += units;
     };
     for s in sections {
         if let Some((label, n)) = &s.header {
-            push(LineKind::Header(label.clone(), *n), HEADER_UNITS, &mut lines);
+            push(LineKind::Header(label.clone(), *n), HEADER_UNITS);
         }
-        let pics: Vec<usize> = s.items.iter().copied().filter(|&vi| is_pic(vi)).collect();
-        let others: Vec<usize> = s.items.iter().copied().filter(|&vi| !is_pic(vi)).collect();
+        // Keep the folders the sort put first. Moving every tile below the pictures undid Folders first (issue 7920).
+        let leading = s.items.iter().take_while(|&&vi| leading_folder(vi)).count();
+        let (folders, rest) = s.items.split_at(leading);
+        let (pics, others): (Vec<_>, Vec<_>) = rest.iter().copied().partition(|&vi| is_pic(vi));
+        if pics.is_empty() {
+            tile_rows(&s.items, width, &mut order, &mut push);
+            continue;
+        }
+        tile_rows(folders, width, &mut order, &mut push);
         let aspects: Vec<f32> = pics.iter().map(|&vi| aspect(vi)).collect();
         for row in justify_rows(&aspects, width, target_h, GAP) {
             // the pitch in whole units; the picture is the pitch without the gap under it
@@ -158,14 +177,9 @@ pub(super) fn layout(sections: &[Section], count: usize, is_pic: impl Fn(usize) 
                 })
                 .collect();
             order.extend(pics[row.start..row.end].iter().copied());
-            push(LineKind::Pics { items, height }, units, &mut lines);
+            push(LineKind::Pics { items, height }, units);
         }
-        let per_row = (((width + GAP) / (OTHER_W + GAP)).floor() as usize).max(1);
-        for chunk in others.chunks(per_row) {
-            let items = chunk.iter().enumerate().map(|(k, &vi)| (vi, k as f32 * (OTHER_W + GAP))).collect();
-            order.extend(chunk.iter().copied());
-            push(LineKind::Others { items }, (OTHER_PITCH / UNIT) as usize, &mut lines);
-        }
+        tile_rows(&others, width, &mut order, &mut push);
     }
     let mut pos_of = vec![usize::MAX; count];
     for (pos, &vi) in order.iter().enumerate() {
@@ -316,7 +330,7 @@ mod tests {
             Section { header: Some(("A".into(), 3)), items: vec![0, 1, 2] },
             Section { header: Some(("B".into(), 3)), items: vec![3, 4, 5] },
         ];
-        let l = layout(&secs, 6, |vi| vi != 2 && vi != 5, |_| 1.5, 1000., 200.);
+        let l = layout(&secs, 6, |_| false, |vi| vi != 2 && vi != 5, |_| 1.5, 1000., 200.);
         (secs, l)
     }
 
@@ -325,9 +339,32 @@ mod tests {
         let (_, l) = sample();
         assert_eq!(l.order, vec![0, 1, 2, 3, 4, 5]);
         let (secs, _) = sample();
-        let l = layout(&secs, 6, |vi| vi != 0 && vi != 3, |_| 1.5, 1000., 200.);
+        let l = layout(&secs, 6, |_| false, |vi| vi != 0 && vi != 3, |_| 1.5, 1000., 200.);
         assert_eq!(l.order, vec![1, 2, 0, 4, 5, 3]);
         assert_eq!(l.pos_of[0], 2);
+    }
+
+    #[test]
+    fn folders_sorted_first_stay_above_the_pictures_in_each_group() {
+        let (secs, _) = sample();
+        let l = layout(&secs, 6, |vi| vi == 0 || vi == 3, |vi| vi == 2 || vi == 5, |_| 1.5, 1000., 200.);
+        assert_eq!(l.order, [0, 2, 1, 3, 5, 4]);
+        assert_eq!(l.pos_of[3], 3);
+        assert_eq!(l.vertical(0, true), 2);
+        assert_eq!(l.vertical(2, false), 0);
+        assert_eq!(l.vertical(1, true), 3);
+        let top = l.lines[l.line_of[0]].first as f32 * UNIT;
+        assert_eq!(l.hit(top..top + 1., 0.0..1.), [0]);
+    }
+
+    #[test]
+    fn folders_sorted_last_stay_last_and_tiles_share_a_row_when_there_are_no_pictures() {
+        let secs = sections(&[], 3);
+        let l = layout(&secs, 3, |vi| vi == 2, |vi| vi == 1, |_| 1.5, 1000., 200.);
+        assert_eq!(l.order, [1, 0, 2]);
+        let tiles = layout(&secs, 3, |vi| vi < 2, |_| false, |_| unreachable!(), 1000., 200.);
+        assert_eq!(tiles.order, [0, 1, 2]);
+        assert_eq!(tiles.lines.len(), 1);
     }
 
     #[test]

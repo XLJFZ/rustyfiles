@@ -251,7 +251,7 @@ impl HideWorld for RealWorld {
         self.monitors().into_iter().any(|m| {
             let [l, t, r, b] = m.rect;
             crate::dock::fullscreen::on_monitor(Rect::new(l, t, r, b))
-        })
+        }) || crate::dock::fullscreen::game_is_starting()
     }
 
     fn fullscreen_rects(&mut self) -> Vec<[i32; 4]> {

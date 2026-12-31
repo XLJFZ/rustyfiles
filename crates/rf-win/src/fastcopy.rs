@@ -143,6 +143,29 @@ struct Plan {
     taken: HashSet<String>,
     /// Bytes of the files that are replaced.
     replaced: u64,
+    replacements: Replacements,
+    /// Junctions inside the folders of a move to another drive (`keep_links`): the junction and its new place.
+    links: Vec<(PathBuf, PathBuf)>,
+    /// A junction inside a folder is made again at the destination, instead of leaving the whole folder to the shell.
+    keep_links: bool,
+}
+
+/// Windows can retry a failed copy long after the user chose Replace. Keep that answer for the two files it was about.
+#[derive(Default)]
+struct Replacements(HashMap<(PathBuf, PathBuf), (u64, SystemTime)>);
+
+impl Replacements {
+    fn remember(&mut self, c: Conflict) {
+        if !c.src_dir && !c.dst_dir && let Some(time) = c.dst_time {
+            self.0.insert((c.src, c.dst), (c.dst_size, time));
+        }
+    }
+
+    fn still_confirmed(&self, pair: &(PathBuf, PathBuf)) -> bool {
+        let Some(&(size, time)) = self.0.get(pair) else { return false };
+        let file = |p: &Path| std::fs::symlink_metadata(exact(p)).ok().filter(|m| m.is_file() && !is_reparse(m));
+        file(&pair.0).is_some() && file(&pair.1).is_some_and(|m| m.len() == size && m.modified().ok() == Some(time))
+    }
 }
 
 /// Whether two paths are the same file or folder (volume serial and file index).
@@ -241,7 +264,7 @@ impl Plan {
             self.whole.push(src.to_path_buf());
             return;
         }
-        let mut sub = Plan { taken: std::mem::take(&mut self.taken), ..Default::default() };
+        let mut sub = Plan { taken: std::mem::take(&mut self.taken), keep_links: self.keep_links, ..Default::default() };
         match sub.visit(src, &dst, &meta, rename) {
             Ok(()) => {
                 self.taken = std::mem::take(&mut sub.taken);
@@ -251,6 +274,7 @@ impl Plan {
                 self.undo.extend(sub.undo);
                 self.new_dirs.extend(sub.new_dirs);
                 self.src_dirs.extend(sub.src_dirs);
+                self.links.extend(sub.links);
             }
             Err(HasLink) => {
                 // drop what it reserved
@@ -258,7 +282,7 @@ impl Plan {
                 for j in sub.jobs.iter().chain(sub.conflicts.iter().map(|c| &c.1)) {
                     taken.remove(&key(&j.dst));
                 }
-                for d in &sub.dirs {
+                for d in sub.dirs.iter().chain(sub.links.iter().map(|l| &l.1)) {
                     taken.remove(&key(d));
                 }
                 self.taken = taken;
@@ -332,7 +356,8 @@ impl Plan {
                 for (name, m) in items {
                     let m = m.map_err(|_| HasLink)?;
                     if is_reparse(&m) {
-                        return Err(HasLink);
+                        self.link(src.join(&name), dst.join(&name))?;
+                        continue;
                     }
                     let known = listed.get(&name).and_then(|d| Some((d.clone(), one_file(&name)?)));
                     self.visit_known(&src.join(&name), &dst.join(&name), &m, rename, known)?;
@@ -361,6 +386,20 @@ impl Plan {
         Ok(())
     }
 
+    /// A link found inside a folder. A junction of a move to another drive is kept for the end ([`move_links`]) when nothing has its
+    /// name there yet; any other link leaves the folder to the shell.
+    ///
+    /// WHY (issue 8423): the shell's engine moved the folder the junction leads to first, and then never came back from the junction,
+    /// which led nowhere by then: the move stood near its end, one core busy, and the originals of everything else stayed too.
+    fn link(&mut self, src: PathBuf, dst: PathBuf) -> Result<(), HasLink> {
+        if !self.keep_links || crate::junction::target(&exact(&src)).is_none() || self.taken.contains(&key(&dst)) || std::fs::symlink_metadata(exact(&dst)).is_ok() {
+            return Err(HasLink);
+        }
+        self.taken.insert(key(&dst));
+        self.links.push((src, dst));
+        Ok(())
+    }
+
     /// A whole new folder: its folders and files (copies).
     fn new_tree(&mut self, src: &Path, dst: &Path) -> Result<(), HasLink> {
         self.taken.insert(key(dst));
@@ -373,7 +412,8 @@ impl Plan {
                 let e = e.map_err(|_| HasLink)?;
                 let m = e.metadata().map_err(|_| HasLink)?;
                 if is_reparse(&m) {
-                    return Err(HasLink);
+                    self.link(from.join(e.file_name()), to.join(e.file_name()))?;
+                    continue;
                 }
                 let (a, b) = (from.join(e.file_name()), to.join(e.file_name()));
                 if m.is_dir() {
@@ -404,6 +444,7 @@ impl Plan {
                 Resolve::Replace => {
                     job.replace = true;
                     self.replaced += c.dst_size;
+                    self.replacements.remember(c);
                     self.taken.insert(key(&job.dst));
                     self.undo.push((job.src.clone(), job.dst.clone()));
                     self.jobs.push(job);
@@ -423,7 +464,7 @@ impl Plan {
                         self.undo.push((job.src.clone(), dst.clone()));
                         self.jobs.push(Job { dst, ..job });
                     } else {
-                        let planned = (self.dirs.len(), self.new_dirs.len(), self.jobs.len());
+                        let planned = (self.dirs.len(), self.new_dirs.len(), self.jobs.len(), self.links.len());
                         if self.new_tree(&c.src, &dst).is_ok() {
                             self.undo.push((c.src.clone(), dst));
                         } else {
@@ -431,6 +472,7 @@ impl Plan {
                             self.dirs.truncate(planned.0);
                             self.new_dirs.truncate(planned.1);
                             self.jobs.truncate(planned.2);
+                            self.links.truncate(planned.3);
                             self.taken.insert(key(&dst));
                             self.apart.push(DirFallback { src: c.src.clone(), parent: dst.parent().unwrap_or(Path::new("")).to_path_buf(), dst });
                         }
@@ -474,8 +516,14 @@ fn check_tree(dir: &Path) -> Result<(), HasLink> {
 }
 
 /// Plans `sources` into `dest_dir`: what goes where, and what clashes.
+#[cfg(test)]
 fn plan(sources: &[PathBuf], dest_dir: &Path, rename: bool, names: &Names) -> Plan {
-    let mut p = Plan::default();
+    plan_with(sources, dest_dir, rename, names, false)
+}
+
+/// [`plan`], and whether junctions inside the folders are kept (`Plan::keep_links`).
+fn plan_with(sources: &[PathBuf], dest_dir: &Path, rename: bool, names: &Names, keep_links: bool) -> Plan {
+    let mut p = Plan { keep_links, ..Default::default() };
     for s in sources {
         p.top(s, dest_dir, rename, names.get(s).map(|n| n.as_os_str()));
     }
@@ -833,6 +881,7 @@ pub struct Outcome {
     pub undo: Vec<(PathBuf, PathBuf)>,
     /// Single files that failed here: (source, the destination the plan gave it, its new name included).
     pub failed: Vec<(PathBuf, PathBuf)>,
+    replacements: Replacements,
     /// Outermost folders whose destination `mkdir` failed (issue 3637).
     failed_dirs: Vec<DirFallback>,
     /// Top-level sources the shell should transfer whole.
@@ -843,6 +892,8 @@ pub struct Outcome {
     src_dirs: Vec<PathBuf>,
     /// (source folder, the folder made for it).
     new_dirs: Vec<(PathBuf, PathBuf)>,
+    /// (junction, its new place): made there once everything else is.
+    links: Vec<(PathBuf, PathBuf)>,
     cancelled: bool,
     /// Windows' ransomware protection kept a new folder from being made (`protected`).
     blocked: bool,
@@ -852,7 +903,7 @@ pub struct Outcome {
 /// = a move on one volume). Everything it can't do is in the returned leftovers. The journal is
 /// returned open: the caller closes it once `finish` is done (a crash before that leaves it).
 fn execute(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Tracker, threads: usize, rename: bool) -> (Outcome, Option<Jr>) {
-    let mut p = plan(sources, dest_dir, rename, &tracker.names.lock().unwrap());
+    let mut p = plan_with(sources, dest_dir, rename, &tracker.names.lock().unwrap(), kind == Transfer::Move && !rename);
     if !p.conflicts.is_empty() {
         let list: Vec<Conflict> = p.conflicts.iter().map(|c| c.0.clone()).collect();
         let answers = match &tracker.ask {
@@ -963,6 +1014,8 @@ fn prune_failed_dirs(p: &mut Plan, failed_dirs: &[PathBuf], journal: &mut Option
     }
     p.new_dirs.retain(|(_, dst)| !under(dst));
     p.undo.retain(|(_, dst)| !under(dst));
+    // (the shell moves the folder with its junctions: one left here was moved a second time, issue 8614)
+    p.links.retain(|(_, dst)| !under(dst));
     fallbacks
 }
 
@@ -1069,7 +1122,7 @@ fn run_jobs_with_mkdir(
     let before_resume = already.len();
     let mut copied = already;
     copied.extend(done_indices.into_iter().filter(|&i| jobs[i].op == Op::Copy).map(|i| (jobs[i].src.clone(), jobs[i].dst.clone())));
-    Outcome { undo, failed, failed_dirs, whole: p.whole, copied, before_resume, src_dirs: p.src_dirs, new_dirs: p.new_dirs, cancelled, blocked }
+    Outcome { undo, failed, replacements: p.replacements, failed_dirs, whole: p.whole, copied, before_resume, src_dirs: p.src_dirs, new_dirs: p.new_dirs, links: p.links, cancelled, blocked }
 }
 
 /// Tells the shell once about each folder a transfer changed: the sources' folders, then the destination. Once per folder, not per
@@ -1222,7 +1275,7 @@ fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tr
             None => dirs_by_parent.push((f.parent.clone(), vec![f])),
         }
     }
-    let mut files = out.failed.clone();
+    let mut files = out.failed;
     for (parent, group) in dirs_by_parent {
         let t = leftover_tracker(tracker);
         let mut srcs = Vec::with_capacity(group.len());
@@ -1230,10 +1283,11 @@ fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tr
             srcs.push(f.src.clone());
             leftover_name(&t, &f.src, &f.dst);
         }
-        // the files refused beside them go in the same call: a folder and a file pasted together into Program Files asked for
-        // administrator rights twice (issue 5899)
-        files.retain(|(f, to)| {
-            let beside = to.parent() == Some(parent.as_path());
+        // Files go with their folders to avoid asking for administrator rights twice (issue 5899).
+        // A confirmed replacement needs a separate call so its answer cannot apply to the folder.
+        files.retain(|pair| {
+            let (f, to) = pair;
+            let beside = to.parent() == Some(parent.as_path()) && !out.replacements.still_confirmed(pair);
             if beside {
                 srcs.push(f.clone());
                 leftover_name(&t, f, to);
@@ -1247,23 +1301,34 @@ fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tr
             tracker.results.lock().unwrap().append(&mut t.results.lock().unwrap());
         }
     }
-    // the other failed files: one shell call per destination folder
+    // Windows applies an answer to the whole call. Keep confirmed files apart from folders and new conflicts.
     let mut by_dir: Vec<(PathBuf, Vec<(PathBuf, PathBuf)>)> = Vec::new();
-    for (f, to) in &files {
+    for (f, to) in files {
         let Some(d) = to.parent() else { continue };
         match by_dir.iter_mut().find(|(x, _)| x == d) {
-            Some((_, v)) => v.push((f.clone(), to.clone())),
-            None => by_dir.push((d.to_path_buf(), vec![(f.clone(), to.clone())])),
+            Some((_, v)) => v.push((f, to)),
+            None => by_dir.push((d.to_path_buf(), vec![(f, to)])),
         }
     }
     for (d, files) in by_dir {
-        let t = leftover_tracker(tracker);
-        // under the name the plan gave each: "Keep both" had picked a free one, and the shell got the plain name, the taken one
-        for (f, to) in &files {
-            leftover_name(&t, f, to);
+        if tracker.stopped() {
+            break;
         }
-        let fs: Vec<PathBuf> = files.into_iter().map(|(f, _)| f).collect();
-        ok &= absorb_no_shell(crate::fileops::transfer_tracked(kind, &fs, &d, t), fs.len(), &mut left)?;
+        let (confirmed, others): (Vec<_>, Vec<_>) = files.into_iter().partition(|pair| out.replacements.still_confirmed(pair));
+        for (replace, group) in [(true, confirmed), (false, others)] {
+            // Stop after Cancel. Without a shell, keep counting the files Windows could not copy.
+            if group.is_empty() || (!ok && left == 0) {
+                continue;
+            }
+            let t = leftover_tracker(tracker);
+            // Keep the free name chosen by "Keep both" even when Windows does the copy.
+            let sources: Vec<_> = group.into_iter().map(|(f, to)| {
+                leftover_name(&t, &f, &to);
+                f
+            }).collect();
+            let result = crate::fileops::transfer_with_answer(kind, &sources, &d, t, replace);
+            ok &= absorb_no_shell(result, sources.len(), &mut left)?;
+        }
     }
     // checks: asked for, or a move about to delete its sources
     let mode = match (tracker.verify_mode(), kind) {
@@ -1304,6 +1369,8 @@ fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tr
         // from here on originals go: what did not check out keeps its own
         let kept: HashSet<&PathBuf> = out.copied.iter().filter(|(s, _)| bad_set.contains(s)).map(|(_, to)| to).collect();
         tracker.copies.lock().unwrap().retain(|to| kept.contains(to));
+        // (before the folders go: a folder with a junction still in it is not empty)
+        left += move_links(&out.links, sources, &out.new_dirs, tracker);
         if !crate::fastdelete::remove_verified_until(&files, &dirs, || tracker.stopped()) {
             if tracker.cancel.load(Ordering::Relaxed) {
                 return Ok(false);
@@ -1364,6 +1431,7 @@ fn absorb_no_shell(r: anyhow::Result<bool>, items: usize, left: &mut usize) -> a
 // One file per running plan in the journal folder, records (see `journal`):
 //   B kind(c|m) rename(0|1) verify(0|1|2) dest sources…   the job
 //   D dir · N src dst · S src_dir · W whole                 the plan's folders and shell items
+//   L src dst                                               a junction to make again at its new place
 //   J op(c|r) replace(0|1) size src dst                    one per job, in run order
 //   P                                                       the plan is complete (synced)
 //   F index                                                 job `index` finished (batched)
@@ -1438,6 +1506,9 @@ fn journal_start(kind: Transfer, rename: bool, verify: Verify, sources: &[PathBu
         }
         for x in &p.whole {
             w.record(&["W", &ps(x)])?;
+        }
+        for (a, c) in &p.links {
+            w.record(&["L", &ps(a), &ps(c)])?;
         }
         for f in &p.apart {
             w.record(&["A", &ps(&f.src), &ps(&f.dst)])?;
@@ -1707,6 +1778,7 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
             ("N", 3) => p.new_dirs.push((PathBuf::from(&r[1]), PathBuf::from(&r[2]))),
             ("S", 2) => p.src_dirs.push(PathBuf::from(&r[1])),
             ("W", 2) => p.whole.push(PathBuf::from(&r[1])),
+            ("L", 3) => p.links.push((PathBuf::from(&r[1]), PathBuf::from(&r[2]))),
             ("A", 3) => {
                 let dst = PathBuf::from(&r[2]);
                 p.apart.push(DirFallback { src: PathBuf::from(&r[1]), parent: dst.parent().unwrap_or(Path::new("")).to_path_buf(), dst });
@@ -1754,7 +1826,10 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
             Resolve::Skip => {
                 skipped.insert(i);
             }
-            Resolve::Replace if !c.mismatched() => j.replace = true,
+            Resolve::Replace if !c.mismatched() => {
+                j.replace = true;
+                p.replacements.remember(c.clone());
+            }
             other => {
                 let wanted = match other {
                     Resolve::As(name) if plain_name(&name) => c.dst.with_file_name(name),
@@ -1841,6 +1916,38 @@ pub const NOT_VERIFIED: &str = "Doğrulanamayan dosyalar";
 /// Shown while copies are read back.
 pub const VERIFYING: &str = "Doğrulanıyor…";
 
+/// Makes the junctions of a move again at their new places and takes the old ones away; gives how many had to stay. One that leads
+/// into a folder of the same move (`folders`: source folder, its copy) leads to the copy from now on, since the original goes.
+fn move_links(links: &[(PathBuf, PathBuf)], sources: &[PathBuf], folders: &[(PathBuf, PathBuf)], tracker: &Tracker) -> usize {
+    if links.is_empty() {
+        return 0;
+    }
+    let mut moved: HashMap<String, &Path> = folders.iter().map(|(from, to)| (key(from), to.as_path())).collect();
+    // (the folders above a junction too: one that was merged into a folder already there is not a new one)
+    for (src, dst) in links {
+        for (a, b) in src.ancestors().zip(dst.ancestors()).skip(1).take_while(|(a, _)| sources.iter().any(|s| a.starts_with(s))) {
+            moved.entry(key(a)).or_insert(b);
+        }
+    }
+    let mut stay = 0;
+    for (src, dst) in links {
+        if tracker.stopped() {
+            break;
+        }
+        // (carried on after a cut: this one was done before it)
+        let Some(target) = crate::junction::target(&exact(src)) else { continue };
+        let there = target.ancestors().find_map(|a| Some(moved.get(&key(a))?.join(target.strip_prefix(a).ok()?)));
+        // (joined with nothing, a path ends in a separator)
+        let there = there.map(|t| t.components().collect::<PathBuf>()).unwrap_or(target);
+        let made = crate::junction::point(&exact(dst), &there).and_then(|()| Ok(std::fs::remove_dir(exact(src))?));
+        if let Err(e) = made {
+            log::warn!("fastcopy: a junction stays where it was ({}): {e:#}", src.display());
+            stay += 1;
+        }
+    }
+    stay
+}
+
 /// Every folder under `dir` (and `dir`).
 fn walk_dirs(dir: &Path, out: &mut Vec<PathBuf>) {
     let mut stack = vec![dir.to_path_buf()];
@@ -1914,14 +2021,17 @@ fn check(kind: Transfer, pairs: &[(PathBuf, PathBuf)], mode: Verify, tracker: &T
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| {
+                // A folder can be on a different volume from its drive letter. Check each folder once per worker.
+                let mut exfat = HashMap::new();
                 loop {
                     if tracker.stopped() {
                         return;
                     }
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some((a, b)) = pairs.get(i) else { return };
+                    let is_exfat = || *exfat.entry(b.parent()).or_insert_with(|| on_exfat(b));
                     let same = match mode {
-                        Verify::Quick if same_meta(kind, a, b) => true,
+                        Verify::Quick if same_meta_on(kind, a, b, is_exfat) => true,
                         // (a drive that gives the copy a date of its own, such as a cloud drive: then the bytes decide, or a move
                         // there would keep every source)
                         Verify::Quick => {
@@ -1949,19 +2059,35 @@ fn check(kind: Transfer, pairs: &[(PathBuf, PathBuf)], mode: Verify, tracker: &T
     bad.into_inner().unwrap()
 }
 
-/// Copies allow for a drive rounding dates to two seconds. Before deleting a move's original,
-/// even a difference of one second can be an edit, so let the bytes decide as for other dates.
-/// (exFAT keeps a date to 10 ms: without that much slack a move to a stick read every file on it once more)
+/// If Windows can't identify the volume, compare the contents before removing the original.
+fn on_exfat(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+    let Ok(file) = std::fs::OpenOptions::new().access_mode(0).share_mode(7).open(exact(path)) else { return false };
+    let mut fs = [0u16; 261];
+    unsafe { GetVolumeInformationByHandleW(HANDLE(file.as_raw_handle()), None, None, None, None, Some(&mut fs)) }.is_ok()
+        && crate::wide::from_wide(&fs).eq_ignore_ascii_case("exFAT")
+}
+
 fn same_meta(kind: Transfer, a: &Path, b: &Path) -> bool {
+    same_meta_on(kind, a, b, || on_exfat(b))
+}
+
+/// exFAT rounds modification times to 10 ms. On other volumes even a smaller difference
+/// can mean someone edited the file (#7400).
+fn same_meta_on(kind: Transfer, a: &Path, b: &Path, exfat: impl FnOnce() -> bool) -> bool {
     let (Ok(ma), Ok(mb)) = (std::fs::metadata(exact(a)), std::fs::metadata(exact(b))) else { return false };
     if ma.len() != mb.len() {
         return false;
     }
     match (ma.modified(), mb.modified()) {
-        (Ok(x), Ok(y)) => {
-            let slack = if kind == Transfer::Move { Duration::from_millis(10) } else { Duration::from_secs(2) };
-            x.duration_since(y).or_else(|_| y.duration_since(x)).is_ok_and(|d| d <= slack)
-        }
+        (Ok(x), Ok(y)) if x == y => true,
+        (Ok(x), Ok(y)) => x.duration_since(y).or_else(|_| y.duration_since(x)).is_ok_and(|d| match kind {
+            Transfer::Copy => d <= Duration::from_secs(2),
+            Transfer::Move => d <= Duration::from_millis(10) && exfat(),
+        }),
         _ => false,
     }
 }
@@ -3003,6 +3129,50 @@ mod tests {
         std::fs::metadata(p).unwrap().created().unwrap()
     }
 
+    /// Issue 8423: a folder with a junction to a folder beside it went to the shell's engine, which never came back from it.
+    #[test]
+    fn a_move_to_another_drive_makes_the_junctions_inside_again() {
+        let base = base("move-junction");
+        let (from, to, away) = (base.join("from"), base.join("to"), base.join("away"));
+        std::fs::create_dir_all(&away).unwrap();
+        std::fs::write(away.join("far.txt"), "far").unwrap();
+        // once into nothing, once merged into a folder of the same name
+        for merged in [false, true] {
+            for d in ["pkg/data/a", "pkg/rel/links"] {
+                std::fs::create_dir_all(from.join(d)).unwrap();
+            }
+            std::fs::write(from.join("pkg/data/a/file.txt"), "hello").unwrap();
+            let _ = std::fs::remove_dir_all(&to);
+            std::fs::create_dir_all(if merged { to.join("pkg/data/a") } else { to.clone() }).unwrap();
+            let link = |name: &str, target: &Path| crate::junction::point(&from.join("pkg/rel/links").join(name), target).unwrap();
+            link("a", &from.join("pkg").join("data").join("a"));
+            link("root", &from.join("pkg"));
+            link("far", &away);
+            // the cross-volume path, exercised on one volume
+            let (t, sources) = (Arc::new(tracker()), [from.join("pkg")]);
+            let (out, jr) = execute(Transfer::Move, &sources, &to, &t, 2, false);
+            assert!(out.whole.is_empty(), "nothing is left to the shell");
+            assert!(finish(Transfer::Move, &sources, &to, &t, out).unwrap());
+            if let Some(j) = jr {
+                j.close();
+            }
+            let at = to.join("pkg").join("rel").join("links");
+            assert_eq!(crate::junction::target(&at.join("a")), Some(to.join("pkg").join("data").join("a")), "merged: {merged}");
+            assert_eq!(crate::junction::target(&at.join("root")), Some(to.join("pkg")), "merged: {merged}");
+            assert_eq!(crate::junction::target(&at.join("far")), Some(away.clone()));
+            assert_eq!(std::fs::read_to_string(at.join("a").join("file.txt")).unwrap(), "hello");
+            assert!(!from.join("pkg").exists(), "the original is gone, its junctions too");
+            assert_eq!(std::fs::read_to_string(away.join("far.txt")).unwrap(), "far", "what a junction leads to is never touched");
+        }
+        // a copy still goes to the shell, and so does a name that is taken
+        std::fs::create_dir_all(from.join("pkg")).unwrap();
+        crate::junction::point(&from.join("pkg").join("far"), &away).unwrap();
+        assert_eq!(copy(&[from.join("pkg")], &base.join("to2"), &tracker(), 1).whole, [from.join("pkg")]);
+        std::fs::create_dir_all(to.join("pkg").join("far")).unwrap();
+        assert_eq!(plan_with(&[from.join("pkg")], &to, false, &Names::new(), true).whole, [from.join("pkg")]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// To another drive a move copies and deletes. The copies got the date of the move as their created date, and the real one was
     /// gone with the originals. Explorer keeps it.
     #[test]
@@ -3116,6 +3286,31 @@ mod tests {
                 crate::fileops::rename_no_replace(&to.join("Clients").join(p.file_name().unwrap()), p).unwrap();
             }
         });
+    }
+
+    #[test]
+    fn moves_allow_for_ten_milliseconds_of_rounding_only_on_exfat() {
+        let base = base("move-rounded");
+        let (src, dst) = (base.join("source"), base.join("copy"));
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let write = |path: &Path, bytes: &[u8], ms| {
+            std::fs::write(path, bytes).unwrap();
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(time + Duration::from_millis(ms)).unwrap();
+        };
+        write(&dst, b"old!", 0);
+        write(&src, b"old!", 0);
+        assert!(same_meta_on(Transfer::Move, &src, &dst, || panic!("Equal dates need no volume check")));
+        for ms in [1, 10] {
+            write(&src, b"new!", ms);
+            assert!(!same_meta_on(Transfer::Move, &src, &dst, || false));
+            assert!(!same_meta_on(Transfer::Move, &dst, &src, || false));
+            assert!(same_meta_on(Transfer::Copy, &src, &dst, || panic!("A copy needs no volume check")));
+            write(&src, b"old!", ms);
+            assert!(same_meta_on(Transfer::Move, &src, &dst, || true));
+        }
+        write(&src, b"old!", 11);
+        assert!(!same_meta_on(Transfer::Move, &src, &dst, || panic!("An 11 ms difference always needs a comparison")));
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -3422,8 +3617,10 @@ mod tests {
         std::fs::copy(src.join("done.txt"), dst.join("done.txt")).unwrap();
         let pair = (src.join("done.txt"), dst.join("done.txt"));
         let out = Outcome {
+            links: Vec::new(),
             undo: vec![pair.clone()],
             failed: vec![(src.join("locked.txt"), dst.join("locked.txt"))],
+            replacements: Default::default(),
             failed_dirs: Vec::new(),
             whole: vec![src.join("tree")],
             copied: vec![pair],
@@ -3658,6 +3855,26 @@ mod tests {
         assert!(!same_readers(&mut ShortReader { data: &a[..99], step: 7 }, &mut ShortReader { data: &a, step: 13 }, &mut ba, &mut bb, &t).unwrap());
     }
 
+    /// Issue 8614: the shell moves a handed-off folder with its junctions, so none of them stays with our engine.
+    #[test]
+    fn a_folder_handed_to_the_shell_takes_its_junctions_along() {
+        let base = base("mkdir-links-8614");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        std::fs::create_dir_all(src.join("Profiles")).unwrap();
+        std::fs::create_dir_all(src.join("Other")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let mut p = plan(&[src.join("Profiles"), src.join("Other")], &dst, false, &Names::new());
+        let link = |folder: &str| (src.join(folder).join("link"), dst.join(folder).join("link"));
+        p.links = vec![link("Profiles"), link("Other")];
+        let denied = dst.join("Profiles");
+        let out = run_jobs_with_mkdir(p, &tracker(), 1, None, Vec::new(), |d| {
+            if d == denied { Err(std::io::ErrorKind::PermissionDenied.into()) } else { std::fs::create_dir(d) }
+        });
+        assert_eq!(out.failed_dirs.len(), 1);
+        assert_eq!(out.links, vec![link("Other")]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// Issue 3637: when mkdir fails for a top-level folder (e.g. into Program Files), it is handed
     /// off whole to the shell in its existing parent and its child jobs are pruned instead of
     /// failing against a non-existent destination folder.
@@ -3800,6 +4017,7 @@ mod tests {
         std::fs::write(&other, b"other").unwrap();
         std::fs::write(dst.join("loose.txt"), b"old").unwrap();
         let out = Outcome {
+            links: Vec::new(),
             failed: vec![(file.clone(), dst.join("loose (2).txt")), (other.clone(), dst.join("sub/other.txt"))],
             failed_dirs: vec![DirFallback { src: folder.clone(), parent: dst.clone(), dst: dst.join("Pack") }],
             ..Default::default()
@@ -3815,6 +4033,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn windows_finishes_a_replace_without_asking_again() {
+        if crate::engine_guard::not_run_without_shell("windows_finishes_a_replace_without_asking_again") {
+            return;
+        }
+        let base = base("retry-replace");
+        let dst = base.join("dst");
+        std::fs::create_dir(&dst).unwrap();
+        let (from, to) = (base.join("report.txt"), dst.join("report.txt"));
+        std::fs::write(&from, b"new").unwrap();
+        std::fs::write(&to, b"original").unwrap();
+        let t = Arc::new(answering(Resolve::Replace));
+        // Hold the destination just long enough to make the first rename fail.
+        let held = hold_source(&to).unwrap();
+        let sources = std::slice::from_ref(&from);
+        let out = copy(sources, &dst, &t, 1);
+        drop(held);
+        assert_eq!(out.failed, [(from.clone(), to.clone())]);
+        assert!(out.replacements.still_confirmed(&out.failed[0]));
+        assert!(finish(Transfer::Copy, sources, &dst, &t, out).unwrap());
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        assert_eq!(std::fs::read(&from).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn replace_does_not_cover_another_file_or_a_later_edit() {
+        let base = base("retry-changed");
+        let dst = base.join("dst");
+        std::fs::create_dir(&dst).unwrap();
+        let (a, b) = (base.join("a.txt"), base.join("b.txt"));
+        let (to, late) = (dst.join("a.txt"), dst.join("b.txt"));
+        std::fs::write(&a, b"new").unwrap();
+        std::fs::write(&b, b"other").unwrap();
+        std::fs::write(&to, b"old").unwrap();
+        let mut p = plan(&[a.clone(), b.clone()], &dst, false, &Names::new());
+        p.resolve(&[Resolve::Replace]);
+        std::fs::write(&late, b"arrived since").unwrap();
+        let held = hold_source(&to).unwrap();
+        let out = run_jobs(p, &tracker(), 1, None, Vec::new());
+        drop(held);
+        assert_eq!(out.failed.len(), 2);
+        assert!(out.replacements.still_confirmed(&(a.clone(), to.clone())));
+        assert!(!out.replacements.still_confirmed(&(b, late)));
+        std::fs::write(&to, b"saved since").unwrap();
+        assert!(!out.replacements.still_confirmed(&(a, to)));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// A file our engine could not copy goes to the shell's one under the free name "Keep both" picked, not under its own, taken one.
     #[test]
     fn a_failed_file_keeps_its_new_name_on_the_way_through_the_shell() {
@@ -3826,8 +4094,10 @@ mod tests {
         std::fs::write(src.join("b.txt"), b"plain").unwrap();
         std::fs::write(dst.join("a.txt"), b"old").unwrap();
         let out = Outcome {
+            links: Vec::new(),
             undo: Vec::new(),
             failed: vec![(src.join("a.txt"), dst.join("a (2).txt")), (src.join("b.txt"), dst.join("b.txt"))],
+            replacements: Default::default(),
             failed_dirs: Vec::new(),
             whole: Vec::new(),
             copied: Vec::new(),

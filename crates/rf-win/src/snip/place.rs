@@ -67,6 +67,20 @@ pub fn is_ours(hwnd: isize) -> bool {
     pid != 0 && pid == unsafe { GetCurrentProcessId() }
 }
 
+/// Whether the window is a menu or a panel of another rustyfiles process: the Dock runs in one of its own. Those have no caption, a
+/// file window has one.
+pub fn is_our_popup(hwnd: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW, GetWindowThreadProcessId, WS_CAPTION};
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd_of(hwnd), Some(&mut pid)) };
+    if pid == 0 || unsafe { GetWindowLongPtrW(hwnd_of(hwnd), GWL_STYLE) } as u32 & WS_CAPTION.0 == WS_CAPTION.0 {
+        return false;
+    }
+    let name = |p: std::path::PathBuf| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    let theirs = crate::tasklist::process_exe_path(pid).and_then(name);
+    theirs.is_some() && theirs == std::env::current_exe().ok().and_then(name)
+}
+
 /// What a size or position about to be applied becomes: nothing changes when the window has no place yet or the change does not touch
 /// the rectangle; otherwise the rectangle is the window's own place, whatever was asked.
 pub fn guarded_rect(want: Option<Rect>, moves: bool, sizes: bool, asked: Rect) -> Option<Rect> {

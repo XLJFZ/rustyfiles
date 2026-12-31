@@ -198,14 +198,14 @@ impl Panel {
                 .when(pages.layout.height > 300., |d| d.child(Icon::new(L::ClipboardPaste).size(px(26.)).text_color(p.text_secondary)))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
                 .child(div().text_color(p.text_secondary).child(hint))
-                .when_some(c.action(), |d, action| d.child(div().id("clip-settings").mt(space::BADGE_X).h(px(32.)).px(space::MD)
+                .when_some(c.action(), |d, action| d.child(rf_ui::a11y::button(div().id("clip-settings"), action).mt(space::BADGE_X).h(px(32.)).px(space::MD)
                     .rounded(radius::MEDIUM).flex().items_center().cursor_pointer().bg(p.selection)
                     .when(focused(Stop::Action), |d| d.border_2().border_color(p.accent))
                     .hover(move |s| s.bg(p.hover)).active(move |s| s.bg(p.pressed)).child(action)
                     .on_click(cx.listener(|v, _, _, cx| v.clip_action(cx)))))
                 .into_any_element();
         }
-        let clear = div().id("clip-clear").h(px(TITLE)).px(space::SM).rounded(radius::SMALL).flex().items_center().cursor_pointer()
+        let clear = rf_ui::a11y::button(div().id("clip-clear"), t!("Tümünü temizle")).h(px(TITLE)).px(space::SM).rounded(radius::SMALL).flex().items_center().cursor_pointer()
             .when(focused(Stop::Clear), |d| d.border_2().border_color(p.accent))
             .hover(move |s| s.bg(p.hover)).active(move |s| s.bg(p.pressed))
             .child(div().truncate().child(t!("Tümünü temizle")))
@@ -232,16 +232,10 @@ impl Panel {
             let row = &c.rows[i];
             let id = row.id;
             let selected = i == c.selected;
-            let (icon, label) = match &row.shown {
-                clip::Preview::Text(s) => (L::FileText, s.clone()),
-                clip::Preview::File(n) => (L::File, n.clone()),
-                clip::Preview::Files(n, first) => (L::Files, format!("{} · {first}", t!("{n} dosya").replace("{n}", &n.to_string()))),
-                clip::Preview::Image(Some((w, h))) => (L::Image, t!("Resim {w} x {h}").replace("{w}", &w.to_string()).replace("{h}", &h.to_string())),
-                clip::Preview::Image(None) => (L::Image, t!("Resim").to_owned()),
-            };
+            let (icon, label) = clip::label(&row.shown);
             let small = |name: &'static str, icon: L, hint: &'static str, stop: Stop, edit: Edit, cx: &mut Context<Self>| {
                 let color = if stop == Stop::Pin && row.pinned { p.accent } else { p.text_secondary };
-                div().id((name, id as usize)).size(px(28.)).flex_none().flex().items_center().justify_center().rounded(radius::SMALL)
+                rf_ui::a11y::toggle_button(div().id((name, id as usize)), hint, stop == Stop::Pin && row.pinned).size(px(28.)).flex_none().flex().items_center().justify_center().rounded(radius::SMALL)
                     .when(selected && focused(stop), |d| d.border_2().border_color(p.accent))
                     .hover(move |s| s.bg(p.pressed)).child(Icon::new(icon).size(icon::SM).text_color(color))
                     .tooltip(move |_, cx| tooltip::label(hint, cx))
@@ -251,7 +245,7 @@ impl Panel {
                     }))
             };
             let (pin, hint) = if row.pinned { (L::PinOff, t!("Sabitlemeyi kaldır")) } else { (L::Pin, t!("Sabitle")) };
-            list = list.child(h_flex().id(("clip-row", id as usize)).w_full().h(px(ROW_H)).flex_none().px(space::SM).gap(space::XS)
+            list = list.child(rf_ui::a11y::list_item(h_flex().id(("clip-row", id as usize)), label.clone(), selected).w_full().h(px(ROW_H)).flex_none().px(space::SM).gap(space::XS)
                 .items_center().rounded(radius::MEDIUM).cursor_pointer()
                 .when(selected, |d| d.bg(p.selection))
                 .when(selected && focused(Stop::List), |d| d.border_2().border_color(p.accent))
@@ -289,7 +283,7 @@ mod tests {
     }
 
     fn rows(ids: &[u64]) -> Vec<Row> {
-        ids.iter().map(|&id| Row { id, pinned: id == 1, shown: clip::Preview::Text(id.to_string()), thumb: None }).collect()
+        ids.iter().map(|&id| Row { id, pinned: id == 1, shown: clip::Preview::Text(id.to_string()), at_ms: 0, thumb: None }).collect()
     }
 
     #[test]

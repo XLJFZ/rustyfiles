@@ -532,10 +532,10 @@ fn act(out: TipOutput<ItemTipKey>, cx: &mut App) {
         TipOutput::Hide => {
             cx.spawn(async move |cx| {
                 let Some((handle, hwnd)) = cx.update(hide_begin) else { return };
-                geo::hide(hwnd);
                 cx.update(|cx| {
                     let _ = handle.update(cx, |v, _, cx| v.on_hidden(cx));
                 });
+                geo::hide(hwnd);
             })
             .detach();
         }
@@ -739,7 +739,8 @@ fn show_now(key: ItemTipKey, is_swap: bool, cx: &mut App) {
         let _ = handle.update(cx, |_, window, _| window.refresh());
         cx.background_executor().timer(Duration::from_millis(17)).await;
         if cx.update(|cx| {
-            cx.try_global::<HoverTipHost>().is_none_or(|h| h.generation != generation)
+            let host = cx.try_global::<HoverTipHost>().map(|h| (h.generation, h.shown));
+            !should_apply_shown(host, generation)
                 || crate::fluent_menu::is_open(cx)
                 || rf_win::dock::foreground_root() != owner_hwnd
         }) {
@@ -759,16 +760,19 @@ fn show_now(key: ItemTipKey, is_swap: bool, cx: &mut App) {
             let _ = handle.update(cx, |_, window, _| window.refresh());
             cx.background_executor().timer(Duration::from_millis(34)).await;
             let after = handle.update(cx, |v, _, _| v.measured(generation)).ok().flatten();
-            let (same_generation, current) = cx.update(|cx| {
-                cx.try_global::<HoverTipHost>().map_or((false, false), |h| (h.generation == generation, h.generation == generation && h.shown))
+            let current = cx.update(|cx| {
+                let host = cx.try_global::<HoverTipHost>().map(|h| (h.generation, h.shown));
+                should_apply_shown(host, generation)
             });
-            if let Some(m) = after.filter(|_| current).map(window_height_for).filter(|m| (m - h).abs() >= 1.0) {
+            // If the card was hidden or replaced while waiting for layout, bail out before uncloaking or
+            // re-attaching PopupGlass to the hidden window (issue #8213).
+            if !current {
+                return;
+            }
+            if let Some(m) = after.map(window_height_for).filter(|m| (m - h).abs() >= 1.0) {
                 geo::show_at(hwnd, place_tip(cursor, (size_logical.0, m), scale, work));
             }
-            // A newer show owns the window and uncloaks it itself; a dismissed tip is hidden anyway.
-            if same_generation {
-                rf_win::window::set_cloaked(hwnd, false);
-            }
+            rf_win::window::set_cloaked(hwnd, false);
         } else {
             // Safety net: an interrupted earlier show must not leave the window cloaked.
             rf_win::window::set_cloaked(hwnd, false);
@@ -780,6 +784,11 @@ fn show_now(key: ItemTipKey, is_swap: bool, cx: &mut App) {
         cx.update(|cx| start_looking(generation, owner_hwnd, cx));
     })
     .detach();
+}
+
+/// Returns whether a delayed `show_now` continuation still owns the visible hover card.
+fn should_apply_shown(host: Option<(u64, bool)>, call_generation: u64) -> bool {
+    matches!(host, Some((generation, true)) if generation == call_generation)
 }
 
 fn hide_begin(cx: &mut App) -> Option<(WindowHandle<HoverTipView>, isize)> {
@@ -1160,5 +1169,13 @@ mod tests {
         let r = place_tip((3800, 1020), (300.0, 140.0), 1.0, work);
         assert!(r.right <= work.right && r.left >= work.left);
         assert!(r.bottom <= work.bottom && r.top >= work.top);
+    }
+
+    #[test]
+    fn stale_or_hidden_show_continuation_is_rejected() {
+        assert!(super::should_apply_shown(Some((7, true)), 7));
+        assert!(!super::should_apply_shown(Some((7, false)), 7));
+        assert!(!super::should_apply_shown(Some((8, true)), 7));
+        assert!(!super::should_apply_shown(None, 7));
     }
 }

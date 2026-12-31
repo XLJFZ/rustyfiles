@@ -254,8 +254,7 @@ pub(crate) fn chips(p: &Palette, active: Option<Filter>, page: Option<Sub>) -> A
         .pb(space::XS)
         .children(Filter::ALL.into_iter().enumerate().filter(|(_, f)| f.offered()).map(|(i, f)| {
             let on = active == Some(f);
-            div()
-                .id(("set-filter", i))
+            rf_ui::a11y::toggle_button(div().id(("set-filter", i)), f.label(), on)
                 .h(px(28.))
                 .px_3()
                 .flex()
@@ -285,8 +284,7 @@ pub(crate) fn page_chip(p: &Palette, s: &Settings, look: &LookSettings, sub: Sub
     }
     let pp = *p;
     Some(
-        div()
-            .id("set-page-changed")
+        rf_ui::a11y::toggle_button(div().id("set-page-changed"), t!("Değiştirilenler: {n}").replace("{n}", &n.to_string()), active)
             .flex_shrink_0()
             .h(px(26.))
             .px_3()
@@ -427,8 +425,7 @@ pub(crate) fn view(p: &Palette, s: &Settings, look: &LookSettings, page: Option<
             );
         } else if unnamed > 0 {
             out.push(
-                div()
-                    .id(("set-changed-more", gi))
+                rf_ui::a11y::button(div().id(("set-changed-more", gi)), crate::organizer::plural(unnamed, t!("Bu sayfada 1 değişiklik daha"), t!("Bu sayfada {n} değişiklik daha")))
                     .px_1()
                     .py_1()
                     .cursor_pointer()

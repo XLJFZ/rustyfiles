@@ -1,9 +1,7 @@
 //! What the dock keeps of the notification list while the bell's panel is CLOSED: a count, nothing else (for the bell's badge).
 //!
-//! It is read once when the dock starts, again when the panel closes (the panel tells what it last saw) and, when the notification
-//! folder of Windows changes, once per burst of changes (`rf_win::toasts::hint`: a plain directory-change wait, no polling). So the
-//! badge is as fresh as the last signal; if the folder cannot be watched it is as fresh as the last time the panel was open. The
-//! texts of the notifications are never kept here: they are read for the count and dropped.
+//! The Dock checks the count at startup and after a burst of banners or changes to the Windows notification folder.
+//! When the panel closes it reports the count. The Dock keeps no notification text after counting.
 //!
 //! While the panel is open the folder's changes are not read at all ([`panel_open`]): the panel polls the list itself.
 //!

@@ -53,7 +53,8 @@ pub enum Fixed {
 /// `can_end`: there is a process of its own to end (`winops::end_targets`: not the shell's, not the host of every Store app).
 ///
 /// `on_disk`: the app is started from a file (a shortcut or a program, `model::Launch::file`), not a packaged app: only then are
-/// there a file to start as administrator, a folder to show and Properties to open. The order follows Windows' own menu of a
+/// there a folder to show and Properties to open. A packaged app can still be started as administrator through its place in
+/// "All apps" (issue 8108: Notepad had no such row in the Dock while the Start panel offered one). The order follows Windows' own menu of a
 /// taskbar icon (open, as administrator, the pin, properties), with the folder beside the two ways to start.
 ///
 /// "End task" stands right above the close row, as in Windows 11: the last row is the easiest to hit and "Close window" is the one
@@ -63,7 +64,7 @@ pub fn fixed_rows(can_start: bool, on_disk: bool, can_pin: bool, pinned: bool, w
     if can_start {
         rows.push(Fixed::Open);
     }
-    if can_start && on_disk {
+    if can_start {
         rows.push(Fixed::RunAsAdmin);
     }
     if on_disk {
@@ -416,16 +417,16 @@ mod tests {
     use super::*;
 
     /// "End task" is offered for a running app that has a process of its own to end, above the close row, and for nothing else.
-    /// An app that is started from a file gets the three rows of the file, in Windows' order; a packaged app gets none of them.
+    /// An app that is started from a file gets the three rows of the file, in Windows' order; a packaged app gets the administrator row alone.
     /// The window's rows: before "End task" and the close rows, one per other monitor and "fit", and none for an app with no window.
     #[test]
     fn a_window_can_be_sent_to_another_monitor_and_fitted_from_the_menu() {
         let two = with_window_rows(fixed_rows(true, false, true, true, 1, true), &[2]);
-        assert_eq!(two, vec![Fixed::Open, Fixed::Unpin, Fixed::MoveToMonitor(2), Fixed::FitToScreen, Fixed::EndTask, Fixed::CloseWindow]);
+        assert_eq!(two, vec![Fixed::Open, Fixed::RunAsAdmin, Fixed::Unpin, Fixed::MoveToMonitor(2), Fixed::FitToScreen, Fixed::EndTask, Fixed::CloseWindow]);
         let three = with_window_rows(fixed_rows(true, false, true, false, 3, false), &[1, 3]);
-        assert_eq!(three, vec![Fixed::Open, Fixed::Pin, Fixed::MoveToMonitor(1), Fixed::MoveToMonitor(3), Fixed::FitToScreen, Fixed::CloseAll(3)]);
+        assert_eq!(three, vec![Fixed::Open, Fixed::RunAsAdmin, Fixed::Pin, Fixed::MoveToMonitor(1), Fixed::MoveToMonitor(3), Fixed::FitToScreen, Fixed::CloseAll(3)]);
         // one monitor: nothing to move to, the fit row alone
-        assert_eq!(with_window_rows(fixed_rows(true, false, true, true, 1, false), &[]), vec![Fixed::Open, Fixed::Unpin, Fixed::FitToScreen, Fixed::CloseWindow]);
+        assert_eq!(with_window_rows(fixed_rows(true, false, true, true, 1, false), &[]), vec![Fixed::Open, Fixed::RunAsAdmin, Fixed::Unpin, Fixed::FitToScreen, Fixed::CloseWindow]);
         // no window: where a new one is to open, after everything else, and nothing to fit
         assert_eq!(
             with_window_rows(fixed_rows(true, true, true, true, 0, false), &[1, 2]),
@@ -442,19 +443,20 @@ mod tests {
             vec![Fixed::Open, Fixed::RunAsAdmin, Fixed::OpenLocation, Fixed::Unpin, Fixed::Properties, Fixed::EndTask, Fixed::CloseWindow]
         );
         assert_eq!(fixed_rows(true, true, true, false, 0, false), vec![Fixed::Open, Fixed::RunAsAdmin, Fixed::OpenLocation, Fixed::Pin, Fixed::Properties]);
-        assert!(!fixed_rows(true, false, true, true, 2, true).iter().any(|r| matches!(r, Fixed::RunAsAdmin | Fixed::OpenLocation | Fixed::Properties)));
+        // (a packaged app: no folder and no Properties, but the administrator row stands, issue 8108)
+        assert_eq!(fixed_rows(true, false, true, true, 2, true), vec![Fixed::Open, Fixed::RunAsAdmin, Fixed::Unpin, Fixed::EndTask, Fixed::CloseAll(2)]);
         // (a file that cannot be started is still a file to show)
         assert_eq!(fixed_rows(false, true, false, true, 0, false), vec![Fixed::OpenLocation, Fixed::Unpin, Fixed::Properties]);
     }
 
     #[test]
     fn end_task_stands_above_the_close_row_of_a_running_app_that_can_be_ended() {
-        assert_eq!(fixed_rows(true, false, true, false, 1, true), vec![Fixed::Open, Fixed::Pin, Fixed::EndTask, Fixed::CloseWindow]);
-        assert_eq!(fixed_rows(true, false, true, true, 3, true), vec![Fixed::Open, Fixed::Unpin, Fixed::EndTask, Fixed::CloseAll(3)]);
+        assert_eq!(fixed_rows(true, false, true, false, 1, true), vec![Fixed::Open, Fixed::RunAsAdmin, Fixed::Pin, Fixed::EndTask, Fixed::CloseWindow]);
+        assert_eq!(fixed_rows(true, false, true, true, 3, true), vec![Fixed::Open, Fixed::RunAsAdmin, Fixed::Unpin, Fixed::EndTask, Fixed::CloseAll(3)]);
         // not running: nothing to end, whatever the caller says
-        assert_eq!(fixed_rows(true, false, true, true, 0, true), vec![Fixed::Open, Fixed::Unpin]);
+        assert_eq!(fixed_rows(true, false, true, true, 0, true), vec![Fixed::Open, Fixed::RunAsAdmin, Fixed::Unpin]);
         // running, but its windows are the shell's or a Store app's frame with nothing inside: no such row
-        assert_eq!(fixed_rows(true, false, true, true, 2, false), vec![Fixed::Open, Fixed::Unpin, Fixed::CloseAll(2)]);
+        assert_eq!(fixed_rows(true, false, true, true, 2, false), vec![Fixed::Open, Fixed::RunAsAdmin, Fixed::Unpin, Fixed::CloseAll(2)]);
         // the keyboard reaches it like any fixed row
         let m = Menu::new(fixed_rows(true, false, true, false, 1, true));
         assert!(m.rows().ends_with(&[RowId::Fixed(Fixed::EndTask), RowId::Fixed(Fixed::CloseWindow)]));
@@ -516,18 +518,18 @@ mod tests {
 
     #[test]
     fn a_running_app_with_one_window_gets_open_pin_and_close() {
-        assert_eq!(fixed_rows(true, false, true, false, 1, false), vec![Fixed::Open, Fixed::Pin, Fixed::CloseWindow]);
+        assert_eq!(fixed_rows(true, false, true, false, 1, false), vec![Fixed::Open, Fixed::RunAsAdmin, Fixed::Pin, Fixed::CloseWindow]);
     }
 
     #[test]
     fn a_pinned_app_offers_to_be_removed_and_several_windows_close_together() {
-        assert_eq!(fixed_rows(true, false, true, true, 3, false), vec![Fixed::Open, Fixed::Unpin, Fixed::CloseAll(3)]);
+        assert_eq!(fixed_rows(true, false, true, true, 3, false), vec![Fixed::Open, Fixed::RunAsAdmin, Fixed::Unpin, Fixed::CloseAll(3)]);
     }
 
     #[test]
     fn an_app_that_is_not_running_has_no_close_row() {
-        assert_eq!(fixed_rows(true, false, true, true, 0, false), vec![Fixed::Open, Fixed::Unpin]);
-        assert_eq!(fixed_rows(true, false, true, false, 0, false), vec![Fixed::Open, Fixed::Pin]);
+        assert_eq!(fixed_rows(true, false, true, true, 0, false), vec![Fixed::Open, Fixed::RunAsAdmin, Fixed::Unpin]);
+        assert_eq!(fixed_rows(true, false, true, false, 0, false), vec![Fixed::Open, Fixed::RunAsAdmin, Fixed::Pin]);
     }
 
     #[test]
@@ -544,8 +546,8 @@ mod tests {
     #[test]
     fn the_menu_before_the_sections_arrive_is_the_fixed_part_alone() {
         let m = Menu::new(fixed_rows(true, false, true, false, 1, false));
-        assert_eq!(m.items(), vec![Item::Row(RowId::Fixed(Fixed::Open)), Item::Row(RowId::Fixed(Fixed::Pin)), Item::Row(RowId::Fixed(Fixed::CloseWindow))]);
-        assert_eq!(m.height(), 2.0 * PAD + 3.0 * ROW_H);
+        assert_eq!(m.items(), vec![Item::Row(RowId::Fixed(Fixed::Open)), Item::Row(RowId::Fixed(Fixed::RunAsAdmin)), Item::Row(RowId::Fixed(Fixed::Pin)), Item::Row(RowId::Fixed(Fixed::CloseWindow))]);
+        assert_eq!(m.height(), 2.0 * PAD + 4.0 * ROW_H);
         assert_eq!(m.sections(), 0);
     }
 

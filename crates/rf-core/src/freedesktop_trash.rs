@@ -352,8 +352,13 @@ impl Trash {
         if let Err(e) = move_path(path, &dest) {
             // The record was made but the item did not move: take the record
             // back rather than leaving an info file no listing can explain.
-            let _ = std::fs::remove_file(&info_path);
-            return Err(e);
+            // (A folder that is in the trash whole but could not be deleted
+            // from its drive keeps it: nothing else would list it, issue #8540.)
+            if std::fs::symlink_metadata(&dest).is_err() {
+                let _ = std::fs::remove_file(&info_path);
+                return Err(e);
+            }
+            return Err(std::io::Error::new(e.kind(), format!("the folder is in the trash, but a part of it is still on its drive: {e}")));
         }
         Ok(dest)
     }
@@ -618,7 +623,8 @@ fn move_path(from: &Path, to: &Path) -> std::io::Result<()> {
                 // the name first, and restoring refuses a taken path.
                 let is_dir = std::fs::symlink_metadata(to).map(|m| m.is_dir()).unwrap_or(false);
                 if is_dir {
-                    let _ = std::fs::remove_dir_all(to);
+                    // (a read-only folder in it can have been copied already)
+                    let _ = remove_folder(to);
                 } else {
                     let _ = std::fs::remove_file(to);
                 }
@@ -627,7 +633,13 @@ fn move_path(from: &Path, to: &Path) -> std::io::Result<()> {
             // `symlink_metadata`, not `is_dir`: a link to a folder is removed
             // as a link, never as the folder it points at.
             let is_dir = std::fs::symlink_metadata(from).map(|m| m.is_dir()).unwrap_or(false);
-            if is_dir { std::fs::remove_dir_all(from) } else { std::fs::remove_file(from) }
+            let gone = if is_dir { remove_folder(from) } else { std::fs::remove_file(from) };
+            // A file that could not be deleted is still whole at `from`, so its copy goes. A folder may have lost a part of
+            // its files first: their only copy is then at `to`, and stays (issue #8540).
+            if gone.is_err() && !is_dir {
+                let _ = std::fs::remove_file(to);
+            }
+            gone
         }
         Err(e) => Err(e),
     }
@@ -642,25 +654,43 @@ fn move_path(from: &Path, to: &Path) -> std::io::Result<()> {
 /// reading waits for a writer that may never come, so `fs::copy` on one
 /// hangs the trash (or restore) instead of failing it, and a device such
 /// as `/dev/zero` would be read forever.
+/// The copy has the dates and permissions of the item, as a rename on one device
+/// keeps them.
 #[cfg(target_os = "linux")]
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     let meta = std::fs::symlink_metadata(from)?;
     if meta.file_type().is_symlink() {
         std::os::unix::fs::symlink(std::fs::read_link(from)?, to)
     } else if meta.is_dir() {
-        std::fs::create_dir_all(to)?;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        // (closed to others from the start, and open to its owner so that it can be filled)
+        std::fs::DirBuilder::new().mode(meta.permissions().mode() & 0o777 | 0o700).create(to)?;
         for entry in std::fs::read_dir(from)? {
             let entry = entry?;
             copy_tree(&entry.path(), &to.join(entry.file_name()))?;
         }
+        // (last: every item put in changes the date, and a read-only folder takes none)
+        keep_dates(to, &meta);
+        let _ = std::fs::set_permissions(to, meta.permissions());
         Ok(())
     } else if meta.is_file() {
-        std::fs::copy(from, to).map(|_| ())
+        std::fs::copy(from, to)?;
+        keep_dates(to, &meta);
+        Ok(())
     } else {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             format!("{} is not a regular file, so it cannot be copied to another device", from.display()),
         ))
+    }
+}
+
+/// Best effort: a copy without its date is still the item.
+#[cfg(target_os = "linux")]
+fn keep_dates(copy: &Path, of: &std::fs::Metadata) {
+    // (opened for reading: that is enough here, and a read-only file cannot be opened for writing)
+    if let (Ok(file), Ok(accessed), Ok(modified)) = (std::fs::File::open(copy), of.accessed(), of.modified()) {
+        let _ = file.set_times(std::fs::FileTimes::new().set_accessed(accessed).set_modified(modified));
     }
 }
 
@@ -1094,6 +1124,105 @@ mod linux_tests {
         copy_tree(&dangling, &copied_dangling).unwrap();
         assert!(fs::symlink_metadata(&copied_dangling).unwrap().file_type().is_symlink());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `/dev/shm` is another device than the temporary folder nearly everywhere; where it is not, there is nothing to cross.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_folder_that_cannot_cross_drives_stays_and_leaves_no_part_in_the_trash() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (trash, root) = test_trash("cross-fail");
+        let drive = Path::new("/dev/shm").join(format!("rf-freedesktop-trash-cross-fail-{}", std::process::id()));
+        let _ = remove_folder(&drive);
+        if std::fs::create_dir_all(&drive).is_err() || std::fs::metadata(&drive).unwrap().dev() == std::fs::metadata(&root).unwrap().dev() {
+            return;
+        }
+        let dir = drive.join("project");
+        // (more than one, so that some come before the pipe in whatever order the folder is read)
+        for n in 0..12 {
+            let sub = dir.join(format!("module {n}"));
+            write_file(&sub.join("code.txt"), "text");
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        assert!(std::process::Command::new("mkfifo").arg(dir.join("pipe")).status().is_ok_and(|s| s.success()), "mkfifo is needed for this test");
+        trash.trash(std::slice::from_ref(&dir)).pop().unwrap().1.unwrap_err();
+        for n in 0..12 {
+            assert_eq!(std::fs::read(dir.join(format!("module {n}/code.txt"))).unwrap(), b"text", "the folder is still there, whole");
+        }
+        assert_eq!(std::fs::read_dir(trash.files_dir()).unwrap().count(), 0, "no part is left in the trash");
+        assert_eq!(std::fs::read_dir(trash.info_dir()).unwrap().count(), 0, "nor a record of it");
+        let _ = remove_folder(&drive);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_folder_from_another_drive_is_never_lost_when_it_cannot_be_deleted_there() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (trash, root) = test_trash("cross-delete");
+        let drive = Path::new("/dev/shm").join(format!("rf-freedesktop-trash-cross-delete-{}", std::process::id()));
+        let _ = remove_folder(&drive);
+        if running_as_root() || fs::create_dir_all(&drive).is_err() || fs::metadata(&drive).unwrap().dev() == fs::metadata(&root).unwrap().dev() {
+            return;
+        }
+        let mode = |p: &Path, m: u32| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        // a folder with a read-only one in it goes to the trash, as it does on one drive, and comes back
+        let module = drive.join("module");
+        write_file(&module.join("a.go"), "package a");
+        write_file(&module.join("sub/b.go"), "package b");
+        mode(&module.join("sub"), 0o555);
+        trash.trash(std::slice::from_ref(&module)).pop().unwrap().1.unwrap();
+        assert!(!module.exists());
+        trash.restore(&trash.list().unwrap()).pop().unwrap().1.unwrap();
+        assert_eq!(fs::read(module.join("sub/b.go")).unwrap(), b"package b");
+        assert!(trash.list().unwrap().is_empty());
+        // one whose files can be deleted and that cannot itself: the trash has the files, so it lists them
+        let kept = drive.join("project");
+        write_file(&kept.join("notes.txt"), "text");
+        let file = drive.join("letter.txt");
+        write_file(&file, "text");
+        mode(&drive, 0o555);
+        let e = trash.trash(std::slice::from_ref(&kept)).pop().unwrap().1.unwrap_err();
+        assert!(e.to_string().contains("still on its drive"), "{e}");
+        let listed = trash.list().unwrap();
+        assert_eq!(listed.iter().map(|i| i.original_path.clone()).collect::<Vec<_>>(), [kept]);
+        assert_eq!(fs::read(listed[0].trashed_path.join("notes.txt")).unwrap(), b"text");
+        // a file that cannot be deleted is still at its place, so the trash keeps no copy of it
+        let e = trash.trash(std::slice::from_ref(&file)).pop().unwrap().1.unwrap_err();
+        assert!(!e.to_string().contains("in the trash"), "{e}");
+        assert_eq!(fs::read(&file).unwrap(), b"text");
+        assert_eq!(trash.list().unwrap().len(), 1);
+        assert_eq!(fs::read_dir(trash.files_dir()).unwrap().count(), 1);
+        let _ = remove_folder(&drive);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_folder_trashed_from_another_drive_keeps_its_dates_and_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_, root) = test_trash("keep-dates");
+        let dir = root.join("private");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_file(&dir.join("letter.txt"), "text");
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
+        for (path, mode) in [(dir.join("letter.txt"), 0o400), (dir.clone(), 0o500)] {
+            let file = std::fs::File::open(&path).unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(old)).unwrap();
+            file.set_permissions(std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let copied = root.join("copy");
+        copy_tree(&dir, &copied).unwrap();
+        for (path, mode) in [(copied.join("letter.txt"), 0o400), (copied.clone(), 0o500)] {
+            let meta = std::fs::metadata(&path).unwrap();
+            assert_eq!(meta.modified().unwrap(), old, "the date of {}", path.display());
+            assert_eq!(meta.permissions().mode() & 0o777, mode, "the permissions of {}", path.display());
+        }
+        assert_eq!(std::fs::read(copied.join("letter.txt")).unwrap(), b"text");
+        // (writable again, so that the folders can be cleaned up)
+        for path in [&dir, &copied] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

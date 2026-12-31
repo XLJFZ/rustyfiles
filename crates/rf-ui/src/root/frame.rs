@@ -72,7 +72,10 @@ fn strips(outer: Bounds<Pixels>, inner: Bounds<Pixels>) -> [Bounds<Pixels>; 4] {
 pub(super) fn client(surface: Div, tiled: Tiling, border: Hsla, window: &mut Window) -> Div {
     // The compositor needs the normal inset even while maximized to restore
     // the right outer size. Only the visible margins disappear when tiled.
-    if window.client_inset() != Some(INSET) { window.set_client_inset(INSET); }
+    // Told at every draw: X11 takes the shadow off the sides that a maximized
+    // window has none on, and said once it kept 20 px there, so the window
+    // reached past the screen (issue 8473). The same value again costs nothing.
+    window.set_client_inset(INSET);
     let gap = margins(tiled, INSET);
     let line = margins(tiled, BORDER);
     let surface = surface.absolute().top(gap.top).bottom(gap.bottom).left(gap.left).right(gap.right)

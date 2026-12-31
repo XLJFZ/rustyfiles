@@ -364,6 +364,14 @@ impl Monitor {
         }
     }
 
+    /// Since when a session owes a frame for a new exclusion list (a session only).
+    pub(super) fn unanswered_since(&self) -> Option<Instant> {
+        match self {
+            Monitor::Session(m, _) => m.unanswered_since(),
+            Monitor::Dup(_) => None,
+        }
+    }
+
     /// Follows the power state and the display's refresh rate with the session's frame interval (a session only).
     pub(super) unsafe fn retune(&mut self, power: Power) {
         if let Monitor::Session(m, _) = self {

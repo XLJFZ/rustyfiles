@@ -377,6 +377,22 @@ pub fn close(cause: CloseCause, cx: &mut App) {
     .detach();
 }
 
+/// Takes "Run as administrator" out for a packaged app Windows cannot start that way (issue 8108). Known from the app's icon as a rule;
+/// when it is not, the row stays this once and the answer is fetched for the next menu.
+fn without_dead_admin_row(mut rows: Vec<Fixed>, launch: Option<&rf_win::dock::model::Launch>, cx: &mut App) -> Vec<Fixed> {
+    use rf_win::dock::startapps;
+    let Some(rf_win::dock::model::Launch::Packaged(aumid)) = launch else { return rows };
+    match startapps::can_run_as_admin_known(aumid) {
+        Some(true) => {}
+        Some(false) => rows.retain(|r| *r != Fixed::RunAsAdmin),
+        None => {
+            let aumid = aumid.clone();
+            cx.background_executor().spawn(async move { startapps::can_run_as_admin(&aumid) }).detach();
+        }
+    }
+    rows
+}
+
 // ---------------------------------------------------------------- the view
 
 /// What the menu is open for.
@@ -456,6 +472,7 @@ impl MenuView {
         let mon = host::active(cx);
         let fixed = model::with_screen_row(fixed, host::middle_island_on(mon, cx).and_then(|m| m.read(cx).pin_screen(&app, cx)));
         let fixed = model::with_window_rows(fixed, &monitors);
+        let fixed = without_dead_admin_row(fixed, app.launch.as_ref(), cx);
         // the rows the user took out of the menu, last: the ones above are placed by rows that may be hidden
         let fixed = model::without_hidden(fixed, &cx.global::<crate::settings::Settings>().dock_app_menu_hidden);
         self.active = Some(Active { app, mon, windows, jump, icon, display_name: None, menu: Menu::new(fixed), sections: Vec::new() });
@@ -599,17 +616,25 @@ impl MenuView {
             }
             RowId::Fixed(Fixed::Open) => super::actions::middle_click_app(&a.app, super::open_here::wish(a.mon, &a.app, cx)),
             RowId::Fixed(Fixed::RunAsAdmin) => {
-                if let Some(file) = a.app.launch.as_ref().and_then(|l| l.file()).map(|p| p.to_path_buf()) {
-                    // Windows shows its consent prompt: the user asked for it with this row. (A shortcut brings its arguments
-                    // along; a bare program is started without any.)
-                    std::thread::spawn(move || {
-                        if let Err(e) = rf_win::dock::startapps::launch_file_as_admin(&file)
-                            && !rf_win::dock::startapps::is_cancelled(&e)
-                        {
-                            log::warn!("dock: starting as administrator failed: {e:#}");
-                        }
-                    });
-                }
+                // Windows shows its consent prompt: the user asked for it with this row. (A shortcut brings its arguments
+                // along; a bare program is started without any; a packaged app like Notepad goes through its place in
+                // "All apps", issue 8108.)
+                let launch = a.app.launch.clone();
+                std::thread::spawn(move || {
+                    let started = match &launch {
+                        Some(rf_win::dock::Launch::Packaged(id)) => rf_win::dock::startapps::launch_packaged_as_admin(id),
+                        Some(l) => match l.file() {
+                            Some(file) => rf_win::dock::startapps::launch_file_as_admin(file),
+                            None => return,
+                        },
+                        None => return,
+                    };
+                    if let Err(e) = started
+                        && !rf_win::dock::startapps::is_cancelled(&e)
+                    {
+                        log::warn!("dock: starting as administrator failed: {e:#}");
+                    }
+                });
             }
             RowId::Fixed(Fixed::OpenLocation) => {
                 if let Some(file) = a.app.launch.as_ref().and_then(|l| l.file()).map(|p| p.to_path_buf()) {
@@ -623,6 +648,7 @@ impl MenuView {
                     // stays tied to the thread that asked for it, and a thread that ended at once left only "The properties for
                     // this item are not available" in a window titled Desktop (seen with a probe: the same file opened from such a
                     // thread gave that box, from the STA thread its Properties).
+                    super::own_pins::follow_link_icon(file.clone(), cx);
                     rf_win::sta::run(move |_| {
                         if let Err(e) = rf_win::shell::properties(&file) {
                             log::warn!("dock: the properties could not be opened: {e:#}");
@@ -767,11 +793,17 @@ impl MenuView {
             (None, Some(g)) => Icon::new(g).size(icon::MD).text_color(text).into_any_element(),
             (None, None) => div().size(px(16.)).into_any_element(),
         };
-        h_flex()
-            .id(match id {
+        rf_ui::a11y::menu_item(
+            h_flex().id(match id {
                 RowId::Entry(s, e) => ElementId::from(("menu-entry", s * 1000 + e)),
                 RowId::Fixed(_) => ElementId::from(SharedString::from(format!("menu-fixed-{id:?}"))),
-            })
+            }),
+            label.clone(),
+            true,
+            None,
+            None,
+            hot,
+        )
             .h(px(model::ROW_H))
             .flex_shrink_0()
             .px(px(10.))

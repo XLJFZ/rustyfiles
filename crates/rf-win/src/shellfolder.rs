@@ -409,6 +409,7 @@ const APPLETS: &[&str] = &[
     "5399e694-6ce5-4d6c-8fce-1d8870fdcba0", // Control Panel (category view)
     "ed7ba470-8e54-465e-825c-99712043e01c", // All Tasks ("God mode")
     "2227a280-3aea-1069-a2de-08002b30309d", // Printers
+    "a8a91a66-3a7d-4424-8d24-04e180695c7a", // Devices and Printers
     "7007acc7-3202-11d1-aad2-00805fc1270e", // Network Connections
     "7b81be6a-ce2b-4676-a29e-eb907a5126c5", // Programs and Features
     "4234d49b-0245-4df3-b780-3893943456e1", // Apps (AppsFolder)
@@ -446,6 +447,11 @@ pub(crate) fn browsable_item(item: &IShellItem) -> Option<Place> {
     unsafe { item.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems).ok()? };
     remember(item, &place.parsing);
     Some(place)
+}
+
+/// Whether a `::{GUID}` / `shell:` name stands for a shell folder, the applet namespaces included. An app of the apps folder is none.
+pub fn is_folder(s: &str) -> bool {
+    bind(s).is_ok_and(|item| attrs(&item, SFGAO_FOLDER).contains(SFGAO_FOLDER))
 }
 
 /// Devices under This PC that are not drives: MTP phones and cameras, Phone Link's mobile
@@ -640,6 +646,9 @@ mod tests {
         assert!(!is_applet(LIBRARIES));
         assert!(browsable("::{26EE0668-A00A-44D7-9371-BEB064C98683}").is_none());
         assert!(browsable("shell:ControlPanelFolder").is_none());
+        assert!(browsable("shell:::{A8A91A66-3A7D-4424-8D24-04E180695C7A}").is_none(), "Devices and Printers");
+        assert!(is_folder("shell:ControlPanelFolder"));
+        assert!(!is_folder("::{00000000-0000-0000-0000-000000000000}"));
         let lib = browsable(LIBRARIES).expect("libraries browse");
         assert!(!lib.name.is_empty());
         assert!(browsable("::{00000000-0000-0000-0000-000000000000}").is_none());

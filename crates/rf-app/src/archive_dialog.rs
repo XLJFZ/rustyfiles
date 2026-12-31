@@ -472,11 +472,10 @@ impl Form {
             .border_1()
             .border_color(if shown { p.accent } else { p.text_tertiary })
             .when(shown, |d| d.bg(p.accent).flex().items_center().justify_center().child(Icon::new(L::Check).size(icon::XS).text_color(p.accent_text)));
-        let row = h_flex()
-            .id(match tick {
+        let row = rf_ui::a11y::checkbox(h_flex().id(match tick {
                 Tick::Protect => "arc-protect",
                 Tick::Split => "arc-split",
-            })
+            }), label, shown)
             .flex_shrink_0()
             .h(px(28.))
             .px_1()
@@ -558,8 +557,7 @@ impl Render for Form {
         });
         let seven = f == Some(Format::SevenZ);
         let more = (seven && !self.more).then(|| {
-            div()
-                .id("arc-more")
+            rf_ui::a11y::link(div().id("arc-more"), t!("Diğer seçenekleri göster"))
                 .text_xs()
                 .text_color(p.accent)
                 .cursor_pointer()

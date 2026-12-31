@@ -218,7 +218,7 @@ const SKIP_ATTRS: u32 = attrs::OFFLINE | attrs::RECALL_ON_OPEN | attrs::RECALL_O
 /// Size, last write time and attributes, without opening the file (no recall of a placeholder).
 fn look(path: &Path) -> Option<(u64, u64, u32)> {
     use windows::Win32::Storage::FileSystem::{GetFileAttributesExW, GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA};
-    let w = crate::wide::wide(path.as_os_str());
+    let w = crate::wide::long_path(path);
     let mut d = WIN32_FILE_ATTRIBUTE_DATA::default();
     // SAFETY: `w` is NUL-terminated and outlives the call; `d` is the struct GetFileExInfoStandard fills.
     unsafe { GetFileAttributesExW(windows::core::PCWSTR(w.as_ptr()), GetFileExInfoStandard, (&mut d as *mut WIN32_FILE_ATTRIBUTE_DATA).cast()) }.ok()?;
@@ -576,6 +576,26 @@ mod tests {
         // the minimum leaves the small ones out
         let out = search(&dir, 1000);
         assert_eq!(out.groups.len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A copy in a deep folder is past 260 characters: the tree lists it, so the search has to read it.
+    #[test]
+    fn copies_past_260_characters_are_found() {
+        let dir = temp("long");
+        let deep = dir.join("a".repeat(120)).join("b".repeat(120));
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("one.txt"), b"same text").unwrap();
+        fs::write(deep.join("two.txt"), b"same text").unwrap();
+        assert!(deep.join("one.txt").as_os_str().len() > 260);
+
+        let out = search(&dir, 1);
+        assert_eq!(out.skipped, 0);
+        assert_eq!(out.groups.len(), 1, "{:?}", out.groups);
+        assert_eq!(names(&out.groups[0]), vec!["one.txt", "two.txt"]);
+        // asked again right before the copies go to the Recycle Bin
+        let copy = &out.groups[0].files[1];
+        assert!(unchanged(&copy.path, out.groups[0].size, copy.modified));
         fs::remove_dir_all(&dir).unwrap();
     }
 

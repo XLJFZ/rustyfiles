@@ -59,6 +59,14 @@ pub fn note_user_change() {
     LAST_DOCK.store(clock_ms() + 1, Ordering::Relaxed);
 }
 
+/// When the Dock last turned the displays' brightness (+1 so that 0 means never).
+static LAST_DOCK_BRIGHTNESS: AtomicU64 = AtomicU64::new(0);
+
+/// The brightness was turned from the Dock, which shows the level itself: the change that follows is not shown here again.
+pub fn note_dock_brightness() {
+    LAST_DOCK_BRIGHTNESS.store(clock_ms() + 1, Ordering::Relaxed);
+}
+
 fn note_key() {
     LAST_KEY.store(clock_ms() + 1, Ordering::Relaxed);
 }
@@ -160,30 +168,32 @@ pub fn player_of(s: &MediaSession, snap: &MediaSnapshot) -> Player {
     }
 }
 
-/// The playing program's icon (its AppUserModelID, the picture once the shell has given it).
-static APP_ICON: std::sync::Mutex<Option<(String, Option<std::sync::Arc<Artwork>>)>> = std::sync::Mutex::new(None);
+/// The playing program's icon: its AppUserModelID, whether Windows was in its dark theme (a Store app can have another icon for the
+/// light one), the picture once the shell has given it.
+static APP_ICON: std::sync::Mutex<Option<(String, bool, Option<std::sync::Arc<Artwork>>)>> = std::sync::Mutex::new(None);
 const APP_ICON_PX: u32 = 32;
 
 /// The icon of the program `aumid`, when it is the one playing and it has been read.
 pub fn app_icon(aumid: &str) -> Option<std::sync::Arc<Artwork>> {
-    APP_ICON.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(id, _)| id == aumid).and_then(|(_, a)| a.clone())
+    APP_ICON.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(id, ..)| id == aumid).and_then(|(.., a)| a.clone())
 }
 
-/// Another program plays: its icon is read on a thread of its own (the shell may be slow) and the island drawn again.
+/// Another program plays, or the theme changed: its icon is read on a thread of its own (the shell may be slow) and the island drawn again.
 fn keep_app_icon(aumid: &str, tx: &UnboundedSender<Event>) {
+    let dark = rf_win::accent::system_is_dark();
     let mut kept = APP_ICON.lock().unwrap_or_else(|e| e.into_inner());
-    if kept.as_ref().is_some_and(|(id, _)| id == aumid) {
+    if kept.as_ref().is_some_and(|(id, was_dark, _)| id == aumid && *was_dark == dark) {
         return;
     }
-    *kept = Some((aumid.to_string(), None));
+    *kept = Some((aumid.to_string(), dark, None));
     drop(kept);
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let (aumid, tx) = (aumid.to_string(), tx.clone());
     let spawned = std::thread::Builder::new().name("rf-hypericon".into()).spawn(move || {
         let Ok(icon) = icon_bgra_chain(&[IconSource::Packaged(aumid.clone())], APP_ICON_PX) else { return };
         let art = std::sync::Arc::new(Artwork { size: APP_ICON_PX, bgra: icon.data, id: NEXT.fetch_add(1, Ordering::Relaxed) });
-        if let Some(kept) = APP_ICON.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|(id, _)| *id == aumid) {
-            kept.1 = Some(art);
+        if let Some(kept) = APP_ICON.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|(id, was_dark, _)| *id == aumid && *was_dark == dark) {
+            kept.2 = Some(art);
             let _ = tx.unbounded_send(Event::Cover);
         }
     });
@@ -365,7 +375,7 @@ pub struct Sources {
     _audio: Subscription,
     _watch: Subscription,
     _power: Subscription,
-    _bluetooth: Subscription,
+    _bluetooth: bluetooth::Bluetooth,
     media: media::Media,
     _pump: Task<()>,
 }
@@ -479,7 +489,7 @@ pub fn start(cx: &mut App) -> Sources {
         }
         hyperwatch::Signal::PanelBrightness(v) => {
             let mut prev = last_brightness.lock().unwrap_or_else(|e| e.into_inner());
-            if brightness_changed(*prev, v) && brightness_alert(shell_now()) {
+            if brightness_changed(*prev, v) && brightness_alert(shell_now()) && !user_caused(stored_time(LAST_DOCK_BRIGHTNESS.load(Ordering::Relaxed)), clock_ms()) {
                 let _ = watch_tx.unbounded_send(Event::Push(Activity::Brightness { level: v as f32 / 100.0 }));
             }
             *prev = Some(v);

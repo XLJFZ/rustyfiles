@@ -1,6 +1,6 @@
 //! The controller against a pretend desktop. Each way of LOSING the taskbar, and each way of getting it back, is a named test.
 
-use crate::tbctl::{Controller, FIGHT_MOST, RESPAWN_BACKOFF_MS, RESTORE_RETRY_BASE_MS, RESTORE_RETRY_LIMIT, RESTORE_RETRY_MAX_MS, Status};
+use crate::tbctl::{Controller, FIGHT_AGAIN_MS, FIGHT_MOST, RESPAWN_BACKOFF_MS, RESTORE_RETRY_BASE_MS, RESTORE_RETRY_LIMIT, RESTORE_RETRY_MAX_MS, Status};
 use crate::tbfakes::*;
 use crate::tbmodel::{GuardStatus, HideRecord, PRIMARY, Refusal, SECONDARY, Target};
 
@@ -389,6 +389,38 @@ fn a_window_that_keeps_coming_back_faster_than_the_tick_is_left_visible_after_th
     }
     assert_eq!(visible_handles(&w.desktop), vec![0x1001]);
     assert_eq!(w.count("hide:1001"), 1 + FIGHT_MOST as usize, "the first hide and twelve re-hides, not one more");
+}
+
+/// A dock started with Explorer at the sign-in (a log of 2026-12-30): the taskbar came back again and again for half a minute, the
+/// budget was gone, and it stayed beside the dock although Explorer had long been quiet.
+#[test]
+fn a_taskbar_left_visible_is_hidden_once_more_when_explorer_is_quiet() {
+    let (mut c, mut w) = (ctl(), world());
+    exhaust_fight(&mut c, &mut w);
+    w.now += FIGHT_AGAIN_MS - 1_000;
+    c.tick(&mut w);
+    assert_eq!(visible_handles(&w.desktop), vec![0x1001], "not before the time is up");
+    w.now += 1_000;
+    c.tick(&mut w);
+    assert_eq!(visible_handles(&w.desktop), Vec::<isize>::new());
+    assert_eq!(c.status(), Status::Hidden(2), "both are ours again");
+    assert_eq!(w.state.hidden_taskbar().unwrap().windows.len(), 2, "and on disk, for the way out");
+    c.quit(&mut w);
+    assert_eq!(visible_handles(&w.desktop), vec![0x1001, 0x1002]);
+}
+
+/// An Explorer that really keeps showing it (issue 4634) gets the taskbar after the second budget, for good.
+#[test]
+fn a_second_fight_over_a_taskbar_is_the_last_one() {
+    let (mut c, mut w) = (ctl(), world());
+    exhaust_fight(&mut c, &mut w);
+    for _ in 0..600 {
+        w.now += 1_000;
+        c.tick(&mut w);
+        w.desktop.borrow_mut()[0].visible = true;
+    }
+    // the first hide and twelve re-hides, and the same once more
+    assert_eq!(w.count("hide:1001"), 2 * (1 + FIGHT_MOST as usize));
 }
 
 /// A PC slow at sign-in (Discord report of 2026-12-27): Explorer took no message for 25 s, the budget went to a window that was

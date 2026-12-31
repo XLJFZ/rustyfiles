@@ -255,10 +255,19 @@ const GENERIC_HOSTS: &[&str] = &[
 ];
 
 /// Whether "a process with this image path is running" is a useful answer for `program`: it is an `.exe` (a `.bat`, a `.vbs`, a
-/// document run through its association has no image of its own) and not a generic host.
-pub fn running_check_is_meaningful(program: &str) -> bool {
+/// document run through its association has no image of its own), not a generic host, and not given a link to open.
+pub fn running_check_is_meaningful(program: &str, args: &str) -> bool {
     let name = last_part(program).to_lowercase();
-    name.ends_with(".exe") && !GENERIC_HOSTS.contains(&name.as_str())
+    name.ends_with(".exe") && !GENERIC_HOSTS.contains(&name.as_str()) && !starts_with_a_link(args)
+}
+
+/// Whether the first argument is a link such as `steam://rungameid/3419430`. A Steam game set to start with Windows is
+/// `steam.exe` with such a link: Steam already runs by then, and the game never started (BongoCat, Discord, 1.3.5).
+fn starts_with_a_link(args: &str) -> bool {
+    let first = args.trim_start().trim_start_matches('"');
+    let Some((scheme, _)) = first.split_once("://") else { return false };
+    // (two characters at least: one letter is a drive)
+    scheme.len() > 1 && scheme.starts_with(|c: char| c.is_ascii_alphabetic()) && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
 /// The file name of a program, lower case ("c:\\x\\Ctfmon.EXE" -> "ctfmon.exe").
@@ -568,11 +577,22 @@ mod tests {
 
     #[test]
     fn the_running_check_is_meaningful_for_ordinary_programs_only() {
-        assert!(running_check_is_meaningful(r"C:\Program Files\Discord\Update.exe"));
-        assert!(!running_check_is_meaningful(r"C:\WINDOWS\system32\RunDLL32.EXE"));
-        assert!(!running_check_is_meaningful(r"C:\x\start.bat"));
-        assert!(!running_check_is_meaningful(r"C:\x\a.lnk"));
-        assert!(!running_check_is_meaningful(""));
+        assert!(running_check_is_meaningful(r"C:\Program Files\Discord\Update.exe", ""));
+        assert!(!running_check_is_meaningful(r"C:\WINDOWS\system32\RunDLL32.EXE", ""));
+        assert!(!running_check_is_meaningful(r"C:\x\start.bat", ""));
+        assert!(!running_check_is_meaningful(r"C:\x\a.lnk", ""));
+        assert!(!running_check_is_meaningful("", ""));
         assert_eq!(file_name_lower(r"C:\X\CtfMon.EXE"), "ctfmon.exe");
+    }
+
+    #[test]
+    fn a_program_given_a_link_to_open_is_not_checked_for_running() {
+        let steam = r"C:\Program Files (x86)\Steam\steam.exe";
+        for link in ["steam://rungameid/3419430", " \"steam://rungameid/3419430\"", "com.epicgames.launcher://apps/x?action=launch", "https://example.com"] {
+            assert!(!running_check_is_meaningful(steam, link), "{link}");
+        }
+        for other in ["", "-silent", "--server https://example.com", "--url=https://example.com", "C://x/y.txt", "://x", r"C:\x\y.txt"] {
+            assert!(running_check_is_meaningful(steam, other), "{other}");
+        }
     }
 }

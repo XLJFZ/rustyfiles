@@ -110,6 +110,12 @@ pub fn is_capture_exe(path: &str) -> bool {
     CAPTURE_EXES.iter().any(|e| e.eq_ignore_ascii_case(name))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The window a test on this thread passes off as a screen-capture program's.
+    pub(crate) static TEST_CAPTURE: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether window `hwnd` belongs to a screen-capture program. The answer for the last window asked is kept (the dock asks every
 /// half second and the panels more often; the overlay is one window while it is up), so the program is looked up once per window.
 pub fn is_capture_window(hwnd: isize) -> bool {
@@ -119,6 +125,10 @@ pub fn is_capture_window(hwnd: isize) -> bool {
     static LAST: Mutex<Option<(isize, u32, bool)>> = Mutex::new(None);
     if hwnd == 0 {
         return false;
+    }
+    #[cfg(test)]
+    if TEST_CAPTURE.get() == hwnd {
+        return true;
     }
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut pid)) };
@@ -249,8 +259,12 @@ pub fn is_borderless_popup(style: u32) -> bool {
 /// A window that can be neither sized nor is maximised, and whose client area is the whole window: nothing is left for a title bar,
 /// whatever its style says. Longshot keeps `WS_CAPTION` without `WS_POPUP` on its full-screen window, on purpose, against a fault of a
 /// graphics driver (issue 6290). A program that paints its own title bar this way keeps the sizing frame.
+///
+/// A `WS_POPUP` counts with a sizing frame too: Minecraft with Sodium (an SDL window) keeps every bit of its window's style in
+/// borderless full screen, 0x96cf0000, and only adds `WS_POPUP` (issue 7107).
 pub fn is_frameless(style: u32, window: Rect, client: Rect) -> bool {
-    style & (WS_THICKFRAME | WS_MAXIMIZE) == 0 && client == window
+    let sized = style & WS_THICKFRAME != 0 && style & WS_POPUP == 0;
+    !sized && style & WS_MAXIMIZE == 0 && client == window
 }
 
 /// The client area on the screen. `None` when it cannot be read.
@@ -676,11 +690,62 @@ pub fn mode_differs(current: (u32, u32), saved: (u32, u32)) -> bool {
     current.0 > 0 && current.1 > 0 && saved.0 > 0 && saved.1 > 0 && current != saved
 }
 
+/// The size a monitor runs at now and the one saved for it (the registry's mode); 0 by 0 for what could not be read.
+/// `device`: its name for GDI, ending in a zero.
+fn modes(device: &[u16]) -> ((u32, u32), (u32, u32)) {
+    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, ENUM_REGISTRY_SETTINGS, EnumDisplaySettingsW};
+    let read = |which| {
+        let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+        // SAFETY: a plain read; the name ends in a zero and the structure says its size.
+        if unsafe { EnumDisplaySettingsW(windows::core::PCWSTR(device.as_ptr()), which, &mut dm) }.as_bool() { (dm.dmPelsWidth, dm.dmPelsHeight) } else { (0, 0) }
+    };
+    (read(ENUM_CURRENT_SETTINGS), read(ENUM_REGISTRY_SETTINGS))
+}
+
+/// How long after a change of the monitors a resolution that is not the saved one counts as a game that is starting.
+const GAME_STARTS_FOR: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The monitors as [`Settling::seen`] saw them last, and since when they are so.
+#[derive(Default)]
+struct Settling {
+    monitors: Vec<(String, Rect)>,
+    /// `None`: they have not changed since the first look.
+    changed: Option<std::time::Instant>,
+}
+
+impl Settling {
+    /// Whether the monitors changed less than [`GAME_STARTS_FOR`] ago.
+    fn seen(&mut self, monitors: Vec<(String, Rect)>, now: std::time::Instant) -> bool {
+        if self.monitors != monitors {
+            self.changed = (!self.monitors.is_empty()).then_some(now);
+            self.monitors = monitors;
+        }
+        self.changed.is_some_and(|at| now.duration_since(at) < GAME_STARTS_FOR)
+    }
+}
+
+/// Whether a game is just switching a monitor to its own resolution. The work area must not be touched then: some games answer by
+/// dropping to a small window in the top left corner. WHY [`on_monitor`] is not enough (issue 5832): while the game starts, a small
+/// helper window of its own is in front for a moment, no full-screen program is found, and the Dock took its room again for the new
+/// resolution in the middle of the start. Only a program's own switch differs from the saved mode; a resolution picked in Settings is
+/// saved. The modes are read only in the seconds after the monitors changed.
+pub fn game_is_starting() -> bool {
+    static SEEN: std::sync::Mutex<Option<Settling>> = std::sync::Mutex::new(None);
+    let monitors: Vec<(String, Rect)> = super::monitors::displays().into_iter().map(|d| (d.name, d.info.rect)).collect();
+    let names: Vec<String> = monitors.iter().map(|(n, _)| n.clone()).collect();
+    let recent = SEEN.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(Settling::default).seen(monitors, std::time::Instant::now());
+    recent
+        && names.iter().any(|n| {
+            let device: Vec<u16> = n.encode_utf16().chain([0]).collect();
+            let (current, saved) = modes(&device);
+            mode_differs(current, saved)
+        })
+}
+
 /// Whether the monitor of the window in front runs at another resolution than the registry's mode for it (see [`exclusive_full_screen`]).
 fn foreground_monitor_mode_changed() -> bool {
     use windows::Win32::Graphics::Gdi::{
-        DEVMODEW, ENUM_CURRENT_SETTINGS, ENUM_REGISTRY_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFOEXW,
-        MonitorFromWindow,
+        GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFOEXW, MonitorFromWindow,
     };
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     // SAFETY: plain reads of the foreground window's monitor and of its display modes; a monitor that went meanwhile fails and answers no.
@@ -694,12 +759,8 @@ fn foreground_monitor_mode_changed() -> bool {
         if !GetMonitorInfoW(mon, &mut mi.monitorInfo).as_bool() {
             return false;
         }
-        let device = windows::core::PCWSTR(mi.szDevice.as_ptr());
-        let read = |which| {
-            let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
-            if EnumDisplaySettingsW(device, which, &mut dm).as_bool() { (dm.dmPelsWidth, dm.dmPelsHeight) } else { (0, 0) }
-        };
-        mode_differs(read(ENUM_CURRENT_SETTINGS), read(ENUM_REGISTRY_SETTINGS))
+        let (current, saved) = modes(&mi.szDevice);
+        mode_differs(current, saved)
     }
 }
 
@@ -761,6 +822,19 @@ pub fn on_primary() -> bool {
     on_monitor(m.rect)
 }
 
+/// The style bits, the client area and the class of the window in front, for that log line. WHY: osu! in borderless mode covers the
+/// monitor and still counts as a window with a title bar, and the answers alone do not say which bit or edge makes it one.
+fn front_style() -> String {
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW};
+    unsafe {
+        let h = GetForegroundWindow();
+        let mut class = [0u16; 128];
+        let n = GetClassNameW(h, &mut class).max(0) as usize;
+        let (style, ex) = (GetWindowLongPtrW(h, GWL_STYLE) as u32, GetWindowLongPtrW(h, GWL_EXSTYLE) as u32);
+        format!("style {style:#010x}, extended {ex:#010x}, client {:?}, class {}", client_on_screen(h), String::from_utf16_lossy(&class[..n]))
+    }
+}
+
 /// One line for the log each time the window in front, its place or the answer of [`on_primary`] changes, only with the log filter
 /// `rf_win::dock=info`. WHY: a Dock that hides seconds after a borderless game came back wrote only when it hid, so nobody could tell
 /// whether the game's window was late or our answer. The window's title stays out: people post this log.
@@ -773,7 +847,7 @@ pub(super) fn log_front(fullscreen: bool) {
     let now = (foreground(), fullscreen);
     let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
     if last.as_ref() != Some(&now) {
-        log::info!("dock: full screen on the primary monitor: {fullscreen}; in front: {:?}", now.0);
+        log::info!("dock: full screen on the primary monitor: {fullscreen}; in front: {:?}; {}", now.0, front_style());
         *last = Some(now);
     }
 }
@@ -813,6 +887,27 @@ mod tests {
             frameless: false,
             uwp_frame: false,
             capture: false,
+        }
+    }
+
+    #[test]
+    fn a_change_of_the_monitors_counts_for_the_seconds_after_it() {
+        use std::time::{Duration, Instant};
+        let at = |w: i32, h: i32| vec![("one".to_string(), Rect::new(0, 0, w, h))];
+        let (mut s, t) = (Settling::default(), Instant::now());
+        assert!(!s.seen(at(3840, 2160), t), "the first look is no change");
+        assert!(s.seen(at(1920, 1080), t + Duration::from_secs(60)));
+        assert!(s.seen(at(1920, 1080), t + Duration::from_secs(74)));
+        assert!(!s.seen(at(1920, 1080), t + Duration::from_secs(76)), "a resolution that stays is given its room");
+        assert!(s.seen(at(3840, 2160), t + Duration::from_secs(90)), "(and back; the saved mode is the current one then)");
+    }
+
+    #[test]
+    fn the_modes_of_every_monitor_are_readable() {
+        for d in super::super::monitors::displays() {
+            let device: Vec<u16> = d.name.encode_utf16().chain([0]).collect();
+            let (current, saved) = modes(&device);
+            assert!(current.0 > 0 && saved.0 > 0, "{}: {current:?} {saved:?}", d.name);
         }
     }
 
@@ -867,6 +962,10 @@ mod tests {
         // a program that paints its own title bar can be sized, or is maximised
         assert!(!is_frameless(style | WS_THICKFRAME, MON, MON));
         assert!(!is_frameless(style | WS_MAXIMIZE, MON, MON));
+        // Minecraft's borderless full screen, and the same window before it (issue 7107)
+        assert!(is_frameless(0x96cf_0000, MON, MON) && has_caption(0x96cf_0000) && !is_borderless_popup(0x96cf_0000));
+        assert!(!is_frameless(0x16cf_0000, Rect::new(-8, -31, 1928, 1088), MON));
+        assert!(!is_frameless(0x96cf_0000 | WS_MAXIMIZE, MON, MON));
         let game = Foreground { caption: true, frameless: true, ..fg(MON) };
         assert!(is_fullscreen(Some(&game), MON));
         assert!(!is_fullscreen(Some(&Foreground { frameless: false, ..game.clone() }), MON));

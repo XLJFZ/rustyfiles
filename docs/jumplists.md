@@ -3,6 +3,7 @@
 What Windows' taskbar shows when you right-click an app's button: the app's Tasks ("New window"), the categories it wrote itself,
 the items pinned to it, and its Recent or Frequent documents. The [Dock](../crates/rf-app/src/dock/jump_source.rs) builds menu sections from these items.
 Read on a worker. Keep the list for the user's choice. A read can return an empty list and a task can be a separator.
+An entry is pinned or unpinned with `jumplists::pin` (below).
 
 ```rust
 use rf_win::jumplists::{AppKey, JumpTarget};
@@ -137,8 +138,11 @@ separator flag (`System.AppUserModel.IsDestListSeparator`) come from the link's 
 
 ## What is never written
 
-Windows' stores are never written: no pin, no unpin, no removal of an item, no `RemoveAllDestinations`, no `ICustomDestinationList`
-for another app. The reader opens files for reading only, asks the shell only to list (and only for apps that already have an
+Reading writes nothing, and there is no removal of an item, no `RemoveAllDestinations` and no `ICustomDestinationList` for another
+app. The one change made on request is a pin (`jumplists::pin::set_pinned`). It is made by the shell's own automatic-destinations
+object, the one the taskbar's list uses, so both show the same pins; the file is never written by hand. The object is not
+documented. It is asked for by exact interface id, and `pin::available` says no where Windows does not know the id. Each call has
+`BUDGET` as its time limit, and a change that finds the file busy is tried twice more. The reader opens files for reading only, asks the shell only to list (and only for apps that already have an
 automatic file, so that nothing is created for an app that has none), and creates no file. The probe notes the size and
 last-write time of every file in both folders before the reader part and after it, and prints how many differ (changed, added,
 removed), split into the files of the apps it asked about and all the others: a reader that wrote would show in the first number

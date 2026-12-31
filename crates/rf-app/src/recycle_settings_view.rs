@@ -215,8 +215,7 @@ impl Render for BinSettingsDialog {
                         .border_color(p.border)
                         .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{}{size}", v.label)))
                         .child(
-                            h_flex()
-                                .id(("bin-custom", i))
+                            rf_ui::a11y::radio(h_flex().id(("bin-custom", i)), t!("Özel boyut (en çok, MB)"), !nuke)
                                 .gap_2()
                                 .items_center()
                                 .text_sm()
@@ -246,8 +245,7 @@ impl Render for BinSettingsDialog {
                                 })),
                         )
                         .child(
-                            h_flex()
-                                .id(("bin-nuke", i))
+                            rf_ui::a11y::radio(h_flex().id(("bin-nuke", i)), t!("Dosyaları Geri Dönüşüm Kutusu'na taşıma; silinir silinmez kaldır"), nuke)
                                 .gap_2()
                                 .items_center()
                                 .text_sm()
@@ -272,8 +270,7 @@ impl Render for BinSettingsDialog {
             let confirm = edit.confirm_delete;
             let locked = now.confirm_locked;
             body = body.child(
-                h_flex()
-                    .id("bin-confirm")
+                rf_ui::a11y::checkbox(h_flex().id("bin-confirm"), if locked { t!("Silme onayını göster (bir ilke tarafından belirlenmiş)") } else { t!("Silme onayını göster") }, confirm)
                     .gap_2()
                     .items_center()
                     .text_sm()
@@ -306,8 +303,7 @@ impl Render for BinSettingsDialog {
         }
         let ready = self.edit.is_some() && !self.saving;
         let button = |id: &'static str, label: &'static str, primary: bool, enabled: bool| {
-            div()
-                .id(id)
+            rf_ui::a11y::button(div().id(id), label)
                 .min_w(px(96.))
                 .h(px(32.))
                 .px_4()

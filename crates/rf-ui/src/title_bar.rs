@@ -1,7 +1,7 @@
 //! Window captions. The OS owns the Windows move loop, snap menu and button presses.
 
 use gpui::{AnyElement, App, Div, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
-    RenderOnce, Role, SharedString, Stateful, StatefulInteractiveElement, Styled, TitlebarOptions,
+    RenderOnce, Stateful, StatefulInteractiveElement, Styled, TitlebarOptions,
     Window, WindowButton, WindowButtonLayout, WindowControlArea, WindowControls, WindowDecorations,
     WindowOptions, point, rgb, transparent_black};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -94,8 +94,7 @@ impl Surface {
 
     fn button(self, button: WindowButton, labels: Labels, maximized: bool, side: Pixels) -> Stateful<Div> {
         let (area, icon, name) = labels.control(button, maximized);
-        let control = h_flex().id(button.id()).role(Role::Button)
-            .aria_label(SharedString::new_static(name))
+        let control = crate::a11y::button(h_flex().id(button.id()), name)
             .w(caption::BUTTON).h_full().flex_shrink_0().justify_center()
             .window_control_area(area);
         let icon = Icon::new(icon).size(side);

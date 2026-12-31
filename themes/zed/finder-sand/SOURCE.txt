@@ -1,0 +1,3 @@
+Made for rustyfiles by tomwang-ai. These palettes and SVG icons are original.
+The preview shows rustyfiles on Ubuntu 22.04 with sample folders.
+No fonts, Apple artwork, third-party icons or executable code are included. MIT license.

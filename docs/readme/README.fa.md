@@ -100,6 +100,7 @@
 > مال من نیستند، و فایلی که rustyfiles.org برای دانلود می‌گذاشت فایل ما نبود. هیچ‌کس از طرف rustyfiles از شما نمی‌خواهد برای نصب یا
 > تعمیر آن دستوری را در PowerShell یا پنجره‌ی Run بچسبانید: هر نظر یا پیامی که چنین بخواهد بدافزار است. GitHub کنار هر فایل
 > مقدار SHA-256 آن را نشان می‌دهد و یادداشت‌های هر نسخه با نتیجه‌ی اسکن VirusTotal تمام می‌شود.
+> rustyfiles هیچ گروه یا کانالی در Telegram ندارد: گروهی که آنجا نسخه‌ی «بتا» پیشنهاد می‌دهد از ما نیست. بیرون از GitHub ما را در [Discord](https://discord.gg/rustyfiles), [X](https://x.com/rustyfilesapp), [Reddit](https://www.reddit.com/r/rustyfilesapp/) و [YouTube](https://www.youtube.com/@rustyfilesapp) پیدا می‌کنید.
 >
 > </div>
 
@@ -465,6 +466,7 @@ Windows (آزمایشی)، هنگام ورود Explorer اجرا نمی‌شود
   <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>، دکمه‌ی مرکز کنترل یا `rustyfiles --snip` می‌شود از صفحه عکس گرفت؛ اعلان آن می‌تواند
   متن داخل تصویر را که OCR خود Windows خوانده کپی کند.
 - **HyperMouse** (پیش‌فرض خاموش): حرکت اشاره‌گر محو می‌شود، و وقتی ماوس را تکان بدهید اشاره‌گر بزرگ می‌شود.
+  محوشدگی حرکت از ایده‌ی [zox](https://github.com/Tcpzox) الهام گرفته است.
 - **روشنایی برای هر نمایشگر.** Windows فقط برای نمایشگر خود لپ‌تاپ لغزنده دارد؛ مرکز کنترل Dock برای هر نمایشگر یکی دارد.
   نمایشگرهای بیرونی با DDC/CI تنظیم می‌شوند که تقریباً همه‌ی نمایشگرهای رومیزی پانزده سال اخیر از راه DisplayPort، HDMI و DVI
   می‌فهمند. اگر نمایشگری لغزنده ندارد، ببینید DDC/CI در منوی خودش روشن باشد؛ بعضی داک‌ها، سوییچ‌های KVM و مبدل‌ها آن را عبور
@@ -693,6 +695,7 @@ rustyfiles جوان است و سازنده‌اش هر روز به جای Explor
 ## فهرست‌شده در
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/)، به‌عنوان جایگزین File Explorer
+- [TechSpot Downloads](https://www.techspot.com/downloads/7958-rustyfiles.html)
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity)، در بخش Productivity
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager)، در بخش File manager
 - [Scoop](https://scoop.sh)، از مخزن خودش (بخش [نصب](#نصب) را ببینید)

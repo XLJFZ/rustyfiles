@@ -28,7 +28,11 @@ thread_local! {
 }
 
 /// Orders two characters the way the user's locale does, which is how the desktop orders them.
+/// Capitals count as their small letter, as in the weights: a locale that puts the Greek ς between σ
+/// and Σ would let three names form a cycle, and the sort panics on one (#8100).
 pub fn compare_chars(a: char, b: char) -> Ordering {
+    let small = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let (a, b) = (small(a), small(b));
     if a == b {
         return Ordering::Equal;
     }
@@ -202,9 +206,9 @@ mod tests {
     /// included, because totality is owed in all of them.
     #[test]
     fn the_order_is_total_over_every_triple_of_a_mixed_alphabet() {
-        const ALPHABET: [&str; 22] = [
+        const ALPHABET: [&str; 25] = [
             "-", "'", "_", "=", ":", "0", "3", "9", "a", "Z", "é", "ö", "白", "大", "苹", "あ", "。", "a1", "a01", "白1",
-            "白-", "a-",
+            "白-", "a-", "σχ", "ς", "Σα",
         ];
         for x in ALPHABET {
             for y in ALPHABET {

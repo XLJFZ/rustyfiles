@@ -1,22 +1,16 @@
-//! The bell's dot while the panel is closed: the number of notifications, kept fresh by ONE cheap signal.
-//!
-//! THE SIGNAL is a plain directory-change wait (`ReadDirectoryChangesW`, through `crate::watch`) on Windows' notification folder,
-//! `%LOCALAPPDATA%\Microsoft\Windows\Notifications`, where the notification database lives. A change there is only a HINT that the
-//! list may have changed: the worker then waits for the folder to settle ([`super::HINT_SETTLE`]), keeps at least
-//! [`super::HINT_MIN_GAP`] between two reads (the rule is [`super::read_at`], kept by [`HintTimer`]), and counts the list once. Nothing polls: with no change in the folder the thread
-//! sleeps in a channel and the only other wake-up is the panel closing. While the bell's panel is open the worker is paused ([`Dot::pause`]): the
-//! panel watches the folder itself, and a second read of the same list for a hint would only be waste. That every new notification touches the folder is an
-//! observation of the research and is not guaranteed by Windows; if the folder cannot be watched ([`Dot::hinted`] is false) the dot is only as
-//! fresh as the last time the panel was open, and the panel says what it saw when it closes ([`Dot::set`]).
+//! The Dock checks the count when Windows shows or moves a banner or reports a change to the notification folder.
+//! Both signals share one timer. The open panel reads the list itself, so the worker pauses until it closes.
+//! Windows does not guarantee a folder change for every notification. A silent notification can still go unnoticed.
 //!
 //! Only a COUNT is kept: the notifications read for it are dropped on the spot, with their texts.
 
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::{Access, HintNotice, HintTimer};
-use crate::sysstatus::{Subscription, init_mta};
+use crate::sysstatus::{Hub, Subscription, init_mta};
 use crate::watch::DirWatch;
 
 /// What the dot knows.
@@ -26,7 +20,14 @@ pub struct DotCount {
     pub count: usize,
 }
 
+static BANNERS: LazyLock<Hub<Instant>> = LazyLock::new(Hub::new);
+
+pub(crate) fn banner_shown() {
+    BANNERS.publish(Instant::now());
+}
+
 enum Msg {
+    Banner(Instant),
     /// The folder changed at this instant.
     Hint(Instant),
     /// The panel reported a reading: take it as the count (no read).
@@ -73,12 +74,13 @@ pub(super) fn log_notice(where_from: &str, notice: HintNotice) {
 pub struct Dot {
     tx: Sender<Msg>,
     hinted: bool,
+    _banners: Subscription,
     _watch: Option<DirWatch>,
     _end: Subscription,
 }
 
 impl Dot {
-    /// Whether the folder is being watched (else the count only changes when [`set`](Dot::set) says so).
+    /// Whether the folder is being watched.
     pub fn hinted(&self) -> bool {
         self.hinted
     }
@@ -94,10 +96,18 @@ impl Dot {
     }
 }
 
-/// Starts the worker: one read now, then one per genuine folder change. `callback` runs on the worker's thread, only when the count
+/// Starts the worker: one read now, then one per burst of banners or folder changes. `callback` runs on the worker's thread, only when the count
 /// differs from the one told before.
 pub fn start(callback: impl Fn(DotCount) + Send + 'static) -> Dot {
     let (tx, rx) = channel::<Msg>();
+    let banner_tx = tx.clone();
+    let started = Instant::now();
+    let banners = BANNERS.subscribe(move |&at| {
+        // The first read already covers any banner the hub remembers from before this worker started.
+        if at >= started {
+            let _ = banner_tx.send(Msg::Banner(at));
+        }
+    });
     let hint_tx = tx.clone();
     let dir = notifications_dir().filter(|d| d.is_dir());
     // (the debounce here is the folder watcher's own; the worker settles again on top of it)
@@ -105,7 +115,7 @@ pub fn start(callback: impl Fn(DotCount) + Send + 'static) -> Dot {
         crate::watch::watch_dir(dir, Duration::from_millis(300), move || {
             let _ = hint_tx.send(Msg::Hint(Instant::now()));
         })
-        .map_err(|e| log::debug!("notifications: the folder cannot be watched ({e}); the dot is as fresh as the last opening"))
+        .map_err(|e| log::debug!("notifications: the folder cannot be watched ({e}); banners and the panel can still update the count"))
         .ok()
     });
     let hinted = watch.is_some();
@@ -156,6 +166,7 @@ pub fn start(callback: impl Fn(DotCount) + Send + 'static) -> Dot {
                     last_read = Some(now);
                     timer.panel_told(now, c.access.may_read() && c.count > 0);
                 }
+                Some(Msg::Banner(at)) => timer.banner(at),
                 Some(Msg::Hint(at)) => timer.hint(at),
                 Some(Msg::Pause(p)) => timer.set_paused(p, Instant::now()),
                 None => {
@@ -176,6 +187,7 @@ pub fn start(callback: impl Fn(DotCount) + Send + 'static) -> Dot {
     Dot {
         tx,
         hinted,
+        _banners: banners,
         _watch: watch,
         _end: Subscription::new(move || {
             let _ = quit.send(Msg::Quit);

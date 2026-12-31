@@ -48,8 +48,9 @@ pub(crate) fn opened(paths: &[PathBuf], copies: &[PathBuf]) -> Vec<Opened> {
         .filter(|(path, copy)| path != copy)
         .filter_map(|(path, copy)| {
             let (archive, inner) = crate::archive_view::split(path)?;
-            // (a copy under another name would be added beside the member instead of taking its place)
-            if inner.file_name()? != copy.file_name()? || !rf_archive::is_editable(&archive) || crate::archive_view::nested_place(&archive, &inner) {
+            // (the copy is the member's: it has its name, or the one it gets where Windows cannot use that)
+            let written = rf_archive::written_as(&inner.to_string_lossy())?;
+            if written.file_name()? != copy.file_name()? || !rf_archive::is_editable(&archive) || crate::archive_view::nested_place(&archive, &inner) {
                 return None;
             }
             let inner_dir = inner.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -235,10 +236,31 @@ mod tests {
         assert!(changed(&got, stamp).is_empty());
         std::fs::write(&copy, "one and two").unwrap();
         assert_eq!(changed(&got, stamp), [0]);
-        // under another name it would not take the member's place
+        // under another name it is not the member's copy
         let other = d.join("out").join("notes_.txt");
         std::fs::write(&other, "one").unwrap();
         assert!(opened(&[member], &[other]).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The copy of `app 10:30.log` is called `app 10_30.log`: what is saved in it must be asked about as well.
+    #[test]
+    #[cfg(windows)]
+    fn a_copy_windows_names_otherwise_is_followed() {
+        use std::io::Write as _;
+        let d = dir("renamed");
+        let archive = d.join("a.zip");
+        let mut w = rf_archive::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        w.start_file("app 10:30.log", rf_archive::SimpleFileOptions::default()).unwrap();
+        w.write_all(b"one").unwrap();
+        w.finish().unwrap();
+        let member = archive.join("app 10:30.log");
+        let copies = crate::archive_view::extract_items(std::slice::from_ref(&member), &|| false, &mut |_| {}).unwrap();
+        let got = opened(&[member], &copies);
+        assert_eq!(got.len(), 1);
+        std::fs::write(&copies[0], "one and two").unwrap();
+        assert_eq!(changed(&got, stamp), [0]);
+        let _ = std::fs::remove_dir_all(copies[0].parent().unwrap());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

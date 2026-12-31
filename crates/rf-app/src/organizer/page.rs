@@ -12,8 +12,7 @@ use crate::t;
 use crate::theme::{self, Palette};
 
 fn small_button(id: (&'static str, usize), icon: L, tip: &'static str, p: &Palette, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
-    div()
-        .id(id)
+    rf_ui::a11y::button(div().id(id), tip)
         .size(px(32.))
         .flex_shrink_0()
         .flex()

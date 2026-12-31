@@ -232,8 +232,7 @@ fn bar(p: &Palette, frac: Option<f32>, color: Hsla, w: Option<f32>) -> Div {
 }
 
 fn icon_button(id: impl Into<ElementId>, p: &Palette, icon: L, tip: &'static str, on_click: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
-    div()
-        .id(id)
+    rf_ui::a11y::button(div().id(id), tip)
         .size(px(22.))
         .flex_shrink_0()
         .flex()
@@ -253,8 +252,8 @@ fn icon_button(id: impl Into<ElementId>, p: &Palette, icon: L, tip: &'static str
 }
 
 fn text_button(id: impl Into<ElementId>, p: &Palette, label: impl Into<SharedString>, primary: bool, on_click: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
-    div()
-        .id(id)
+    let label: SharedString = label.into();
+    rf_ui::a11y::button(div().id(id), label.clone())
         .h(px(22.))
         .px_2()
         .flex_shrink_0()
@@ -265,7 +264,7 @@ fn text_button(id: impl Into<ElementId>, p: &Palette, label: impl Into<SharedStr
         .cursor_pointer()
         .when(primary, |d| d.bg(p.accent).text_color(p.accent_text).hover(|s| s.opacity(0.9)))
         .when(!primary, |d| d.text_color(p.text).border_1().border_color(p.border).hover(|s| s.bg(p.hover)).active(|s| s.bg(p.pressed)))
-        .child(label.into())
+        .child(label)
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
             on_click(window, cx)
@@ -384,6 +383,12 @@ fn failure_text(v: &OpView) -> String {
     }
 }
 
+/// A failure on one line, for the strip: Linux names each item that failed on a line of its own, and the bar, one line high, showed
+/// the lower half of the first line and the upper half of the second.
+fn on_one_line(text: &str) -> String {
+    text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
 // ---------------------------------------------------------------------------------------------
 // The status bar's strip
 // ---------------------------------------------------------------------------------------------
@@ -416,8 +421,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, window: AnyWindo
     // (its tooltip names the Status Center it opens, except under a failure: there it is the whole reason, as the strip
     // cuts it, and an SFTP cut's "Not copied" lists the items left on the server)
     let main = |tip: String| {
-        h_flex()
-            .id("transfer-strip-main")
+        rf_ui::a11y::button(h_flex().id("transfer-strip-main"), tip.clone())
             .h_full()
             .flex_1()
             .min_w_0()
@@ -443,7 +447,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, window: AnyWindo
                 .child(
                     main(failure_text(v))
                         .child(Icon::new(L::CircleAlert).size(icon::SM).text_color(p.danger))
-                        .child(words(failure_text(v), p.text)),
+                        .child(words(on_one_line(&failure_text(v)), p.text)),
                 )
                 .child(dismiss)
                 .into_any_element(),
@@ -504,8 +508,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, window: AnyWindo
     };
     let chip = {
         let ops = ops.clone();
-        div()
-            .id("strip-more")
+        rf_ui::a11y::button(div().id("strip-more"), t!("Durum Merkezi"))
             .h(px(18.))
             .min_w(px(26.))
             .px_1p5()
@@ -564,8 +567,7 @@ pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, window: AnyWind
     if stack.more > 0 {
         let ops = ops.clone();
         col = col.child(
-            div()
-                .id("cards-more")
+            rf_ui::a11y::button(div().id("cards-more"), t!("Durum Merkezi"))
                 .h(px(22.))
                 .px_2()
                 .flex()
@@ -749,11 +751,18 @@ fn running_card(ops: &Entity<Ops>, p: &Palette, v: &OpView, shell: Stateful<Div>
 #[cfg(test)]
 mod tests {
     // (not `use super::*`: the toolkit's glob brings an attribute named `test` that shadows the real one)
-    use super::{RingCache, Surface, bytes_text, is_primary, offered_primary, question_in_dialog, ring_picture, speed_text, surface};
+    use super::{RingCache, Surface, bytes_text, is_primary, offered_primary, on_one_line, question_in_dialog, ring_picture, speed_text, surface};
     use crate::settings::TransferProgress;
     use gpui::rgb;
     use rf_core::{format, transfer as xfer};
     use std::sync::Arc;
+
+    #[test]
+    fn a_failure_with_several_lines_is_one_line_in_the_status_bar() {
+        assert_eq!(on_one_line("Error: 2 item(s) failed:\n/a/b.txt: Permission denied\n/a/c.txt: Permission denied\n"),
+            "Error: 2 item(s) failed: /a/b.txt: Permission denied /a/c.txt: Permission denied");
+        assert_eq!(on_one_line("Error: disk full"), "Error: disk full");
+    }
 
     #[test]
     fn exactly_the_answer_the_setting_names_is_highlighted() {

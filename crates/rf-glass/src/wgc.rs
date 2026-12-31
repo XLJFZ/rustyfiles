@@ -579,6 +579,8 @@ pub(super) struct SessionMonitor {
     /// When the exclusion list was last sent while no frame made with it has been copied yet: the mirror may still hold our own windows,
     /// so nothing is drawn from it (`ready`).
     pending: Option<Instant>,
+    /// When the first exclusion list was sent that no frame has followed. Unlike `pending` a later list does not start it again.
+    unanswered: Option<Instant>,
     /// Glass windows and whether they were maximized when they were last measured (`Monitor::watch_zoom`).
     pub(super) zoomed: Vec<(isize, bool)>,
     /// How long the last `SetWindowExclusionList` took, for the manual check.
@@ -789,6 +791,7 @@ impl SessionMonitor {
             last_iter: None,
             mismatched: 0,
             pending: None,
+            unanswered: None,
             zoomed: vec![],
             last_set_time: Duration::ZERO,
         };
@@ -825,6 +828,7 @@ impl SessionMonitor {
         self.last_set = n;
         self.sent = Some(ex.version());
         self.pending = Some(Instant::now());
+        self.unanswered.get_or_insert_with(Instant::now);
         Ok(())
     }
 
@@ -932,6 +936,9 @@ impl SessionMonitor {
             }
             drop_frame(newest.replace(f));
         }
+        if queued > 0 {
+            self.unanswered = None;
+        }
         if queued >= POOL_BUFFERS as usize {
             // Every buffer was full, so the system may have skipped frames. Any window may be touched: the rectangles of this frame
             // are not trusted.
@@ -1025,6 +1032,11 @@ impl SessionMonitor {
     pub(super) fn resume(&mut self) {
         self.sent = None;
         self.pending = Some(Instant::now());
+        self.unanswered = None; // nobody looked for an answer during the pause
+    }
+
+    pub(super) fn unanswered_since(&self) -> Option<Instant> {
+        self.unanswered
     }
 
     /// How many times the frame handler has run since the session was made.

@@ -6,11 +6,12 @@
 //! driver or a decoder that crashes ends that process and the conversion fails, the file manager lives on. The file to write is
 //! made (empty) by the caller; this code only fills it, and never picks a name.
 //!
-//! The two entry points of `mfreadwrite.dll` are looked up when first used (as `preview_host` does for `mfplat.dll`): linking them
+//! The entry points of `mfreadwrite.dll` are looked up when first used (as `preview_host` does for `mfplat.dll`): linking them
 //! would make every start of the program load the DLL.
 
 use std::ffi::c_void;
 use std::io::{Seek, SeekFrom, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::{Once, OnceLock};
 
@@ -62,6 +63,7 @@ fn startup() {
 
 type CreateReader = unsafe extern "system" fn(PCWSTR, *mut c_void, *mut *mut c_void) -> HRESULT;
 type CreateWriter = unsafe extern "system" fn(PCWSTR, *mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT;
+type CreateStreamReader = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT;
 
 fn readwrite_proc(name: &'static [u8]) -> Result<unsafe extern "system" fn() -> isize> {
     use windows::Win32::System::LibraryLoader::GetProcAddress;
@@ -79,18 +81,32 @@ fn attributes(n: u32) -> Result<IMFAttributes> {
     a.ok_or_else(|| anyhow!("no attributes"))
 }
 
+/// Whether Media Foundation finds nothing under the path as it is.
+fn past_max_path(path: &Path) -> bool {
+    path.as_os_str().encode_wide().count() >= 260
+}
+
 fn create_reader(path: &Path, attrs: &IMFAttributes) -> Result<IMFSourceReader> {
-    let f: CreateReader = unsafe { std::mem::transmute(readwrite_proc(b"MFCreateSourceReaderFromURL\0")?) };
-    let url = HSTRING::from(path.as_os_str());
     let mut out: *mut c_void = std::ptr::null_mut();
-    unsafe { f(PCWSTR(url.as_ptr()), attrs.as_raw(), &mut out).ok()? };
+    if past_max_path(path) {
+        // the reader takes no such path, with `\\?\` or without: it gets a byte stream of the file, which does take that form
+        let f: CreateStreamReader = unsafe { std::mem::transmute(readwrite_proc(b"MFCreateSourceReaderFromByteStream\0")?) };
+        let long = crate::wide::long_path(path);
+        let stream = unsafe { MFCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_NONE, PCWSTR(long.as_ptr()))? };
+        unsafe { f(stream.as_raw(), attrs.as_raw(), &mut out).ok()? };
+    } else {
+        let f: CreateReader = unsafe { std::mem::transmute(readwrite_proc(b"MFCreateSourceReaderFromURL\0")?) };
+        let url = HSTRING::from(path.as_os_str());
+        unsafe { f(PCWSTR(url.as_ptr()), attrs.as_raw(), &mut out).ok()? };
+    }
     ensure!(!out.is_null(), "no reader");
     Ok(unsafe { IMFSourceReader::from_raw(out) })
 }
 
 fn create_writer(path: &Path, attrs: &IMFAttributes) -> Result<IMFSinkWriter> {
     let f: CreateWriter = unsafe { std::mem::transmute(readwrite_proc(b"MFCreateSinkWriterFromURL\0")?) };
-    let url = HSTRING::from(path.as_os_str());
+    // (past 260 characters the writer finds the file in the `\\?\` form)
+    let url = if past_max_path(path) { crate::wide::long_path(path) } else { crate::wide::wide(path) };
     let mut out: *mut c_void = std::ptr::null_mut();
     unsafe { f(PCWSTR(url.as_ptr()), std::ptr::null_mut(), attrs.as_raw(), &mut out).ok()? };
     ensure!(!out.is_null(), "no writer");
@@ -1100,8 +1116,8 @@ pub fn encoders() -> rf_convert::Encoders {
     }
 }
 
-/// [`encoders`] without waiting: the answer once known, none until then (the first call starts the asking on a thread of its own, so
-/// a menu that is built at once shows no HEVC or AV1 entry the very first time, and one built a moment later does).
+/// [`encoders`] without waiting: the answer once known, none until then. The first call starts the asking on a thread of its own, so
+/// the app calls this once soon after it starts: a menu that asks first is built without its HEVC and AV1 entries.
 pub fn encoders_cached() -> rf_convert::Encoders {
     static ANSWER: OnceLock<rf_convert::Encoders> = OnceLock::new();
     static ASKED: Once = Once::new();
@@ -1237,5 +1253,33 @@ mod tests {
         assert!(vp9.contains("VP9"), "{vp9}");
         assert_eq!(decode_error_context(Some(&MFVideoFormat_H264), "fallback"), "fallback");
         assert_eq!(decode_error_context(None, "fallback"), "fallback");
+    }
+
+    /// Windows' reader and writer were given a plain path: past 260 characters nothing in Convert could open a video or make one.
+    #[test]
+    fn a_source_past_260_characters_is_read_and_written() {
+        use rf_convert::audio::{AudioReader, WavSink};
+        let dir = std::env::temp_dir().join(format!("rf-convert-video-long-{}", std::process::id()));
+        let deep = dir.join("a".repeat(120)).join("b".repeat(120));
+        std::fs::create_dir_all(&deep).unwrap();
+        // (a sound is enough: it goes through the same reader and, to M4A, the same writer)
+        let src = deep.join("tone.wav");
+        let mut s = WavSink::new(std::fs::File::create(&src).unwrap(), 44_100, 2, 16).unwrap();
+        s.write(&vec![0.1; 44_100 * 2]).unwrap();
+        Box::new(s).finish().unwrap();
+        struct Quiet;
+        impl Reporter for Quiet {
+            fn progress(&mut self, _: f64) -> bool {
+                true
+            }
+        }
+        let made = [VideoTarget::Wav, VideoTarget::M4a].map(|target| {
+            let dest = deep.join(format!("out.{}", target.ext()));
+            std::fs::write(&dest, b"").unwrap();
+            let job = VideoJob { source: src.clone(), dest: dest.clone(), target, options: VideoOptions::default() };
+            run(&job, &mut Quiet).map_err(|e| format!("{e:#}")).map(|()| AudioReader::open(&dest).ok().map(|r| r.channels))
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(made, [Ok(Some(2)), Ok(Some(2))]);
     }
 }

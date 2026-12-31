@@ -634,22 +634,44 @@ pub struct PackageAssets {
     pub files: Vec<(PathBuf, AssetVariant)>,
 }
 
-/// The logo files of the application `aumid` names (`Family!AppId`): found through the installed package's manifest. `None` when the
-/// package, its manifest or its folder cannot be read.
+/// By AppUserModelID in lower case: whether the packaged app can be started as administrator ([`iconpick::manifest_elevates`]).
+static ELEVATES: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
+
+fn note_elevates(aumid: &str, answer: Option<bool>) {
+    // (one that could not be read keeps the row: Windows says what is wrong when it is chosen)
+    ELEVATES.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_default().insert(aumid.to_ascii_lowercase(), answer.unwrap_or(true));
+}
+
+/// Whether a packaged app can be started as administrator, if that is known already: from its icon, or from an earlier ask.
+pub fn elevates_known(aumid: &str) -> Option<bool> {
+    ELEVATES.lock().unwrap_or_else(|p| p.into_inner()).as_ref()?.get(&aumid.to_ascii_lowercase()).copied()
+}
+
+/// The same, reading the package's manifest when it is not known yet: not for the interface thread. `true` for anything not packaged.
+pub fn elevates(aumid: &str) -> bool {
+    if let Some(known) = elevates_known(aumid) {
+        return known;
+    }
+    let Some((family, app_id)) = aumid.split_once('!') else { return true };
+    let xml = package_dir(family).and_then(|dir| std::fs::read_to_string(dir.join("AppxManifest.xml")).ok());
+    let answer = xml.and_then(|xml| iconpick::manifest_elevates(&xml, app_id));
+    note_elevates(aumid, answer);
+    answer.unwrap_or(true)
+}
+
+/// The logo files of the application `aumid` names (`Family!AppId`) for the theme Windows' taskbar has now ([`iconpick::logo_files`]):
+/// found through the installed package's manifest. `None` when the package, its manifest or its folder cannot be read.
 pub fn package_assets(aumid: &str) -> Option<PackageAssets> {
     let (family, app_id) = aumid.split_once('!')?;
     let dir = package_dir(family)?;
     let xml = std::fs::read_to_string(dir.join("AppxManifest.xml")).ok()?;
+    note_elevates(aumid, iconpick::manifest_elevates(&xml, app_id));
     let logo = iconpick::manifest_logo(&xml, app_id)?;
     let (folder, stem, ext) = iconpick::split_logo_path(&logo.relative)?;
     let assets = if folder.is_empty() { dir.clone() } else { dir.join(folder.replace('/', "\\")) };
-    let mut files = Vec::new();
-    for entry in std::fs::read_dir(&assets).ok()?.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(v) = iconpick::parse_asset(&name, &stem, &ext, logo.base_px) {
-            files.push((entry.path(), v));
-        }
-    }
+    let names = std::fs::read_dir(&assets).ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned());
+    let files = iconpick::logo_files(names, &stem, &ext, logo.base_px, !crate::accent::system_is_dark());
+    let files: Vec<_> = files.into_iter().map(|(name, v)| (assets.join(name), v)).collect();
     (!files.is_empty()).then_some(PackageAssets { dir, assets, files })
 }
 

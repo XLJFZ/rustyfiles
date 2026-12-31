@@ -245,7 +245,10 @@ fn immersive_store_app(h: HWND, ex: u32) -> bool {
 fn task_candidate(h: HWND, elsewhere: &[isize]) -> bool {
     let ex = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32;
     let has_owner = unsafe { GetWindow(h, GW_OWNER) }.is_ok_and(|o| !o.is_invalid());
-    task_surface(has_owner, ex, || crate::dock::toastpos::is_shell_overlay(h, ex)) && (!cloaked(h) || elsewhere.contains(&(h.0 as isize)) || immersive_store_app(h, ex)) && !fully_see_through(h, ex) && !windows_start_or_search(h)
+    // (a screenshot program's overlay is not a window to switch to: Lightshot's has no owner and got a button, and the Dock that grew
+    // for it was placed on top of the overlay's still picture of the Dock)
+    let overlay = || crate::dock::toastpos::is_shell_overlay(h, ex) || crate::dock::fullscreen::is_capture_overlay(h.0 as isize);
+    task_surface(has_owner, ex, overlay) && (!cloaked(h) || elsewhere.contains(&(h.0 as isize)) || immersive_store_app(h, ex)) && !fully_see_through(h, ex) && !windows_start_or_search(h)
 }
 
 /// Whether a window of this class and program is Windows' own Start menu or its search. On Windows 10 the search window carries none of
@@ -552,7 +555,7 @@ pub fn request_tray_reregister_for_program(exe: &std::path::Path) -> usize {
     }
     let mut told = 0;
     for h in program_windows(exe) {
-        if unsafe { SendNotifyMessageW(h, tc, WPARAM(0), LPARAM(0)) }.is_ok() {
+        if !crate::trayhost::win::must_not_hear_announcement(h) && unsafe { SendNotifyMessageW(h, tc, WPARAM(0), LPARAM(0)) }.is_ok() {
             told += 1;
         }
     }
@@ -849,6 +852,24 @@ mod tests {
         assert!(!is_start_or_search("Chrome_WidgetWin_1", "SearchApp.exe"));
         assert!(task_surface(false, ex, || false), "another app can have the same styles");
         assert!(task_surface(false, 0x0020_0000, || panic!("ordinary windows need no shell lookup")));
+    }
+
+    /// Lightshot's overlay as measured (5.5.0.7): a topmost popup over the whole monitor, without an owner. The window is never shown.
+    #[test]
+    fn a_screenshot_overlay_gets_no_button() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN, WS_POPUP};
+        let class = crate::wide::wide("STATIC");
+        let h = unsafe {
+            let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+            CreateWindowExW(WS_EX_TOPMOST, windows::core::PCWSTR(class.as_ptr()), None, WS_POPUP, 0, 0, w, h, None, None, None, None).unwrap()
+        };
+        let another_program = task_candidate(h, &[]);
+        crate::dock::fullscreen::TEST_CAPTURE.set(h.0 as isize);
+        let capture = task_candidate(h, &[]);
+        crate::dock::fullscreen::TEST_CAPTURE.set(0);
+        let _ = unsafe { DestroyWindow(h) };
+        assert!(another_program, "a full-screen program with the same styles keeps its button");
+        assert!(!capture, "the overlay gets none");
     }
 
     #[test]

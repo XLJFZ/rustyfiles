@@ -88,6 +88,7 @@
 > are not mine, and the download rustyfiles.org offered was not our file. Nobody from rustyfiles will ask you to paste a command into
 > PowerShell or the Run box to install or fix it: a comment or message that does is malware. GitHub shows each release file's SHA-256
 > next to it, and every release's notes end with its VirusTotal scans.
+> There is no rustyfiles group or channel on Telegram: one that offers a "beta" there is not ours. Outside GitHub, find us on [Discord](https://discord.gg/rustyfiles), [X](https://x.com/rustyfilesapp), [Reddit](https://www.reddit.com/r/rustyfilesapp/) and [YouTube](https://www.youtube.com/@rustyfilesapp).
 
 <p align="center">
   <a href="https://trendshift.io/repositories/346358?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-346358"><img alt="rustyfiles on Trendshift: repository of the day" src="https://trendshift.io/api/badge/trendshift/repositories/346358/daily" width="250" height="55"></a>
@@ -474,7 +475,7 @@ back if something goes wrong, and uninstalling puts everything back.
   <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, the control centre's button or `rustyfiles --snip`; its
   notice can copy the text of the picture, read by Windows' own OCR.
 - **HyperMouse** (off by default): the pointer's motion blurs, and the pointer grows
-  when you shake the mouse.
+  when you shake the mouse. The motion blur was inspired by an idea from [zox](https://github.com/Tcpzox).
 - **Brightness for every monitor.** Windows has a slider only for a laptop's own screen; the Dock's
   control centre has one for each monitor. External monitors are set over DDC/CI, which almost every
   desktop monitor of the last fifteen years speaks over DisplayPort, HDMI and DVI. If a monitor has
@@ -692,6 +693,7 @@ beta on the same core, and a Linux port is growing on main. Bug reports and pull
 ## Listed on
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/), as an alternative to File Explorer
+- [TechSpot Downloads](https://www.techspot.com/downloads/7958-rustyfiles.html)
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity), in the Productivity section
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager), in the File manager section
 - [Scoop](https://scoop.sh), from its own bucket (see [Install](#install))

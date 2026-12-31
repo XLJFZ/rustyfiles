@@ -6,8 +6,8 @@
 //!
 //! PROTOCOL (the child's stdin and stdout, which no other process can reach): messages of a kind u8, a length u32 (little endian) and
 //! that many bytes. Asked: `WAVE` path; `PLAY` volume f32, path; `SEEK` place f32 (0 the start, 1 the end); `STOP`. Told: `WAVE`
-//! seconds f32 and the peaks, or nothing for a file without one; `PLACE` f32 while a sound plays. Anything that does not fit is an
-//! error on the reading side.
+//! seconds f32 and the peaks, or nothing for a file without one; `PLACE` f32 and the sound's seconds f32 while one plays. Anything
+//! that does not fit is an error on the reading side.
 //!
 //! LIFETIME. Waveforms are read by `READERS` helpers and one more plays, each started when it is first needed. A helper ends when its
 //! stdin closes (this process gone) and after `IDLE_EXIT` with nothing asked and nothing playing; the next request starts a new one.
@@ -141,7 +141,9 @@ fn tell_place(out: &mut impl Write, player: &Player) -> io::Result<()> {
     if state.duration <= 0.0 {
         return Ok(());
     }
-    write_message(out, PLACE, &((state.position / state.duration).clamp(0.0, 1.0) as f32).to_le_bytes())
+    let mut body = ((state.position / state.duration).clamp(0.0, 1.0) as f32).to_le_bytes().to_vec();
+    body.extend_from_slice(&(state.duration as f32).to_le_bytes());
+    write_message(out, PLACE, &body)
 }
 
 /// The helper opens only a file (not a device or a pipe) given by its full path, of a type the player reads.
@@ -269,7 +271,10 @@ enum Ask {
 #[derive(Default)]
 struct Heard {
     place: AtomicU32,
+    seconds: AtomicU32,
     begun: AtomicBool,
+    /// Nothing more is told of it: another sound took its place, or the helper ended.
+    over: AtomicBool,
 }
 
 /// A sound that plays in the helper until this is let go. None of its calls waits.
@@ -282,6 +287,16 @@ impl Playing {
     /// Where the sound is (0 to 1); `None` until it has begun.
     pub fn place(&self) -> Option<f32> {
         self.heard.begun.load(Ordering::Acquire).then(|| f32::from_bits(self.heard.place.load(Ordering::Relaxed)))
+    }
+
+    /// How long the sound is; 0 until it has begun.
+    pub fn seconds(&self) -> f32 {
+        f32::from_bits(self.heard.seconds.load(Ordering::Relaxed))
+    }
+
+    /// Whether it was ended by another sound or with the helper.
+    pub fn over(&self) -> bool {
+        self.heard.over.load(Ordering::Acquire)
     }
 
     pub fn seek(&self, place: f32) {
@@ -323,7 +338,9 @@ fn pass_on(asked: &Receiver<Ask>) {
         };
         let sent = match next {
             Ok(Ask::Play(path, volume, h)) => {
-                heard = Some(h);
+                if let Some(before) = heard.replace(h) {
+                    before.over.store(true, Ordering::Release);
+                }
                 begin(&mut helper, &path, volume)
             }
             // (one let go late must not stop the sound that plays after it)
@@ -339,7 +356,9 @@ fn pass_on(asked: &Receiver<Ask>) {
         let alive = sent && helper.as_ref().is_some_and(|h| keep_told(h, heard.as_deref()));
         if !alive {
             helper = None;
-            heard = None;
+            if let Some(h) = heard.take() {
+                h.over.store(true, Ordering::Release);
+            }
         }
     }
 }
@@ -370,6 +389,8 @@ fn keep_told(helper: &Helper, heard: Option<&Heard>) -> bool {
             Ok((PLACE, body)) => {
                 if let (Some(heard), Some(place)) = (heard, number(&body)) {
                     heard.place.store(place.to_bits(), Ordering::Relaxed);
+                    let seconds = body.get(4..).and_then(number).unwrap_or_default();
+                    heard.seconds.store(seconds.to_bits(), Ordering::Relaxed);
                     heard.begun.store(true, Ordering::Release);
                 }
             }

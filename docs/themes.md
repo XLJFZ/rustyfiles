@@ -168,8 +168,10 @@ A program's own icon (an `.exe`'s, a shortcut's) stays, unless the theme has a p
 its extension (`exe.svg`, `lnk.svg`). Pictures and videos keep their previews. Icon packs such as
 Papirus come as SVG files that can be copied in and renamed this way.
 
-Freedesktop packs are a separate setting, `Settings › Appearance › Theme and colours › File and folder icons`. When both are set,
-this theme folder's pictures win and the pack fills what this folder does not define.
+Freedesktop icon packs (Papirus, Tela ...) are a separate setting, `Settings › Appearance › Theme and colours › File and folder icons`.
+rustyfiles brings none, so its list is empty at first: download a pack and put its unpacked folder, the one with `index.theme` in it, in
+`%APPDATA%\rustyfiles\icon-themes`. When both are set, this theme folder's pictures win and the pack fills what this folder does not
+define.
 
 ## Themes from the community
 

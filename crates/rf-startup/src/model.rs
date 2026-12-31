@@ -203,8 +203,8 @@ pub enum Running {
     /// No process with this exact image path was seen, but a process with the same file name runs whose path the user's token cannot
     /// read (an elevated or protected instance). Counted as running by the plan: a second instance is the worse mistake.
     Maybe,
-    /// The question has no useful answer: the program is a generic host (rundll32, cmd, an interpreter), is not an `.exe`, or is not
-    /// known.
+    /// The question has no useful answer: the program is a generic host (rundll32, cmd, an interpreter), is not an `.exe`, is given a link
+    /// to open (`steam.exe steam://rungameid/1`), or is not known.
     NotChecked,
 }
 

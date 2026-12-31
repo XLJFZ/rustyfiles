@@ -56,9 +56,38 @@ fn check_new_name(dir_url: &str, name: &str, there: &[rf_core::Entry]) -> std::i
     Ok(())
 }
 
-/// Downloads the file `url` to `dest`.
+/// Downloads the file `url` to `dest`, over an earlier copy only once it is all here.
 pub fn download(url: &str, dest: &Path) -> std::io::Result<()> {
-    if is_sftp(url) { sftp::download(url, dest) } else { ftp::download(url, dest) }
+    whole_or_not(dest, |to| if is_sftp(url) { sftp::download(url, to) } else { ftp::download(url, to) })
+}
+
+/// Downloads to a folder of its own beside `dest` and puts the file in place when it is whole.
+///
+/// WHY (found by Leonardottavi, PR 5327): a file opened from a server is downloaded over the copy of the last time, which may hold
+/// changes saved there since. A connection that broke off left half a file in its place, or none.
+fn whole_or_not(dest: &Path, write: impl FnOnce(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
+    // "notes.txt.rfpart" can be another file opened from this server folder (#1716).
+    // Claim a fresh folder so even two opens of the same file have separate downloads.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = loop {
+        let dir = dest.with_file_name(format!(".rf-download-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        if dir.as_os_str().eq_ignore_ascii_case(dest.as_os_str()) {
+            continue;
+        }
+        match std::fs::create_dir(&dir) {
+            Ok(()) => break dir,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let part = dir.join("part");
+    let result = write(&part).and_then(|()| std::fs::rename(&part, dest));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    let _ = std::fs::remove_dir(dir);
+    result
 }
 
 /// Downloads `url` into `dest_dir` under its own name: a file, or a folder with all it holds. Returns what was made.
@@ -114,6 +143,50 @@ pub fn kept_name(name: &str, is_dir: bool, taken: &dyn Fn(&str) -> bool) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file opened from a server lies where the copy of the last time is.
+    #[test]
+    fn a_download_that_breaks_off_leaves_the_earlier_copy() {
+        let dir = std::env::temp_dir().join(format!("rf-remote-whole-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("notes.txt");
+        std::fs::write(&file, b"changed here").unwrap();
+        let broke = whole_or_not(&file, |to| {
+            std::fs::write(to, b"hal")?;
+            Err(std::io::ErrorKind::ConnectionReset.into())
+        });
+        assert_eq!(broke.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+        assert_eq!(std::fs::read(&file).unwrap(), b"changed here");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing is left beside it");
+        whole_or_not(&file, |to| std::fs::write(to, b"from the server")).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"from the server");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn opening_a_server_file_leaves_another_file_named_with_rfpart_alone() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("rf-remote-beside-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("notes.txt");
+        let other = dir.join("notes.txt.rfpart");
+        fs::write(&other, b"edited here").unwrap();
+        let failed = whole_or_not(&file, |_| Err(std::io::ErrorKind::ConnectionRefused.into()));
+        assert_eq!(failed.unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused);
+        assert_eq!(fs::read(&other).unwrap(), b"edited here");
+        whole_or_not(&file, |first| {
+            fs::write(first, b"first")?;
+            whole_or_not(&file, |second| fs::write(second, b"second"))?;
+            assert_eq!(fs::read(&file)?, b"second");
+            assert_eq!(fs::read(first)?, b"first");
+            Ok(())
+        }).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"first");
+        assert_eq!(fs::read(&other).unwrap(), b"edited here");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_kept_copy_is_numbered_before_its_extension() {

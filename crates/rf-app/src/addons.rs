@@ -684,7 +684,7 @@ fn unpack_extension(dir: &Path, file: &FileRef, cancelled: &dyn Fn() -> bool) ->
     }
     let staging = dir.join(".extension.tmp");
     let _ = std::fs::remove_dir_all(&staging);
-    let unpacked = rf_archive::extract(&zip, &staging, &mut |_| {}, cancelled);
+    let unpacked = rf_archive::extract_with(&zip, &staging, &unpack_limit(), &mut |_| {}, cancelled);
     let _ = std::fs::remove_file(&zip);
     if let Err(e) = unpacked {
         let _ = std::fs::remove_dir_all(&staging);
@@ -726,11 +726,18 @@ pub fn newer(a: &str, b: &str) -> bool {
 /// again for the rest when it runs out ([`download`]).
 const BODY_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How long a server may take to begin its answer. There was no such limit, and an update stood at 0 % for good (Discord, 2026-12-30).
+const ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How often a running download looks at its cancel switch.
+const CANCEL_LOOK: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// The agent for a request to `url`. One that begins with https stays with it: a redirect to plain http is refused.
 fn agent_with(body_limit: std::time::Duration, url: &str) -> ureq::Agent {
     let mut config = ureq::Agent::config_builder()
         .https_only(url.starts_with("https://"))
         .timeout_connect(Some(std::time::Duration::from_secs(15)))
+        .timeout_recv_response(Some(ANSWER_LIMIT))
         .timeout_recv_body(Some(body_limit))
         .http_status_as_error(false)
         .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build());
@@ -866,7 +873,8 @@ fn downloads_in(releases: &serde_json::Value) -> Option<u64> {
 }
 
 /// One answer of GitHub's API, at most 8 MB (a page of a hundred releases with their files is about 1 MB).
-fn github_json(path: &str) -> Result<serde_json::Value, String> {
+/// With it: how many more questions GitHub will answer this hour, when it says so.
+fn github_json(path: &str) -> Result<(serde_json::Value, Option<u64>), String> {
     let resp = agent_with(std::time::Duration::from_secs(20), "https://api.github.com/")
         .get(format!("https://api.github.com/{path}"))
         .header("User-Agent", concat!("rustyfiles/", env!("CARGO_PKG_VERSION")))
@@ -876,26 +884,81 @@ fn github_json(path: &str) -> Result<serde_json::Value, String> {
     if resp.status().as_u16() != 200 {
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }
+    let left = resp.headers().get("x-ratelimit-remaining").and_then(|h| h.to_str().ok()).and_then(|h| h.trim().parse().ok());
     let mut v = Vec::new();
     resp.into_body().into_reader().take(8 << 20).read_to_end(&mut v).map_err(|e| e.to_string())?;
-    serde_json::from_slice(&v).map_err(|e| e.to_string())
+    Ok((serde_json::from_slice(&v).map_err(|e| e.to_string())?, left))
 }
 
-/// The numbers of the repository at `source`, from GitHub (blocking: call it off the UI thread). GitHub answers a computer
-/// without an account sixty times an hour, and each add-on costs two questions (one more for every hundred releases), so the
-/// page keeps what it read ([`keep_stats`]) and asks again only now and then.
-pub fn fetch_stats(source: &str) -> Result<Stats, String> {
-    let repo = github_repo(source).ok_or("not a GitHub repository")?;
-    let stars = stars_in(&github_json(&format!("repos/{repo}"))?).ok_or("no star count in the answer")?;
-    let mut downloads = 0;
-    for page in 1..=5 {
-        let list = github_json(&format!("repos/{repo}/releases?per_page=100&page={page}"))?;
-        downloads += downloads_in(&list).ok_or("no release list in the answer")?;
-        if list.as_array().map_or(0, Vec::len) < 100 {
-            break;
+/// How many of the hour's questions to GitHub are left for the rest of the app: the update check asks the same API.
+const QUESTIONS_LEFT_ALONE: u64 = 20;
+
+/// The numbers of the add-ons in `wanted` (id and source), from GitHub, laid over the `kept` ones; and whether anything new came.
+/// Blocking: call it off the UI thread.
+pub fn fetch_stats(wanted: &[(String, String)], kept: std::collections::HashMap<String, Stats>) -> (std::collections::HashMap<String, Stats>, bool) {
+    gather_stats(wanted, kept, github_json)
+}
+
+/// [`fetch_stats`] with the way to ask. GitHub answers a computer without an account sixty times an hour. Two questions for each of
+/// 35 add-ons were more than that: opening the page once used the hour up, and the update check was refused ("API rate limit
+/// exceeded", Discord, 2026-12-30). So the stars of all of them are one question to GitHub's search, which has a limit of its own,
+/// the downloads one for each add-on, and it stops while [`QUESTIONS_LEFT_ALONE`] are left. Add-ons with no number yet come first;
+/// one that is not reached keeps the number it had.
+fn gather_stats(
+    wanted: &[(String, String)],
+    mut all: std::collections::HashMap<String, Stats>,
+    mut ask: impl FnMut(&str) -> Result<(serde_json::Value, Option<u64>), String>,
+) -> (std::collections::HashMap<String, Stats>, bool) {
+    let mut repos: Vec<(&String, String)> = wanted.iter().filter_map(|(id, source)| Some((id, github_repo(source)?))).collect();
+    repos.sort_by_key(|(id, _)| all.contains_key(*id));
+    let mut stars = std::collections::HashMap::new();
+    for some in repos.chunks(50) {
+        let names: Vec<String> = some.iter().map(|(_, repo)| format!("repo:{repo}")).collect();
+        let Ok((found, _)) = ask(&format!("search/repositories?per_page=100&q={}", names.join("+"))) else { continue };
+        for repo in found.get("items").and_then(|i| i.as_array()).into_iter().flatten() {
+            if let (Some(name), Some(n)) = (repo.get("full_name").and_then(|n| n.as_str()), stars_in(repo)) {
+                stars.insert(name.to_ascii_lowercase(), n);
+            }
         }
     }
-    Ok(Stats { stars, downloads })
+    let mut any = false;
+    let mut may_ask = true;
+    for (id, repo) in repos {
+        let had = all.get(id).copied();
+        let mut downloads = None;
+        if may_ask {
+            let mut sum = 0;
+            for page in 1..=5 {
+                let (list, left) = match ask(&format!("repos/{repo}/releases?per_page=100&page={page}")) {
+                    Ok(answer) => answer,
+                    Err(e) => {
+                        // (a repository that is gone says nothing about the others; a refusal or no connection does)
+                        may_ask = e == "HTTP 404";
+                        break;
+                    }
+                };
+                may_ask = left.is_none_or(|n| n > QUESTIONS_LEFT_ALONE);
+                let Some(n) = downloads_in(&list) else { break };
+                sum += n;
+                if list.as_array().map_or(0, Vec::len) < 100 {
+                    downloads = Some(sum);
+                    break;
+                }
+                if page == 5 || !may_ask {
+                    // (only a part was counted: the older number stays when it is the larger one)
+                    downloads = Some(sum.max(had.map_or(0, |h| h.downloads)));
+                    break;
+                }
+            }
+        }
+        let new_stars = stars.get(&repo.to_ascii_lowercase()).copied();
+        // (a number is shown only when both are known)
+        if let (Some(stars), Some(downloads)) = (new_stars.or(had.map(|h| h.stars)), downloads.or(had.map(|h| h.downloads))) {
+            any |= new_stars.is_some() || had != Some(Stats { stars, downloads });
+            all.insert(id.clone(), Stats { stars, downloads });
+        }
+    }
+    (all, any)
 }
 
 /// The numbers read last, by add-on id, and how old that reading is: kept beside the add-ons, so the page shows them at once and
@@ -916,6 +979,11 @@ pub fn keep_stats(stats: &std::collections::HashMap<String, Stats>) {
 
 /// The file of [`kept_stats`] in the add-ons' folder.
 const STATS: &str = "stats.json";
+
+/// The most an add-on's archive may unpack to: its catalogue entry names the size of the download only.
+fn unpack_limit() -> rf_archive::Options {
+    rf_archive::Options { max_bytes: Some(1 << 30), ..Default::default() }
+}
 
 /// Where a download is written: the file, the hash of what is in it and how much that is.
 struct Sink<'a> {
@@ -963,42 +1031,86 @@ fn starts_at(range: &str, from: u64) -> bool {
     range.trim().strip_prefix("bytes ").and_then(|r| r.trim_start().split('-').next()?.parse::<u64>().ok()) == Some(from)
 }
 
+/// What the thread of a request tells the download ([`fetch`]).
+enum Part {
+    /// The answer's status, and where the body begins (`Content-Range`).
+    Head(u16, Option<String>),
+    Bytes(Vec<u8>),
+    End,
+    Broke(String),
+}
+
 /// One request for `url` from the byte the sink stands at. A transfer that breaks off is not an error here: the caller asks again
 /// from where it stopped.
+///
+/// The request runs on a thread of its own, because a wait for the network cannot be broken off: the cancel switch was looked at
+/// between two pieces only, so while a server sent nothing the Cancel button did nothing (Discord, 2026-12-30). A cancelled request's
+/// thread ends by itself, at its next piece or at the request's time limit.
 fn fetch(url: &str, sink: &mut Sink, body_limit: std::time::Duration, cancelled: &dyn Fn() -> bool) -> Result<Got, String> {
+    use std::sync::mpsc::RecvTimeoutError;
     let from = sink.done;
+    let (tx, rx) = std::sync::mpsc::sync_channel(4);
+    let address = url.to_string();
+    std::thread::Builder::new().name("rf-addon-download".into()).spawn(move || request(&address, from, body_limit, &tx)).map_err(|e| e.to_string())?;
+    loop {
+        if cancelled() {
+            return Err(CANCELLED.into());
+        }
+        let part = match rx.recv_timeout(CANCEL_LOOK) {
+            Ok(part) => part,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return Ok(Got::Cut("the request ended without an answer".into())),
+        };
+        match part {
+            Part::Head(200, _) if from == 0 => {}
+            Part::Head(206, range) if range.as_deref().is_some_and(|v| starts_at(v, from)) => {}
+            // (another part than the one asked for, or missing Content-Range: all of it again)
+            Part::Head(206, _) => {
+                sink.restart()?;
+                return Ok(Got::Cut("the server sent another part of the file".into()));
+            }
+            Part::Head(200, _) => sink.restart()?,
+            Part::Head(status, _) => return Err(format!("HTTP {status}")),
+            Part::Bytes(bytes) => sink.take(&bytes)?,
+            Part::End => return Ok(Got::All),
+            Part::Broke(why) => return Ok(Got::Cut(why)),
+        }
+    }
+}
+
+/// The request of [`fetch`], told piece by piece to `tx`. Ends when nobody listens any more.
+fn request(url: &str, from: u64, body_limit: std::time::Duration, tx: &std::sync::mpsc::SyncSender<Part>) {
     let mut req = agent_with(body_limit, url).get(url);
     if from > 0 {
         req = req.header("Range", format!("bytes={from}-"));
     }
     let resp = match req.call() {
         Ok(r) => r,
-        Err(e) => return Ok(Got::Cut(e.to_string())),
-    };
-    match (resp.status().as_u16(), from) {
-        (200, 0) => {}
-        (206, _) if resp.headers().get("Content-Range").and_then(|v| v.to_str().ok()).is_some_and(|v| starts_at(v, from)) => {}
-        // (another part than the one asked for, or missing Content-Range: all of it again)
-        (206, _) => {
-            sink.restart()?;
-            return Ok(Got::Cut("the server sent another part of the file".into()));
+        Err(e) => {
+            let _ = tx.send(Part::Broke(e.to_string()));
+            return;
         }
-        (200, _) => sink.restart()?,
-        (status, _) => return Err(format!("HTTP {status}")),
+    };
+    let range = resp.headers().get("Content-Range").and_then(|v| v.to_str().ok()).map(str::to_string);
+    if tx.send(Part::Head(resp.status().as_u16(), range)).is_err() {
+        return;
     }
     let mut reader = resp.into_body().into_reader();
     let mut buf = vec![0u8; 256 * 1024];
     loop {
-        if cancelled() {
-            return Err("cancelled".into());
-        }
-        match reader.read(&mut buf) {
-            Ok(0) => return Ok(Got::All),
-            Ok(n) => sink.take(&buf[..n])?,
-            Err(e) => return Ok(Got::Cut(e.to_string())),
+        let (part, last) = match reader.read(&mut buf) {
+            Ok(0) => (Part::End, true),
+            Ok(n) => (Part::Bytes(buf[..n].to_vec()), false),
+            Err(e) => (Part::Broke(e.to_string()), true),
+        };
+        if tx.send(part).is_err() || last {
+            return;
         }
     }
 }
+
+/// The error of an install the user cancelled.
+pub(crate) const CANCELLED: &str = "cancelled";
 
 /// How many requests in a row may bring nothing new before a download is given up.
 const DRY_TRIES: u32 = 3;
@@ -1024,7 +1136,7 @@ fn download_within(body_limit: std::time::Duration, url: &str, to: &Path, total:
         let mut buf = vec![0u8; 256 * 1024];
         loop {
             if cancelled() {
-                return Err("cancelled".into());
+                return Err(CANCELLED.into());
             }
             let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
             if n == 0 {
@@ -1102,7 +1214,7 @@ pub fn install(info: &AddonInfo, progress: &dyn Fn(u64, u64), cancelled: &dyn Fn
     }
     let staging = dir.join(format!(".{}.tmp", info.version));
     let _ = std::fs::remove_dir_all(&staging);
-    let unpacked = rf_archive::extract(&zip, &staging, &mut |_| {}, cancelled);
+    let unpacked = rf_archive::extract_with(&zip, &staging, &unpack_limit(), &mut |_| {}, cancelled);
     let _ = std::fs::remove_file(&zip);
     if let Err(e) = unpacked {
         let _ = std::fs::remove_dir_all(&staging);
@@ -1324,6 +1436,48 @@ mod tests {
         ]}]);
         assert_eq!(super::downloads_in(&beside), Some(9), "the program's own files, not its icon, checksums or update lists");
         assert_eq!(super::downloads_in(&serde_json::json!({"message": "Not Found"})), None, "an error is not a count of zero");
+    }
+
+    /// Opening the page used up the sixty questions an hour that GitHub answers, and the update check was refused after it.
+    #[test]
+    fn the_numbers_of_many_addons_leave_questions_for_the_update_check() {
+        use super::Stats;
+        use std::collections::HashMap;
+        let wanted: Vec<(String, String)> = (0..60).map(|i| (format!("a{i}"), format!("https://github.com/Owner/a{i}"))).collect();
+        let kept: HashMap<String, Stats> = (0..50).map(|i| (format!("a{i}"), Stats { stars: 1, downloads: 1 })).collect();
+        let (mut left, mut searches) = (60u64, 0);
+        let ask = |path: &str| {
+            if let Some(q) = path.strip_prefix("search/repositories?per_page=100&q=") {
+                searches += 1;
+                let items: Vec<_> = q.split('+').map(|r| serde_json::json!({"full_name": r.trim_start_matches("repo:"), "stargazers_count": 9})).collect();
+                return Ok((serde_json::json!({ "items": items }), Some(9)));
+            }
+            left -= 1;
+            if path.contains("/a55/") {
+                return Err("HTTP 404".into());
+            }
+            Ok((serde_json::json!([{"assets": [{"name": "a.zip", "download_count": 5}]}]), Some(left)))
+        };
+        let (all, any) = super::gather_stats(&wanted, kept, ask);
+        assert!(any);
+        assert_eq!((left, searches), (super::QUESTIONS_LEFT_ALONE, 2));
+        assert_eq!(all["a59"], Stats { stars: 9, downloads: 5 }, "an add-on with no number yet comes first");
+        assert_eq!(all["a0"], Stats { stars: 9, downloads: 5 });
+        assert_eq!(all["a49"], Stats { stars: 9, downloads: 1 }, "not reached: new stars, the downloads it had");
+        assert!(!all.contains_key("a55"), "a repository without an answer shows no number, and the others go on");
+    }
+
+    #[test]
+    fn a_refusal_ends_the_questions_and_keeps_the_numbers() {
+        use super::Stats;
+        let wanted = [("a".to_string(), "https://github.com/o/a".to_string()), ("b".to_string(), "https://github.com/o/b".to_string())];
+        let kept = std::collections::HashMap::from([("a".to_string(), Stats { stars: 3, downloads: 4 })]);
+        let mut asked = 0;
+        let (all, any) = super::gather_stats(&wanted, kept.clone(), |_| {
+            asked += 1;
+            Err("HTTP 403".into())
+        });
+        assert_eq!((all, any, asked), (kept, false, 2), "the search and one list");
     }
 
     #[test]
@@ -1764,6 +1918,29 @@ mod tests {
         let sha = download_within(std::time::Duration::from_millis(700), &url, &to, body.len() as u64, &|_| {}, &|| false).unwrap();
         assert_eq!(sha, sha_of(&body));
         assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 3);
+        let _ = std::fs::remove_file(&to);
+    }
+
+    /// Discord, 2026-12-30: an update stood at 0 % and its Cancel button did nothing. The server takes the request and never answers.
+    #[test]
+    fn a_download_that_gets_no_answer_can_be_cancelled() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/addon.zip", listener.local_addr().unwrap());
+        // (the connection is kept, unanswered, until the test is over)
+        let (over, wait) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let stream = listener.accept();
+            let _ = wait.recv();
+            drop(stream);
+        });
+        let to = scratch_file("no-answer.zip");
+        let begun = std::time::Instant::now();
+        let cancelled = || begun.elapsed() > std::time::Duration::from_millis(300);
+        let res = download(&url, &to, 50_000, &|_| {}, &cancelled);
+        assert_eq!(res, Err(CANCELLED.to_string()));
+        assert!(begun.elapsed() < std::time::Duration::from_secs(5), "it took {:?}", begun.elapsed());
+        drop(over);
+        server.join().unwrap();
         let _ = std::fs::remove_file(&to);
     }
 

@@ -48,6 +48,19 @@ pub enum Preview {
     Image(Option<(u32, u32)>),
 }
 
+/// An entry's symbol and its words.
+pub fn label(shown: &Preview) -> (rf_ui::IconName, String) {
+    use rf_ui::IconName as L;
+    use crate::t;
+    match shown {
+        Preview::Text(s) => (L::FileText, s.clone()),
+        Preview::File(n) => (L::File, n.clone()),
+        Preview::Files(n, first) => (L::Files, format!("{} · {first}", t!("{n} dosya").replace("{n}", &n.to_string()))),
+        Preview::Image(Some((w, h))) => (L::Image, t!("Resim {w} x {h}").replace("{w}", &w.to_string()).replace("{h}", &h.to_string())),
+        Preview::Image(None) => (L::Image, t!("Resim").to_owned()),
+    }
+}
+
 /// The row's content for an entry: the first non-empty line of a text with its blanks folded (at most 120 characters), a file's name
 /// or how many files and the first one's name, a picture's size.
 pub fn preview(kept: &Kept) -> Preview {
@@ -110,6 +123,8 @@ pub struct Row {
     pub id: u64,
     pub pinned: bool,
     pub shown: Preview,
+    /// When it was copied (ms since 1970).
+    pub at_ms: u64,
     /// A picture's small copy for its row (the user, 2026-12-23: the list said only "Image 1920 x 1080"), or the picture of the
     /// first copied file, which comes after the rows (see [`file_pictures`]).
     pub thumb: Option<Arc<gpui::RenderImage>>,
@@ -363,7 +378,7 @@ pub fn snapshot(cx: &App) -> Option<gpui::Task<Vec<Row>>> {
                 if let Kept::Image { png_or_dib, is_png } = &e.kept && !known.contains_key(&e.id) {
                     new.push((e.id, png_or_dib.clone(), *is_png));
                 }
-                Row { id: e.id, pinned: e.pinned, shown: preview(&e.kept), thumb: None }
+                Row { id: e.id, pinned: e.pinned, shown: preview(&e.kept), at_ms: e.at_ms, thumb: None }
             }).collect()
         };
         let made: Vec<(u64, Arc<gpui::RenderImage>)> = new.into_iter().filter_map(|(id, bytes, png)| thumbnail(&bytes, png).map(|t| (id, t))).collect();
@@ -394,6 +409,16 @@ pub fn edit(edit: Edit, cx: &App) {
             pins.save(&store);
         }
     }).detach();
+}
+
+/// Puts an entry on the clipboard again and pastes it nowhere (the Dock's strip, `dock/clip_strip.rs`). Whether it is there now.
+pub fn copy_entry(id: u64, cx: &App) -> Option<gpui::Task<bool>> {
+    let r = cx.try_global::<Recording>()?;
+    let (store, listener) = (r.store.clone(), r.listener.clone());
+    Some(cx.background_executor().spawn(async move {
+        let Some(entry) = store.lock().get(id).cloned() else { return false };
+        paste::copy(&entry.kept, &listener)
+    }))
 }
 
 pub fn paste_entry(id: u64, target: isize, cx: &App) -> Option<gpui::Task<PasteResult>> {

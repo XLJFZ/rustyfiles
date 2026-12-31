@@ -1,6 +1,6 @@
 //! What Windows' taskbar shows when you right-click an app's button, for the dock and the Start panel to show too: the app's Tasks, the
-//! categories it wrote itself, the items pinned to it, and its Recent or Frequent items. READ-ONLY: Windows' stores are never written
-//! (no pin, no removal, no clearing; see `docs/jumplists.md`).
+//! categories it wrote itself, the items pinned to it, and its Recent or Frequent items. Reading never writes; the one thing changed on
+//! request is a pin ([`pin`]), through Windows' own object (no removal, no clearing; see `docs/jumplists.md`).
 //!
 //! ```text
 //! read(&AppKey, limit) -> JumpList          one worker thread; empty on any failure; never waits longer than BUDGET for the shell
@@ -28,6 +28,7 @@ pub mod appid;
 pub mod custom;
 pub mod destlist;
 pub mod lnk;
+pub mod pin;
 
 #[cfg(test)]
 mod fixture;
@@ -360,6 +361,18 @@ pub fn read_detailed(be: &dyn Backend, app: &AppKey, limit: usize, budget: Durat
     };
     let fact = |i: usize| facts.get(i).cloned().flatten();
 
+    // pins
+    for (k, e) in pinned_entries.iter().enumerate() {
+        let f = fact(n_custom + k).or_else(|| path_only(e));
+        if let Some(item) = f.and_then(|f| lnk::to_item(&f, Role::Document, disk)) {
+            list.pinned.push(item);
+        }
+    }
+    list.pinned = tidy(std::mem::take(&mut list.pinned), limit);
+    // (a pinned item stands under Pinned alone, as in the taskbar's list: not again under Recent or the app's own category)
+    let pinned_keys: HashSet<String> = list.pinned.iter().map(|i| pin_key(&i.target)).collect();
+    let not_pinned = |i: &JumpItem| !pinned_keys.contains(&pin_key(&i.target));
+
     // tasks and the app's own categories
     let mut seen_cat: Vec<(usize, Vec<JumpItem>)> = Vec::new();
     for (k, (ci, _)) in custom_blobs.iter().enumerate() {
@@ -370,7 +383,10 @@ pub fn read_detailed(be: &dyn Backend, app: &AppKey, limit: usize, budget: Durat
             None => seen_cat.push((*ci, vec![item])),
         }
     }
-    for (ci, items) in seen_cat {
+    for (ci, mut items) in seen_cat {
+        if matches!(cats[ci].kind, CategoryKind::Named(_)) {
+            items.retain(not_pinned);
+        }
         let items = tidy(items, limit);
         if items.is_empty() {
             continue;
@@ -381,15 +397,6 @@ pub fn read_detailed(be: &dyn Backend, app: &AppKey, limit: usize, budget: Durat
             _ => {}
         }
     }
-
-    // pins
-    for (k, e) in pinned_entries.iter().enumerate() {
-        let f = fact(n_custom + k).or_else(|| path_only(e));
-        if let Some(item) = f.and_then(|f| lnk::to_item(&f, Role::Document, disk)) {
-            list.pinned.push(item);
-        }
-    }
-    list.pinned = tidy(std::mem::take(&mut list.pinned), limit);
 
     // 5. Recent and Frequent from the shell
     let app_id = chosen.text.as_str();
@@ -425,10 +432,8 @@ pub fn read_detailed(be: &dyn Backend, app: &AppKey, limit: usize, budget: Durat
             }
         }
     }
-    // a pinned item is not also recent
-    let pinned_keys: HashSet<String> = list.pinned.iter().map(key_of).collect();
-    list.recent.retain(|i| !pinned_keys.contains(&key_of(i)));
-    list.frequent.retain(|i| !pinned_keys.contains(&key_of(i)));
+    list.recent.retain(not_pinned);
+    list.frequent.retain(not_pinned);
     list.recent = tidy(std::mem::take(&mut list.recent), limit);
     list.frequent = tidy(std::mem::take(&mut list.frequent), limit);
     (list, finish(rep, started))
@@ -448,6 +453,20 @@ fn key_of(i: &JumpItem) -> String {
     match &i.target {
         JumpTarget::File(p) => format!("f:{}", p.to_string_lossy().to_lowercase()),
         JumpTarget::Link { program, arguments, aumid, .. } => format!("l:{}|{}|{}", program.to_string_lossy().to_lowercase(), arguments, aumid.as_deref().unwrap_or("")),
+        JumpTarget::Separator => "sep".into(),
+    }
+}
+
+/// What makes a pinned entry and one of another part the same. The parts are read by different rules ([`Role`]): a document in an app's
+/// own category is a link to it there and a file under Pinned, so a link that only opens a document is that document. The id a link may
+/// carry does not tell two entries of one app's list apart.
+fn pin_key(t: &JumpTarget) -> String {
+    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+    match t {
+        JumpTarget::File(p) => format!("f:{}", lower(p)),
+        JumpTarget::Link { program, arguments, .. } if arguments.is_empty() && !program.as_os_str().is_empty() && !lnk::is_program(program) => format!("f:{}", lower(program)),
+        JumpTarget::Link { program, arguments, aumid, .. } if program.as_os_str().is_empty() => format!("a:{}|{arguments}", aumid.as_deref().unwrap_or("")),
+        JumpTarget::Link { program, arguments, .. } => format!("l:{}|{arguments}", lower(program)),
         JumpTarget::Separator => "sep".into(),
     }
 }

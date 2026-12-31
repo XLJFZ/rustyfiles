@@ -24,6 +24,7 @@ const PASSING_MS: i64 = 5000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Visit {
+    #[serde(serialize_with = "rf_core::tags::path_as_text")]
     pub path: PathBuf,
     /// When it was last visited (ms since the Unix epoch).
     pub last_ms: i64,
@@ -255,6 +256,34 @@ pub fn forget(folder: Option<&Path>) {
     std::thread::spawn(save);
 }
 
+/// Those of `visits` that were moved, renamed or deleted since. Reads the disk: on a worker. A folder is only gone when that is certain:
+/// one on the network is not asked for, and one on a drive that is not there now (a USB stick, a locked disk) may come back.
+pub fn gone(visits: &[Visit]) -> Vec<PathBuf> {
+    let missing = |p: &Path| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    // (Linux mounts a disk into a folder: there the folder's own parent has to be there)
+    let place = |p: &Path| if cfg!(target_os = "linux") { p.parent().map(Path::to_path_buf) } else { p.ancestors().last().map(Path::to_path_buf) };
+    visits
+        .iter()
+        .map(|v| &v.path)
+        .filter(|p| !rf_win::localized::is_network(p) && missing(p) && place(p).is_some_and(|r| r != **p && r.is_dir()))
+        .cloned()
+        .collect()
+}
+
+/// Takes the folders [`gone`] found out of the history.
+pub fn forget_gone(folders: &[PathBuf]) {
+    if folders.is_empty() {
+        return;
+    }
+    let keys: Vec<String> = folders.iter().map(|p| key(p)).collect();
+    let mut st = STORE.lock();
+    st.visits.retain(|v| !keys.contains(&key(&v.path)));
+    let now = now_ms();
+    st.forgotten.extend(keys.into_iter().map(|k| (k, now)));
+    drop(st);
+    std::thread::spawn(save);
+}
+
 /// The `n` folders visited last: no drive, none of `pins`, and none that was only on the way to one inside it.
 fn latest(visits: &[Visit], n: usize, pins: &[PathBuf]) -> Vec<PathBuf> {
     let pins: Vec<String> = pins.iter().map(|p| key(p)).collect();
@@ -346,6 +375,26 @@ mod tests {
         assert!(is_excluded(&small.join("a"), &out) && !is_excluded(big, &out));
         leave_out(&mut out, big);
         assert_eq!(out.len(), 2);
+    }
+
+    /// A folder moved to another place stayed in the list with its old path (Discord, 2026-12-30).
+    #[test]
+    fn a_moved_folder_is_gone_and_one_on_a_missing_drive_is_not() {
+        let root = std::env::temp_dir().join(format!("rf-history-gone-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("a").join("Configs")).unwrap();
+        let (old, new) = (root.join("a").join("Configs"), root.join("Configs"));
+        let mut v: Vec<Visit> = [&old, &new, &root].iter().map(|p| Visit { path: p.to_path_buf(), last_ms: 1, count: 1 }).collect();
+        assert_eq!(gone(&v), [new.clone()]);
+        std::fs::rename(&old, &new).unwrap();
+        assert_eq!(gone(&v), [old]);
+        #[cfg(windows)]
+        if let Some(free) = ('A'..='Z').rev().map(|c| PathBuf::from(format!(r"{c}:\"))).find(|d| !d.exists()) {
+            v = vec![visit(&free.join("Photos").to_string_lossy(), 1, 1), visit(&free.to_string_lossy(), 1, 1)];
+            assert!(gone(&v).is_empty(), "its drive is not there now");
+        }
+        v = vec![visit(r"\\no-such-server\share\x", 1, 1)];
+        assert!(gone(&v).is_empty(), "the network is not asked");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

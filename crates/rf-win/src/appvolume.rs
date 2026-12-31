@@ -132,7 +132,7 @@ pub fn owner_of(pid: u32, parent_of: &dyn Fn(u32) -> Option<u32>, created: &dyn 
 // ---------------------------------------------------------------- the system
 
 /// Every process and its parent, as the system lists them now.
-fn parents() -> HashMap<u32, u32> {
+pub(crate) fn parents() -> HashMap<u32, u32> {
     let mut out = HashMap::new();
     // SAFETY: the snapshot handle is used and closed here; `dwSize` is set as the API asks.
     unsafe {

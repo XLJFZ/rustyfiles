@@ -210,6 +210,10 @@ impl Core {
         bump(&self.shared.counters.other_messages_passed_on);
         match self.relay.relay(raw, method) {
             Relayed::Done(o) => reply_for(o),
+            // (shell mode: nobody else can say whether notifications are welcome)
+            Relayed::NoTarget if !self.cfg.log_only => {
+                self.appbar.get().and_then(|server| self.guarded(|| super::appbar_server::answer_other(server.as_ref(), raw.msg)).flatten()).unwrap_or(0)
+            }
             Relayed::NoTarget => 0,
         }
     }
@@ -869,6 +873,29 @@ mod tests {
         assert_eq!(r.core.on_copydata(DW_NOTIFY_ICON, &[1, 2, 3], raw()), 0);
         assert_eq!(r.core.on_other(raw(), Method::Send), 0);
         assert!(r.core.shared.counters.snapshot().no_target > 0);
+    }
+
+    #[test]
+    fn only_with_no_explorer_does_this_tray_say_whether_notifications_are_welcome() {
+        struct Quiet;
+        impl super::super::appbar_server::AppBarServer for Quiet {
+            fn band(&self) -> Option<(u32, crate::tray_wire::Rect)> {
+                None
+            }
+            fn write(&self, _: &crate::tray_wire::appbar::AppBarRequest, _: u32, _: crate::tray_wire::Rect) -> bool {
+                false
+            }
+            fn full_screen(&self) -> bool {
+                false
+            }
+        }
+        let ask = Raw { msg: 0x04EF, wparam: 0, lparam: 0 };
+        let r = rig(None, CoreConfig::default());
+        r.core.set_appbar_server(Box::new(Quiet));
+        assert_eq!(r.core.on_other(ask, Method::Send), 5);
+        r.relay.set_target(Some(300));
+        r.relay.set_outcome(Outcome::Delivered(3));
+        assert_eq!(r.core.on_other(ask, Method::Send), 3, "Explorer's own answer is passed back");
     }
 
     #[test]

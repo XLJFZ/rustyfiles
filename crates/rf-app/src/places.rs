@@ -327,6 +327,20 @@ pub struct Recent {
     pub size: Option<u64>,
     /// When the file was created, when Windows keeps that stamp (Home's Recent can filter by it).
     pub created_ms: Option<i64>,
+    /// Linux: an execute bit is set (issue 4512), read with the size from the same metadata.
+    pub executable: bool,
+}
+
+/// Whether a file's metadata has an execute bit (issue 4512); Windows has no such bit.
+#[cfg(target_os = "linux")]
+fn meta_executable(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    rf_win::security::is_executable(meta.permissions().mode())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn meta_executable(_meta: &std::fs::Metadata) -> bool {
+    false
 }
 
 /// Adds `path` to the sidebar's Drives section, or takes it out when it is there (issue 408).
@@ -485,6 +499,7 @@ fn arrived_file(e: &std::fs::DirEntry, meta: &std::fs::Metadata, since: i64) -> 
         is_dir: false,
         size: Some(meta.len()),
         created_ms: meta.created().ok().map(ms_of),
+        executable: meta_executable(meta),
     })
 }
 
@@ -509,6 +524,11 @@ mod arrived_tests {
         assert!(changed(&["a.pdf.crdownload", "a.pdf"], false), "it got its real name");
         assert!(changed(&["Telegram Desktop"], false), "a folder inside Downloads");
         assert!(changed(&[], true), "the names could not be told");
+    }
+
+    #[test]
+    fn a_file_that_is_still_coming_is_looked_for_less_and_less_often() {
+        assert_eq!([0, 1, 2, 4, 5, 90].map(|n| super::next_look(n).as_secs()), [3, 6, 12, 48, 60, 60]);
     }
 
     #[test]
@@ -665,6 +685,7 @@ fn arrivals() -> Vec<Recent> {
                 is_dir: meta.is_dir(),
                 size: (!meta.is_dir()).then(|| meta.len()),
                 created_ms: meta.created().ok().map(ms_of),
+                executable: meta_executable(&meta),
             })
         })
         .collect()
@@ -720,6 +741,17 @@ mod link_cache_tests {
     }
 }
 
+/// Whether the last reading met a new shortcut whose file is not there yet: a Save dialog notes the file before the program has written
+/// it (a download, an export), and nothing in the Recent folder changes when the file comes. [`Places::watch_recent`] looks again then.
+static RECENT_AWAITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How long after its shortcut a file is still looked for.
+const AWAITED_FOR: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// The pause before Home's list is read again for a file that is not there yet: 3 s, twice as long each time, a minute at most.
+fn next_look(tries: u32) -> std::time::Duration {
+    std::time::Duration::from_secs((3u64 << tries.min(5)).min(60))
+}
+
 /// Windows' own "recent items" (%APPDATA%\Microsoft\Windows\Recent\*.lnk), newest first.
 fn windows_recent(limit: usize, filter: &RecentFilter) -> Vec<Recent> {
     let Some(dir) = dirs::data_dir().map(|d| d.join("Microsoft").join("Windows").join("Recent")) else {
@@ -737,12 +769,16 @@ fn windows_recent(limit: usize, filter: &RecentFilter) -> Vec<Recent> {
     // (only the links of this reading stay: the folder's old ones are gone)
     cache.retain(|k, _| links.iter().any(|(_, l)| l == k));
     let mut out: Vec<Recent> = Vec::new();
+    let mut awaited = false;
     for (t, link) in links {
         let Some(target) = cached_target(&mut cache, &link, t, |l| rf_win::shortcut::resolve(l).ok().map(|i| i.target)) else { continue };
         if target.as_os_str().is_empty() || !recent_probe_allowed(&target) || out.iter().any(|r| r.target == target) {
             continue;
         }
-        let Ok(meta) = std::fs::metadata(&target) else { continue };
+        let Ok(meta) = std::fs::metadata(&target) else {
+            awaited |= t.elapsed().is_ok_and(|age| age < AWAITED_FOR);
+            continue;
+        };
         if filter.excludes(&target, meta.is_dir()) {
             continue;
         }
@@ -755,11 +791,13 @@ fn windows_recent(limit: usize, filter: &RecentFilter) -> Vec<Recent> {
             is_dir: meta.is_dir(),
             size: (!meta.is_dir()).then(|| meta.len()),
             created_ms: meta.created().ok().map(ms_of),
+            executable: meta_executable(&meta),
         });
         if out.len() >= limit {
             break;
         }
     }
+    RECENT_AWAITED.store(awaited, std::sync::atomic::Ordering::Relaxed);
     out
 }
 
@@ -783,6 +821,7 @@ fn desktop_recent(limit: usize, filter: &RecentFilter) -> Vec<Recent> {
             is_dir: meta.is_dir(),
             size: (!meta.is_dir()).then(|| meta.len()),
             created_ms: meta.created().ok().map(ms_of),
+            executable: meta_executable(&meta),
         });
         if out.len() >= limit {
             break;
@@ -796,7 +835,7 @@ fn same_recent(a: &[Recent], b: &[Recent]) -> bool {
     a.len() == b.len()
         && a.iter()
             .zip(b)
-            .all(|(x, y)| x.target == y.target && x.used_ms == y.used_ms && x.is_dir == y.is_dir && x.size == y.size && x.created_ms == y.created_ms)
+            .all(|(x, y)| x.target == y.target && x.used_ms == y.used_ms && x.is_dir == y.is_dir && x.size == y.size && x.created_ms == y.created_ms && x.executable == y.executable)
 }
 
 /// Whether two paths name the same folder, whatever the letters' case and a trailing separator. Pure.
@@ -1259,7 +1298,21 @@ impl Places {
         }
         self._recent_task = Some(cx.spawn(async move |this, cx| {
             use futures::StreamExt;
-            while rx.next().await.is_some() {
+            let mut tries = 0u32;
+            loop {
+                if RECENT_AWAITED.load(std::sync::atomic::Ordering::Relaxed) {
+                    let pause = cx.background_executor().timer(next_look(tries));
+                    match futures::future::select(rx.next(), std::pin::pin!(pause)).await {
+                        futures::future::Either::Left((None, _)) => break,
+                        futures::future::Either::Left(_) => tries = 0,
+                        futures::future::Either::Right(_) => tries += 1,
+                    }
+                } else {
+                    tries = 0;
+                    if rx.next().await.is_none() {
+                        break;
+                    }
+                }
                 // (several changes that came during the last reading are one more reading, not one each)
                 while rx.try_recv().is_ok() {}
                 let began = std::time::Instant::now();
@@ -2037,7 +2090,7 @@ mod recent_merge_tests {
     use std::path::PathBuf;
 
     fn r(p: &str, at: i64) -> Recent {
-        Recent { name: p.into(), target: PathBuf::from(p), used_ms: at, is_dir: false, size: None, created_ms: None }
+        Recent { name: p.into(), target: PathBuf::from(p), used_ms: at, is_dir: false, size: None, created_ms: None, executable: false }
     }
 
     #[test]
@@ -2562,7 +2615,7 @@ mod drive_name_tests {
     #[test]
     fn deleted_files_and_children_of_deleted_folders_leave_recent_items() {
         use std::path::PathBuf;
-        let rec = |p: &str| super::Recent { name: p.into(), target: PathBuf::from(p), is_dir: false, used_ms: 0, size: None, created_ms: None };
+        let rec = |p: &str| super::Recent { name: p.into(), target: PathBuf::from(p), is_dir: false, used_ms: 0, size: None, created_ms: None, executable: false };
         let mut recent = vec![
             rec(r"C:\Work\a.txt"),
             rec(r"C:\Work\Folder\inside.pdf"),

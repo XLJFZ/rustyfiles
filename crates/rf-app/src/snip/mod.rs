@@ -428,6 +428,7 @@ fn begin(captured: Captured, cx: &mut App) {
     let started = Instant::now();
     let fg0 = rf_win::snip::place::foreground();
     let fg0_ours = fg0 != 0 && rf_win::snip::place::is_ours(fg0);
+    let mut popup = !fg0_ours && fg0 != 0 && rf_win::snip::place::is_our_popup(fg0);
     let mut guard = plan::SessionWatch::new_with_ours(fg0, fg0_ours, rf_win::snip::place::screen_signature());
     let esc = cx.spawn(async move |cx| {
         let mut watch = plan::EscWatch::default();
@@ -446,7 +447,10 @@ fn begin(captured: Captured, cx: &mut App) {
                 let fg = rf_win::snip::place::foreground();
                 let ours = fg != 0 && rf_win::snip::place::is_ours(fg);
                 let dragging = cx.try_global::<Session>().is_some_and(|s| s.state.read(cx).model.dragging());
-                if let Some(why) = guard.check_drag(started.elapsed().as_millis() as u64, fg, ours, dragging, rf_win::snip::place::screen_signature()) {
+                if fg != 0 && !ours && fg != guard.foreground() {
+                    popup = rf_win::snip::place::is_our_popup(fg);
+                }
+                if let Some(why) = guard.check_drag(started.elapsed().as_millis() as u64, fg, ours, popup, dragging, rf_win::snip::place::screen_signature()) {
                     log::info!("snip: ended by the watch: {why:?}");
                     cancel(cx);
                     return false;

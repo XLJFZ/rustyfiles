@@ -614,8 +614,8 @@ pub fn skipped_lines(skipped: &[rf_win::organize::Skip]) -> Vec<String> {
 
 // ---------------------------------------------------------------- undo and redo of a run
 
-/// Tokens of the runs that are undone right now (and not redone since): a second undo of the same
-/// run, from the row after Ctrl+Z or the other way round, must not run.
+/// The row keeps the original paths. Once undone, only a fresh record from Redo can be used,
+/// even after that record falls off the keyboard history.
 static UNDONE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 fn was_undone(token: u64) -> bool {
@@ -637,17 +637,17 @@ fn mark_undone(token: u64) -> bool {
 
 /// The "Geri al" button of a finished run's Status Center row. The row's words change only when
 /// the undo has really finished, and say so if it did not.
-fn undo_from_row(rec: Record, id: u64, title: String, cx: &mut App) {
-    if was_undone(rec.token) {
+fn undo_from_row(mut rec: Record, id: u64, title: String, cx: &mut App) {
+    let Some(replay) = crate::undo::OrganizerReplay::row(&mut rec) else { return };
+    if !replay.tracked && was_undone(rec.token) {
         crate::status_center::set_result(cx, id, Some(format!("{title} ({})", t!("zaten geri alınmıştı"))), None);
         return;
     }
     // (the button goes away at once: a second click cannot start a second undo)
     crate::status_center::set_result(cx, id, Some(format!("{title} ({})", t!("geri alınıyor…"))), None);
-    // a run the user started is on the Ctrl+Z stack too: it comes off there, so Ctrl+Z does not undo it again
-    let _ = crate::undo::forget_organized(rec.token);
     undo_run(
         rec,
+        replay,
         Some(Box::new(move |ok, cx| {
             let word = if ok { t!("geri alındı") } else { t!("geri alınamadı: ayrıntı Durum Merkezi'nde") };
             crate::status_center::set_result(cx, id, Some(format!("{title} ({word})")), None);
@@ -656,27 +656,31 @@ fn undo_from_row(rec: Record, id: u64, title: String, cx: &mut App) {
     );
 }
 
-/// Undo of a run: the moved files go back, the folders it made go away, the recycled files are
-/// restored from the Recycle Bin (the shell does that; a file that is no longer in the bin is
-/// reported).
-pub fn undo_run(rec: Record, on_done: Option<crate::status_center::OnDone>, cx: &mut App) {
-    if !mark_undone(rec.token) {
+/// Only files we put back ourselves can be recycled again. The shell may skip a conflict or restore under a different name.
+pub(crate) fn undo_run(rec: Record, mut replay: crate::undo::OrganizerReplay, on_done: Option<crate::status_center::OnDone>, cx: &mut App) {
+    if !mark_undone(rec.token) && !replay.tracked {
         return;
     }
-    crate::status_center::start_with(cx, t!("Geri alınıyor: dosya düzenleme").to_string(), move |_| {
+    crate::status_center::start_with(cx, t!("Geri alınıyor: dosya düzenleme").to_string(), move |tracker| {
         let u = rf_win::organize::undo_moves(&rec);
+        replay.done = u.done;
         let mut problems = u.failed.len();
         for f in &u.failed {
             log::warn!("organizer undo: {}: {}", f.path.display(), f.message);
         }
-        if !rec.recycled.is_empty() {
-            let wanted: Vec<String> = rec.recycled.iter().map(|(_, bin)| bin.to_string_lossy().into_owned()).collect();
+        let cancel = || tracker.cancel.load(std::sync::atomic::Ordering::Relaxed);
+        let restored = rf_win::recycle::restore_moved(&rec.recycled, &cancel);
+        replay.restored(restored.done);
+        problems += restored.gone;
+        if cancel() {
+            return Ok(false);
+        }
+        if !restored.taken.is_empty() {
+            let wanted: Vec<String> = restored.taken.iter().map(|(_, bin)| bin.to_string_lossy().into_owned()).collect();
             // (the items are found from the paths themselves; listing the whole bin asked the file system for every item, issue 2113)
             let items = rf_win::recycle::items_by_keys(&wanted)?;
-            if items.is_empty() {
-                problems += rec.recycled.len();
-            } else {
-                problems += rec.recycled.len().saturating_sub(items.len());
+            problems += wanted.len().saturating_sub(items.len());
+            if !items.is_empty() {
                 rf_win::recycle::restore(&items)?;
             }
         }
@@ -687,15 +691,21 @@ pub fn undo_run(rec: Record, on_done: Option<crate::status_center::OnDone>, cx: 
 
 /// Redo of a run (after an undo): the same moves, the same files to the Recycle Bin.
 pub fn redo_run(rec: Record, cx: &mut App) {
-    UNDONE.lock().unwrap().retain(|t| *t != rec.token);
+    let mut replay = crate::undo::OrganizerReplay::keyboard();
     crate::status_center::start(cx, t!("Yineleniyor: dosya düzenleme").to_string(), move |tracker| {
         let r = rf_win::organize::redo_moves(&rec);
+        replay.done = r.done;
         let mut problems = r.failed.len();
-        let present: Vec<PathBuf> = rec.recycled.iter().map(|(orig, _)| orig.clone()).filter(|p| rf_win::organize::exists(p)).collect();
+        let mut present: Vec<PathBuf> = rec.recycled.iter().map(|(orig, _)| orig.clone()).filter(|p| rf_win::organize::exists(p)).collect();
         problems += rec.recycled.len() - present.len();
-        if !present.is_empty() {
-            // (`false`: to the Recycle Bin)
-            rf_win::fileops::delete_tracked(&present, false, tracker)?;
+        let others = replay.leave_others(&mut present);
+        let result = if present.is_empty() { Ok(true) } else { rf_win::fileops::delete_tracked(&present, false, tracker.clone()) };
+        replay.done.recycled = tracker.results.lock().unwrap().clone();
+        if !result? {
+            return Ok(false);
+        }
+        if let Some(why) = others {
+            anyhow::bail!(why);
         }
         anyhow::ensure!(problems == 0, "{}", plural(problems, t!("1 dosya taşınamadı"), t!("{n} dosya taşınamadı")));
         Ok(true)

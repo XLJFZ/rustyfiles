@@ -279,8 +279,7 @@ pub fn folder_strip<'a>(p: &Palette, panes: impl Iterator<Item = &'a Entity<Fold
 
 /// A text button of a notice strip.
 fn notice_button(id: &'static str, label: &'static str, accent: bool, p: Palette) -> Stateful<Div> {
-    div()
-        .id(id)
+    rf_ui::a11y::button(div().id(id), label)
         .px_2()
         .py_0p5()
         .flex_shrink_0()

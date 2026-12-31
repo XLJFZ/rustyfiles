@@ -426,11 +426,15 @@ pub fn read_refresh(plan: RefreshPlan, cancel: &AtomicBool) -> Refresh {
 /// read to plan, the folders are listed with no lock held, and the result applied in one short
 /// write.
 pub fn refresh_locked(lock: &parking_lot::RwLock<Option<Index>>, dirs: &[PathBuf], cancel: &AtomicBool) {
-    let Some(plan) = lock.read().as_ref().map(|ix| ix.plan_refresh(dirs)) else { return };
+    let Some((root, plan)) = lock.read().as_ref().map(|ix| (ix.root.clone(), ix.plan_refresh(dirs))) else { return };
     if plan.dirs.is_empty() {
         return;
     }
     let r = read_refresh(plan, cancel);
+    // (the drive went away: its folders read as empty, which is not what is in them)
+    if !root.exists() {
+        return;
+    }
     if let Some(ix) = lock.write().as_mut() {
         ix.apply_refresh(r);
     }
@@ -453,6 +457,10 @@ pub fn catch_up_locked(lock: &parking_lot::RwLock<Option<Index>>, cancel: &Atomi
     let r = read_refresh(plan, cancel);
     if cancel.load(Ordering::Relaxed) {
         return Ok(count);
+    }
+    // the drive went away while its folders were listed: they read as empty, and the same records are read again when it is back
+    if count > 0 && !root.exists() {
+        return Err(crate::usn::Gap::Unreadable);
     }
     let mut g = lock.write();
     let ix = g.as_mut().ok_or(crate::usn::Gap::Lost)?;

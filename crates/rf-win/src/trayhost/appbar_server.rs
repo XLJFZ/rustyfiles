@@ -39,13 +39,32 @@ pub fn state_of(band: Option<(u32, Rect)>) -> isize {
     ABS_ALWAYSONTOP | if band.is_none() { ABS_AUTOHIDE } else { 0 }
 }
 
-/// The two things only the window code can do (it talks to Windows; this module does not, see `scans` in mod.rs).
+/// The question behind `SHQueryUserNotificationState`, "may a program show a notification now?": shell32 sends this message to the
+/// taskbar and gives its answer back as the state.
+///
+/// WHY (Discord, 2026-12-30: "notification banners don't pop up, for Discord only, only as the shell"): with no Explorer to pass it
+/// to, the answer was 0, which is no state at all. Discord shows its notifications only when the state is
+/// [`QUNS_ACCEPTS_NOTIFICATIONS`] or the one of a full-screen Store app, so it never posted one.
+const NOTIFICATION_STATE: u32 = 0x04EF;
+/// A full-screen program is in front: notifications wait.
+const QUNS_BUSY: isize = 2;
+const QUNS_ACCEPTS_NOTIFICATIONS: isize = 5;
+
+/// The answer to a message other than an `SHAppBarMessage` request with no Explorer to pass it to, or `None` for one this tray does
+/// not answer.
+pub fn answer_other(server: &dyn AppBarServer, msg: u32) -> Option<isize> {
+    (msg == NOTIFICATION_STATE).then(|| if server.full_screen() { QUNS_BUSY } else { QUNS_ACCEPTS_NOTIFICATIONS })
+}
+
+/// The three things only the window code can do (it talks to Windows; this module does not, see `scans` in mod.rs).
 pub trait AppBarServer {
     /// The primary monitor's band ([`band_of`] of its monitor and work area).
     fn band(&self) -> Option<(u32, Rect)>;
     /// Writes the edge and the rectangle into the request's shared `APPBARDATA` (shell32 made it in this process: see
     /// `tray_wire::appbar`). `false`: it could not be opened.
     fn write(&self, req: &AppBarRequest, edge: u32, rect: Rect) -> bool;
+    /// Whether the window in front is a full-screen program.
+    fn full_screen(&self) -> bool;
 }
 
 /// The answer to an `SHAppBarMessage` request with no Explorer to pass it to, or `None` for one this tray does not answer.
@@ -80,7 +99,8 @@ mod tests {
         assert_eq!(band_of(m, w), Some((ABE_BOTTOM, Rect { left: -1920, top: 1040, right: 0, bottom: 1080 })));
     }
 
-    struct Fake(Option<(u32, Rect)>, std::cell::Cell<Option<(u32, Rect)>>);
+    #[derive(Default)]
+    struct Fake(Option<(u32, Rect)>, std::cell::Cell<Option<(u32, Rect)>>, bool);
     impl AppBarServer for Fake {
         fn band(&self) -> Option<(u32, Rect)> {
             self.0
@@ -88,6 +108,9 @@ mod tests {
         fn write(&self, _: &AppBarRequest, edge: u32, rect: Rect) -> bool {
             self.1.set(Some((edge, rect)));
             true
+        }
+        fn full_screen(&self) -> bool {
+            self.2
         }
     }
 
@@ -100,14 +123,22 @@ mod tests {
     #[test]
     fn the_taskbar_position_and_state_are_answered_from_the_band() {
         let band = Some((ABE_BOTTOM, Rect { left: 0, top: 1032, right: 1920, bottom: 1080 }));
-        let s = Fake(band, Default::default());
+        let s = Fake(band, Default::default(), false);
         assert_eq!(answer(&s, &request(AbMessage::GetTaskbarPos)), Some(1));
         assert_eq!(s.1.get(), band, "the band is written into the shared block");
         assert_eq!(answer(&s, &request(AbMessage::GetState)), Some(ABS_ALWAYSONTOP));
         assert_eq!(answer(&s, &request(AbMessage::New)), None, "a registration is not ours to answer");
-        let none = Fake(None, Default::default());
+        let none = Fake::default();
         assert_eq!(answer(&none, &request(AbMessage::GetTaskbarPos)), None, "no band: nothing to tell");
         assert_eq!(answer(&none, &request(AbMessage::GetState)), Some(ABS_ALWAYSONTOP | ABS_AUTOHIDE));
+    }
+
+    /// Discord asks this before every notification and takes only 5 and 7 for a yes; the answer was 0.
+    #[test]
+    fn notifications_are_welcome_unless_a_full_screen_program_is_in_front() {
+        assert_eq!(answer_other(&Fake::default(), 0x04EF), Some(5));
+        assert_eq!(answer_other(&Fake(None, Default::default(), true), 0x04EF), Some(2));
+        assert_eq!(answer_other(&Fake::default(), 0x04F0), None, "no other message is answered");
     }
 
     #[test]

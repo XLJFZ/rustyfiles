@@ -9,7 +9,7 @@ use windows::Win32::UI::Shell::{PickIconDlg, SHCNE_UPDATEITEM, SHCNF_PATHW, SHCh
 use windows::core::PCWSTR;
 
 use crate::localized::decode_with_codepage;
-use crate::wide::{from_wide, wide};
+use crate::wide::{from_wide, long_path, wide};
 
 const SECTION: &str = ".ShellClassInfo";
 const TAGS_SECTION: &str = "{F29F85E0-4FF9-1068-AB91-08002B27B3D9}";
@@ -109,12 +109,18 @@ fn tidy(lines: &mut Vec<String>) -> bool {
     lines.is_empty()
 }
 
-fn read_lines(ini: &Path) -> Vec<String> {
-    std::fs::read(ini).map(|b| decode(&b).lines().map(str::to_string).collect()).unwrap_or_default()
+/// The lines and whether desktop.ini exists. Only a missing file lets an edit start from scratch.
+fn read_lines(ini: &Path) -> std::io::Result<(Vec<String>, bool)> {
+    match std::fs::read(ini) {
+        Ok(b) => Ok((decode(&b).lines().map(str::to_string).collect(), true)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((Vec::new(), false)),
+        Err(e) => Err(e),
+    }
 }
 
 fn set_raw_attrs(path: &Path, attrs: u32) -> std::io::Result<()> {
-    let w = wide(path);
+    // (the `\\?\` form: past 260 characters a plain path is not found, and the folder's tags and icon could not be set)
+    let w = long_path(path);
     unsafe { SetFileAttributesW(PCWSTR(w.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(attrs)) }.map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
 }
 
@@ -132,7 +138,7 @@ pub struct FolderIcon {
 
 /// Reads the folder's icon metadata from `desktop.ini`.
 pub fn folder_icon_info(dir: &Path) -> Option<FolderIcon> {
-    let lines = read_lines(&dir.join("desktop.ini"));
+    let (lines, _) = read_lines(&dir.join("desktop.ini")).ok()?;
     if let Some(res) = get_key(&lines, SECTION, "IconResource").filter(|s| !s.is_empty()) {
         // "path,index"; the index may be negative (a resource id) and the path may itself hold commas
         let (file, index) = match res.rsplit_once(',') {
@@ -159,8 +165,7 @@ pub fn folder_icon(dir: &Path) -> Option<(String, i32)> {
 pub fn set_folder_icon(dir: &Path, icon: Option<(&str, i32)>) -> anyhow::Result<()> {
     let dir = &*crate::wide::exact(dir);
     let ini = dir.join("desktop.ini");
-    let mut lines = read_lines(&ini);
-    let existed = ini.exists();
+    let (mut lines, existed) = read_lines(&ini)?;
     match icon {
         Some((file, index)) => {
             remove_key(&mut lines, SECTION, "IconFile");
@@ -272,12 +277,7 @@ pub fn folder_tags(dir: &Path) -> Vec<String> {
 pub fn set_folder_tags(dir: &Path, tags: &[String]) -> anyhow::Result<()> {
     let dir = &*crate::wide::exact(dir);
     let ini = dir.join("desktop.ini");
-    // a file that is there but cannot be read is left alone: written from nothing it would lose the folder's icon and the rest
-    let (mut lines, existed) = match std::fs::read(&ini) {
-        Ok(b) => (decode(&b).lines().map(str::to_string).collect::<Vec<_>>(), true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), false),
-        Err(e) => return Err(e.into()),
-    };
+    let (mut lines, existed) = read_lines(&ini)?;
     let clean = normalize_folder_tags(tags);
     if !clean.is_empty() {
         set_key(&mut lines, TAGS_SECTION, "Prop5", &format!("31,{}", clean.join(";")));
@@ -477,6 +477,28 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    #[test]
+    fn changing_or_resetting_an_icon_leaves_an_unreadable_desktop_ini_alone() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_WRITE};
+
+        for (name, icon) in [("change-locked", Some(("new.ico", 1))), ("reset-locked", None)] {
+            let d = temp(name);
+            let ini = d.join("desktop.ini");
+            let original = format!("[{SECTION}]\r\nIconResource=old.ico,0\r\nInfoTip=Keep me\r\n[{TAGS_SECTION}]\r\nProp5=31,Work\r\n");
+            std::fs::write(&ini, &original).unwrap();
+            // Only reads are blocked. Starting from an empty file could still overwrite or delete it.
+            let held = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0).open(&ini).unwrap();
+            let result = set_folder_icon(&d, icon);
+            drop(held);
+            let after = std::fs::read(&ini);
+            std::fs::remove_dir_all(&d).unwrap();
+
+            assert!(result.is_err(), "{name}");
+            assert_eq!(after.unwrap(), original.as_bytes(), "{name}");
+        }
+    }
+
     /// Issue 6138: a desktop.ini in the PC's ANSI code page (here Chinese, 936), as programs write it without a mark.
     #[test]
     fn an_ansi_file_is_read_in_the_code_page_of_the_pc() {
@@ -558,5 +580,33 @@ mod tests {
         set_raw_attrs(&ini, ATTR_NORMAL).unwrap();
         set_raw_attrs(&d, 0x10).unwrap();
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Properties › Customize past 260 characters ended in "The system cannot find the path specified".
+    #[test]
+    fn tags_and_icon_are_set_on_a_folder_past_260_characters() {
+        let base = std::env::temp_dir().join(format!("rf-customize-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let d = base.join("a".repeat(120)).join("b".repeat(120));
+        std::fs::create_dir_all(&d).unwrap();
+        let ini = d.join("desktop.ini");
+
+        let tagged = set_folder_tags(&d, &["Work".into()]).map_err(|e| e.to_string());
+        let (tags, marked) = (folder_tags(&d), attrs_of(&ini).unwrap_or(0) & (ATTR_HIDDEN | ATTR_SYSTEM));
+        let iconed = set_folder_icon(&d, Some((r"C:\Windows\System32\shell32.dll", 15))).map_err(|e| e.to_string());
+        let icon = folder_icon(&d);
+        let read_only = attrs_of(&d).unwrap_or(0) & ATTR_READONLY;
+        let removed = set_folder_icon(&d, None).and_then(|()| set_folder_tags(&d, &[])).map_err(|e| e.to_string());
+        let left = ini.exists();
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert_eq!(tagged, Ok(()));
+        assert_eq!(tags, ["Work"]);
+        assert_eq!(marked, ATTR_HIDDEN | ATTR_SYSTEM);
+        assert_eq!(iconed, Ok(()));
+        assert_eq!(icon, Some((r"C:\Windows\System32\shell32.dll".into(), 15)));
+        assert_eq!(read_only, ATTR_READONLY);
+        assert_eq!(removed, Ok(()));
+        assert!(!left);
     }
 }

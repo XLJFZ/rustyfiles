@@ -114,9 +114,9 @@ struct Shared<'a> {
 /// an archive was "not found in the archive" (issue 5153). The content is always looked up among the members by that name, never on
 /// the disk: a crafted archive cannot copy a file of this PC.
 #[derive(Default)]
-struct Copies {
+pub(crate) struct Copies {
     /// A copy's place in the archive, and the place of the member with its content.
-    source: HashMap<usize, usize>,
+    pub(crate) source: HashMap<usize, usize>,
     /// The members with the content of a copy.
     sources: HashSet<usize>,
     /// A member that is not extracted itself while a copy of it is: the first such copy, written in its place.
@@ -124,7 +124,7 @@ struct Copies {
 }
 
 impl Copies {
-    fn of(entries: &[rarchive::Entry]) -> Copies {
+    pub(crate) fn of(entries: &[rarchive::Entry]) -> Copies {
         let mut source = HashMap::new();
         if !entries.iter().any(is_copy) {
             return Copies::default();

@@ -21,7 +21,7 @@ fn main() {
         }
     }
     // cut to its visible shape, as the helper does once a shape (the disc's 44 x 44 of the 64 x 64 bitmap)
-    let img = CursorImage { w, h, hot_x: 0, hot_y: 0, px }.cropped();
+    let img = CursorImage { w, h, px, ..Default::default() }.cropped();
     let (w, h) = (img.w, img.h);
     let (bw, bh) = (600usize, 300usize);
     let copies: Vec<Placed> = (0..MAX_COPIES)

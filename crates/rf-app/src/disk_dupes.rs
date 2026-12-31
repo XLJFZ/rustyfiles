@@ -125,6 +125,7 @@ impl DupesView {
                         v.note = Some(t!("Arama durduruldu.").to_string());
                     } else {
                         v.ticks = out.groups.iter().map(|g| spare_system(&g.files, keep_newest(&g.files))).collect();
+                        v.note = nothing_ticked(&v.ticks).then(|| nothing_ticked_note().to_string());
                         v.state = State::Done { folder, out };
                         v.rebuild_rows();
                     }
@@ -184,7 +185,7 @@ impl DupesView {
                 .iter()
                 .map(|g| spare_system(&g.files, if newest { keep_newest(&g.files) } else { keep_oldest(&g.files) }))
                 .collect();
-            self.note = None;
+            self.note = nothing_ticked(&self.ticks).then(|| nothing_ticked_note().to_string());
             cx.notify();
         }
     }
@@ -194,7 +195,7 @@ impl DupesView {
         if let State::Done { out, .. } = &self.state {
             for (g, t) in out.groups.iter().zip(self.ticks.iter_mut()) {
                 if let Some(k) = keep_in(&g.files, folder) {
-                    *t = spare_system(&g.files, k);
+                    *t = k;
                 }
             }
             self.note = None;
@@ -368,10 +369,19 @@ pub(crate) fn keep_oldest(files: &[Dup]) -> Vec<bool> {
     (0..files.len()).map(|i| i != keep).collect()
 }
 
-/// Ticks that keep every copy in `folder` (directly in it) and tick the others; `None` when the group has no copy there.
+/// Keep every copy directly in the chosen folder. A group with no copy there keeps its previous selection.
 pub(crate) fn keep_in(files: &[Dup], folder: &Path) -> Option<Vec<bool>> {
-    let inside: Vec<bool> = files.iter().map(|d| d.path.parent() == Some(folder)).collect();
-    inside.iter().any(|&i| i).then(|| inside.iter().map(|&i| !i).collect())
+    let outside: Vec<bool> = files.iter().map(|d| d.path.parent() != Some(folder)).collect();
+    if !outside.contains(&false) {
+        return None;
+    }
+    // A program may clear its cache (#3251). If that is all the folder holds, keep a personal copy too.
+    let ticks = if files.iter().zip(&outside).any(|(d, &away)| !away && !d.protected) {
+        outside
+    } else {
+        keep_newest(files)
+    };
+    Some(spare_system(files, ticks))
 }
 
 /// The ticks with every protected copy left unticked ([`Dup::protected`]: under Windows, Program Files, ProgramData or AppData, in the bin,
@@ -388,14 +398,24 @@ pub(crate) fn spare_system(files: &[Dup], mut ticks: Vec<bool>) -> Vec<bool> {
     ticks
 }
 
+/// Whether there are groups and the choice ticked nothing in any of them: all their copies are protected ([`spare_system`]), and
+/// "Keep the newest" looked as if it did nothing (issue 8148). Pure.
+fn nothing_ticked(ticks: &[Vec<bool>]) -> bool {
+    !ticks.is_empty() && !ticks.iter().flatten().any(|&t| t)
+}
+
+fn nothing_ticked_note() -> &'static str {
+    t!("Bu kopyalar Windows'un ve programların klasörlerinde (AppData da bunlardan), bu yüzden kendiliğinden işaretlenmez. İstediklerini kendin işaretleyebilirsin.")
+}
+
 /// Whether file `i` may be ticked: never the last unticked copy of a group (one copy always stays).
 pub(crate) fn may_tick(ticks: &[bool], i: usize) -> bool {
     ticks.iter().enumerate().any(|(j, &on)| j != i && !on)
 }
 
 fn btn(id: &'static str, p: &Palette, label: impl Into<SharedString>, primary: bool, enabled: bool) -> Stateful<Div> {
-    div()
-        .id(id)
+    let label: SharedString = label.into();
+    rf_ui::a11y::menu_button(div().id(id), label.clone(), enabled)
         .h(px(30.))
         .px_3()
         .flex()
@@ -407,7 +427,7 @@ fn btn(id: &'static str, p: &Palette, label: impl Into<SharedString>, primary: b
         .when(!primary, |d| d.bg(p.hover).border_1().border_color(p.border).text_color(p.text))
         .when(enabled, |d| d.cursor_pointer().tab_index(0).active(|s| s.opacity(0.8)).when(!primary, |d| d.hover(|s| s.bg(p.pressed))))
         .when(!enabled, |d| d.opacity(0.5))
-        .child(label.into())
+        .child(label)
 }
 
 impl Render for DupesView {
@@ -565,8 +585,7 @@ impl DupesView {
                             1 => Some(t!("+1 sabit bağlantı").to_string()),
                             n => Some(t!("+{n} sabit bağlantı").replace("{n}", &n.to_string())),
                         };
-                        h_flex()
-                            .id(("dup-file", i))
+                        rf_ui::a11y::checkbox(h_flex().id(("dup-file", i)), name.clone(), on)
                             .w_full()
                             .h(px(ROW_H))
                             .px_2()
@@ -659,6 +678,10 @@ mod tests {
         let all = vec![guarded(r"C:\Windows\a", 1), guarded(r"C:\ProgramData\a", 2)];
         assert_eq!(spare_system(&all, keep_newest(&all)), vec![false, false]);
         assert_eq!(spare_system(&all, keep_oldest(&all)), vec![false, false]);
+        // and the page says why (issue 8148); one ticked copy in any group is enough to say nothing
+        assert!(super::nothing_ticked(&[vec![false, false], vec![false, false, false]]));
+        assert!(!super::nothing_ticked(&[vec![false, false], vec![true, false]]));
+        assert!(!super::nothing_ticked(&[]));
         // a program's copy is no stand-in for the person's own: the program can clear it (a picture kept only in a chat program's cache)
         let mixed = vec![dup(r"C:\Users\me\a", 1), guarded(r"C:\Program Files\App\a", 2)];
         assert_eq!(spare_system(&mixed, keep_newest(&mixed)), vec![false, false]);
@@ -696,6 +719,18 @@ mod tests {
         // a folder with no copy changes nothing; one only below it is not in it
         assert_eq!(keep_in(&g, Path::new(r"C:\none")), None);
         assert_eq!(keep_in(&g, Path::new(r"C:\")), None);
+    }
+
+    #[test]
+    fn keeping_a_cache_folder_also_keeps_a_personal_copy() {
+        let cache = Path::new(r"C:\AppData\Cache");
+        let mut files = vec![guarded(r"C:\AppData\Cache\a", 9), dup(r"C:\Photos\a", 1)];
+        assert_eq!(keep_in(&files, cache), Some(vec![false, false]));
+        files.push(dup(r"D:\Photos\a", 2));
+        assert_eq!(keep_in(&files, cache), Some(vec![false, true, false]));
+        assert_eq!(keep_in(&files, Path::new(r"C:\Photos")), Some(vec![false, false, true]));
+        files[1].links.push(r"C:\Photos\b".into());
+        assert_eq!(keep_in(&files, cache), Some(vec![false, false, true]));
     }
 
     #[test]

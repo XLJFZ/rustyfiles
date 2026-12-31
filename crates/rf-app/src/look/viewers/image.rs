@@ -24,7 +24,7 @@ use crate::t;
 /// QuickLook'un resim görüntüleyicisinin tanıdığı uzantılar.
 pub const EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "jfif", "jpe", "png", "apng", "gif", "bmp", "dib", "ico", "cur", "webp", "avif", "heic", "heif", "hif", "tif", "tiff", "svg",
-    "svgz", "tga", "psd", "psb", "dds", "exr", "hdr", "jxl", "qoi", "pbm", "pgm", "ppm", "pnm", "wdp", "jxr", "arw", "cr2", "cr3", "crw", "dng",
+    "svgz", "svghmi", "tga", "psd", "psb", "dds", "exr", "hdr", "jxl", "qoi", "pbm", "pgm", "ppm", "pnm", "wdp", "jxr", "arw", "cr2", "cr3", "crw", "dng",
     "erf", "kdc", "mef", "mos", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "rwl", "sr2", "srf", "srw", "x3f",
 ];
 
@@ -498,6 +498,12 @@ impl ImageView {
                     _ => {}
                 }
                 crate::look::trace::mark(if preview.is_some() { "raw embedded preview" } else { "tam resim" });
+                // The full picture keeps the framing set on the thumbnail (#8512).
+                if self.thumb.is_some() {
+                    if let (Some(zoom), Some((width, _))) = (self.zoom, self.dims) {
+                        self.zoom = Some(zoom::keep_shown_width(zoom, width, d.width as f32));
+                    }
+                }
                 self.dims = Some((d.width as f32, d.height as f32));
                 self.shown_turned = d.turned;
                 self.exif = d.exif;

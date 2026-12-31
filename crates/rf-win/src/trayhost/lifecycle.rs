@@ -1,5 +1,6 @@
-//! The life of the tray window, in an order that cannot be got wrong: start makes the window and THEN asks programs to add their
-//! icons; stop destroys the window FIRST and THEN broadcasts, so that the programs that answer the broadcast find Explorer's window
+//! The life of the tray window, in an order that cannot be got wrong: start makes the window, the caller installs the lifecycle
+//! where the window procedure can reach it, and only then does it ask programs to add their icons; stop destroys the window FIRST
+//! and THEN broadcasts, so that the programs that answer the broadcast find Explorer's window
 //! first and every one of them is back with Explorer. `Drop` is a stop. A stop that finds nothing to stop does nothing, not even the
 //! broadcast.
 //!
@@ -72,6 +73,14 @@ pub fn should_mirror_prop(name: &str) -> bool {
     matches!(name, "TaskbandHWND" | "TaskbarMonitor" | "TaskbarVisible" | "IsAutoHideEnabled" | "LastAutoHideBarStuckMonitor") || name.starts_with("TaskbarDPI_")
 }
 
+/// Whether a window of this class crashes its program when `TaskbarCreated` is sent to it. Windows' own broadcast never reaches a
+/// message-only window, so such a window can hold a fault that only our direct send brings out. Logitech's Logi Plugin Service does: it
+/// lets .NET free the callback of its `Loupedeck...MessageOnlyWindow_<number>` windows, and the next message ends the process with
+/// "Unknown Hard Error" each time the Dock stops or starts, as in an update (issue 8034). They hold no tray icon.
+pub fn announcement_crashes(class: &str) -> bool {
+    class.starts_with("Loupedeck") && class.contains("MessageOnlyWindow")
+}
+
 /// Of the properties we copied onto our window (`ours`, names with their NUL), those Explorer's window no longer has: they are removed
 /// from ours, or a fact Explorer withdrew (`TaskbarVisible`) would stay on ours for good. When Explorer's list is EMPTY nothing is
 /// removed: no taskbar window has no properties, so an empty list means the enumeration failed, not that every fact went away.
@@ -95,16 +104,20 @@ pub struct Lifecycle<W: TrayWindow, B: Broadcast> {
     window: W,
     broadcast: B,
     started: bool,
+    announced: bool,
     ticks: u32,
     broadcast_on_start: bool,
 }
 
 impl<W: TrayWindow, B: Broadcast> Lifecycle<W, B> {
     pub fn new(window: W, broadcast: B, broadcast_on_start: bool) -> Lifecycle<W, B> {
-        Lifecycle { window, broadcast, started: false, ticks: 0, broadcast_on_start }
+        Lifecycle { window, broadcast, started: false, announced: false, ticks: 0, broadcast_on_start }
     }
 
-    /// Makes the window, then (unless configured off) asks every program to add its icons again. If the window cannot be made
+    /// Makes and mirrors the window, without asking programs to add their icons again. That is [`Self::announcer`], called by the
+    /// owner once this lifecycle is installed where the window procedure can reach it: a program answering the announcement can
+    /// send its delete at once, Explorer raises its own window while handling it, and the procedure must be able to put ours back
+    /// in front before the program's next request, its add, goes to Explorer instead (issue 7848). If the window cannot be made
     /// nothing is broadcast.
     pub fn start(&mut self, explorer_tray: Option<isize>) -> Result<(), String> {
         if self.started {
@@ -112,11 +125,23 @@ impl<W: TrayWindow, B: Broadcast> Lifecycle<W, B> {
         }
         self.window.create()?;
         self.started = true;
+        self.announced = false;
         self.window.mirror(explorer_tray);
-        if self.broadcast_on_start {
-            self.broadcast.taskbar_created();
-        }
         Ok(())
+    }
+
+    /// The start announcement to send, once, unless it is configured off or the window was never made. It is handed out rather
+    /// than sent here so the owner can broadcast with no borrow of the lifecycle held: the answers arrive reentrantly in the
+    /// window procedure, which needs that borrow to keep our window first (issue 7848).
+    pub fn announcer(&mut self) -> Option<B>
+    where
+        B: Clone,
+    {
+        if !self.started || self.announced || !self.broadcast_on_start {
+            return None;
+        }
+        self.announced = true;
+        Some(self.broadcast.clone())
     }
 
     /// Destroys the window first, then broadcasts. Safe to call twice and when `start` failed: then nothing happens at all.
@@ -127,6 +152,7 @@ impl<W: TrayWindow, B: Broadcast> Lifecycle<W, B> {
             return;
         }
         self.started = false;
+        self.announced = false;
         self.window.destroy();
         self.broadcast.taskbar_created();
     }
@@ -206,6 +232,17 @@ mod tests {
     }
 
     #[test]
+    fn only_logitechs_message_only_windows_miss_the_announcement() {
+        // the class names on a PC with Logi Plugin Service 6.5.0
+        assert!(announcement_crashes("LoupedeckDeviceManagementNotificationsMessageOnlyWindow_925066778"));
+        assert!(announcement_crashes("LoupedeckNativeSystemEventsNotificationsMessageOnlyWindow_165453551"));
+        // NVIDIA's icon is on a message-only window and needs it (issue 768)
+        for class in ["NotificationIconWindowClass", "WindowsForms10.Window.8.app.0.29def35_r3_ad1", "OleMainThreadWndClass", ""] {
+            assert!(!announcement_crashes(class), "{class}");
+        }
+    }
+
+    #[test]
     fn only_facts_about_the_taskbar_are_copied() {
         // the property names Explorer's window has on the research machine
         let all = [
@@ -246,12 +283,18 @@ mod tests {
     }
 
     #[test]
-    fn start_makes_the_window_then_asks_for_the_icons() {
+    fn start_makes_the_window_and_announce_asks_for_the_icons() {
         let log = new_log();
         let (mut l, _w) = make(&log, true);
+        assert!(l.announcer().is_none(), "nothing to announce before the window exists");
         l.start(Some(5)).unwrap();
-        assert_eq!(*log.lock(), vec!["window created", "window mirrored Some(5)", "broadcast TaskbarCreated"]);
+        assert_eq!(*log.lock(), vec!["window created", "window mirrored Some(5)"], "start alone asks nobody");
         assert!(l.is_started());
+        // the owner installs the lifecycle first, then sends what this hands out, holding no borrow of it
+        let mut announcer = l.announcer().expect("the start announcement");
+        announcer.taskbar_created();
+        assert_eq!(*log.lock(), vec!["window created", "window mirrored Some(5)", "broadcast TaskbarCreated"]);
+        assert!(l.announcer().is_none(), "announced once");
     }
 
     #[test]
@@ -287,6 +330,7 @@ mod tests {
         w.fail_create();
         assert!(l.start(None).is_err());
         assert!(!l.is_started());
+        assert!(l.announcer().is_none());
         l.stop();
         drop(l);
         assert!(log.lock().is_empty(), "no window, no broadcast: {:?}", log.lock());
@@ -297,6 +341,7 @@ mod tests {
         let log = new_log();
         let (mut l, _w) = make(&log, false);
         l.start(None).unwrap();
+        assert!(l.announcer().is_none());
         assert!(!log.lock().iter().any(|e| e.starts_with("broadcast")));
         l.stop();
         assert!(log.lock().iter().any(|e| e.starts_with("broadcast")));
@@ -309,6 +354,9 @@ mod tests {
         l.start(None).unwrap();
         l.start(None).unwrap();
         assert_eq!(log.lock().iter().filter(|e| e.as_str() == "window created").count(), 1);
+        let mut announcer = l.announcer().expect("the start announcement");
+        announcer.taskbar_created();
+        assert!(l.announcer().is_none());
         assert_eq!(log.lock().iter().filter(|e| e.starts_with("broadcast")).count(), 1);
     }
 

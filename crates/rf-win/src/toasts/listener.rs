@@ -316,6 +316,10 @@ fn read(listener: Option<&UserNotificationListener>) -> Option<Snapshot> {
     if !access.may_read() {
         return Some(Snapshot::empty(access));
     }
+    if let Some(toasts) = super::store::read() {
+        return Some(Snapshot { access, toasts, remove_refused: false });
+    }
+    log::debug!("notifications: Windows' database could not be read; asking Windows for the list");
     let list = l.GetNotificationsAsync(NotificationKinds::Toast).ok().and_then(|op| op.join().ok())?;
     let n = list.Size().unwrap_or(0);
     let items: Vec<UserNotification> = (0..n).filter_map(|i| list.GetAt(i).ok()).collect();
@@ -431,6 +435,9 @@ pub fn count_now() -> Option<(Access, usize)> {
     let access = access_of(raw_access(&l));
     if !access.may_read() {
         return Some((access, 0));
+    }
+    if let Some(count) = super::store::count() {
+        return Some((access, count));
     }
     let list = l.GetNotificationsAsync(NotificationKinds::Toast).ok()?.join().ok()?;
     let n = list.Size().ok()?;

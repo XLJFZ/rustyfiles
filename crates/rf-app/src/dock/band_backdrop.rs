@@ -141,6 +141,7 @@ struct BackdropHost {
     anim_alive: bool,
     anim_task: Option<Task<()>>,
     _right_clicks: Task<()>,
+    _double_clicks: Task<()>,
     _slow: Task<()>,
 }
 
@@ -354,6 +355,15 @@ fn start_running(cx: &mut App) {
             cx.update(|cx| host::open_backdrop_menu(MonId(mon), x, y, cx));
         }
     });
+    let (dc_tx, mut dc_rx) = futures::channel::mpsc::unbounded::<u32>();
+    band_backdrop::on_double_click(move |mon| {
+        let _ = dc_tx.unbounded_send(mon);
+    });
+    let double_clicks = cx.spawn(async move |cx| {
+        while let Some(_mon) = dc_rx.next().await {
+            cx.update(|_| crate::shell::keylayer::toggle_show_desktop());
+        }
+    });
     let slow = cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(WATCH_EVERY).await;
@@ -367,6 +377,7 @@ fn start_running(cx: &mut App) {
         anim_alive: false,
         anim_task: None,
         _right_clicks: right_clicks,
+        _double_clicks: double_clicks,
         _slow: slow,
     });
     refresh(cx);
@@ -376,6 +387,7 @@ fn stop_live(cx: &mut App) {
     ON.store(false, Ordering::Relaxed);
     VSYNC_ON.store(false, Ordering::Release);
     band_backdrop::clear_right_click();
+    band_backdrop::clear_double_click();
     host::sync_island_effects(&[], cx);
     host::sync_merged_islands(&[], cx);
     if cx.has_global::<BackdropHost>() {
@@ -830,6 +842,7 @@ pub(super) fn stop(cx: &mut App) {
         return;
     }
     band_backdrop::clear_right_click();
+    band_backdrop::clear_double_click();
     host::sync_island_effects(&[], cx);
     host::sync_merged_islands(&[], cx);
     if cx.has_global::<BackdropHost>() {

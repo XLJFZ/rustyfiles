@@ -226,7 +226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func saveSession() {
         // development copies (RF_NOFERRY) leave the real session alone
         guard !restoring, ProcessInfo.processInfo.environment["RF_NOFERRY"] == nil else { return }
-        Sessions.save(controllers.map { Sessions.Window(tabs: $0.tabAddresses, active: $0.activeTab) })
+        Sessions.save(controllers.map(\.session))
     }
 
     /// The first windows, as General › When rustyfiles starts says.
@@ -237,7 +237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard !windows.isEmpty else { openWindow(at: home); return }
             restoring = true
             for w in windows {
-                openWindow(at: home).restore(w.tabs, active: w.active)
+                openWindow(at: home).restore(w.tabs, active: w.active, history: w)
             }
             restoring = false
             saveSession()

@@ -90,6 +90,7 @@
 > मेरी नहीं हैं, और rustyfiles.org द्वारा दिया जाने वाला डाउनलोड हमारी फ़ाइल नहीं थी। rustyfiles की ओर से कोई भी आपसे इसे इंस्टॉल करने या
 > ठीक करने के लिए PowerShell या Run बॉक्स में कोई कमांड पेस्ट करने के लिए नहीं कहेगा: ऐसा करने वाला कोई भी कमेंट या संदेश मैलवेयर है। GitHub
 > प्रत्येक रिलीज़ फ़ाइल के बगल में उसका SHA-256 दिखाता है, और प्रत्येक रिलीज़ के नोट्स के अंत में इसके VirusTotal विश्लेषण दिए होते हैं।
+> Telegram पर rustyfiles का कोई ग्रुप या चैनल नहीं है: वहाँ "beta" देने वाला ग्रुप हमारा नहीं है। GitHub के अलावा हम [Discord](https://discord.gg/rustyfiles), [X](https://x.com/rustyfilesapp), [Reddit](https://www.reddit.com/r/rustyfilesapp/) और [YouTube](https://www.youtube.com/@rustyfilesapp) पर हैं।
 
 <p align="center">
   <a href="https://trendshift.io/repositories/346358?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-346358"><img alt="rustyfiles on Trendshift: repository of the day" src="https://trendshift.io/api/badge/trendshift/repositories/346358/daily" width="250" height="55"></a>
@@ -401,6 +402,7 @@ rustyfiles का अपना डाउनलोड प्रबंधक, ए�
   काम करते हैं, Windows सेटिंग्स खुलती हैं, और स्क्रीन स्निप <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, कंट्रोल सेंटर के बटन या
   `rustyfiles --snip` से लिया जाता है; उसकी सूचना से तस्वीर का टेक्स्ट कॉपी किया जा सकता है, जिसे Windows का अपना OCR पढ़ता है।
 - **HyperMouse** (डिफ़ॉल्ट रूप से बंद): पॉइंटर की गति धुंधली दिखती है, और माउस हिलाने पर पॉइंटर बड़ा हो जाता है।
+  मोशन ब्लर [zox](https://github.com/Tcpzox) के एक विचार से प्रेरित है।
 - **प्रत्येक मॉनिटर के लिए ब्राइटनेस।** Windows में केवल लैपटॉप की अपनी स्क्रीन के लिए एक स्लाइडर होता है; Dock के कंट्रोल सेंटर में प्रत्येक मॉनिटर के लिए एक स्लाइडर है। बाहरी मॉनिटर DDC/CI के माध्यम से कॉन्फ़िगर किए जाते हैं, जिसका उपयोग पिछले पंद्रह वर्षों के लगभग सभी डेस्कटॉप मॉनिटर DisplayPort, HDMI और DVI पर करते हैं। यदि किसी मॉनिटर में स्लाइडर नहीं है, तो जांचें कि उसके अपने मेनू में DDC/CI सक्षम है या नहीं; कुछ डॉक, KVM स्विच और एडेप्टर इसे पास नहीं करते हैं।
 
 </details>
@@ -597,6 +599,7 @@ rustyfiles नया है, और इसके लेखक एक्सप्
 ## यहाँ सूचीबद्ध (Listed on)
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/), फ़ाइल एक्सप्लोरर के विकल्प के रूप में
+- [TechSpot Downloads](https://www.techspot.com/downloads/7958-rustyfiles.html)
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity), Productivity अनुभाग में
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager), फ़ाइल प्रबंधक अनुभाग में
 - [Scoop](https://scoop.sh), अपने स्वयं के बकेट से (देखें [इंस्टॉलेशन](#इंस्टॉलेशन-installation))

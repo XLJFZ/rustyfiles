@@ -28,8 +28,7 @@ pub(crate) fn card(p: &Palette, s: &Settings, live: bool) -> Div {
     let (accent, border, hover, pressed, secondary) = (p.accent, p.border, p.hover, p.pressed, p.text_secondary);
     let chip = |key: &'static str, label: &'static str| -> AnyElement {
         let shown = !s.dock_cc_hidden.iter().any(|h| h == key);
-        h_flex()
-            .id(SharedString::from(format!("dock-cc-part-{key}")))
+        rf_ui::a11y::checkbox(h_flex().id(SharedString::from(format!("dock-cc-part-{key}"))), label, shown)
             .h(px(28.))
             .px_2p5()
             .gap_1p5()

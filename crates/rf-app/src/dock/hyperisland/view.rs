@@ -457,9 +457,12 @@ fn notice_card(head: AnyElement, id: usize, actions: &[rules::notice::Action], l
     let mut buttons = h_flex().w_full().gap(px(8.)).justify_center();
     for (i, action) in actions.iter().enumerate() {
         let action = action.clone();
-        let button = div()
-            // A second check can finish during a press and change which action is first.
-            .id(("hi-action", actions.len() * 2 + i))
+        let button = rf_ui::a11y::button(
+            div()
+                // A second check can finish during a press and change which action is first.
+                .id(("hi-action", actions.len() * 2 + i)),
+            action.label.clone(),
+        )
             .min_w_0()
             .max_w(relative(if actions.len() == 2 { 0.48 } else { 1.0 }))
             .h(px(28.))
@@ -584,8 +587,13 @@ fn seek_bar(p: &super::sources::Player, scrub: Option<f32>, bar: Rc<Cell<Bounds<
     let gone = scrub.map_or_else(|| t.position_at(now, p.playing), |s| (t.duration_ms as f64 * f64::from(s)) as u64);
     let time = |ms: u64| div().w(px(TIME_W)).flex_shrink_0().text_size(px(11.)).text_color(ink.quiet).whitespace_nowrap().child(clock(ms));
     let can = p.can_seek;
-    let line = div()
-        .id("hi-seek")
+    let line = div().id("hi-seek");
+    let line = if can {
+        rf_ui::a11y::slider(line, if p.app.is_empty() { format!("{} / {}", clock(gone), clock(t.duration_ms)) } else { p.app.clone() }, f64::from(at), 0.0, 1.0)
+    } else {
+        line
+    };
+    let line = line
         .relative()
         .w(px(BAR_W))
         .h(px(16.))
@@ -616,6 +624,7 @@ fn expanded(
     cx: &mut Context<HyperView>,
 ) -> AnyElement {
     let (main, second, level) = words_of(a);
+    let head_label = main.clone();
     let symbol = match cover {
         Some(c) => gpui::img(c).size(px(44.)).flex_shrink_0().rounded(px(9.)).into_any_element(),
         None => div().size(px(32.)).flex_shrink_0().rounded_full().bg(ink.accent.opacity(0.18)).flex().items_center().justify_center().child(Icon::new(icon_of(a)).size(px(17.)).text_color(ink.accent)).into_any_element(),
@@ -632,7 +641,7 @@ fn expanded(
         if p.sources < 2 {
             return line.into_any_element();
         }
-        line.id("hi-source")
+        rf_ui::a11y::button(line.id("hi-source"), t!("Sonraki kaynak"))
             .cursor_pointer()
             .hover(move |s| s.text_color(ink.text))
             .child(Icon::new(L::Repeat).size(px(11.)))
@@ -662,8 +671,7 @@ fn expanded(
         );
     // (the cover and the words bring the player forward)
     let head = match player.as_ref().is_some_and(|p| !p.aumid.is_empty()) {
-        true => head
-            .id("hi-player")
+        true => rf_ui::a11y::button(head.id("hi-player"), head_label)
             .max_w_full()
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
@@ -676,10 +684,9 @@ fn expanded(
     };
     // (before the buttons: their closure holds `cx`)
     let track = player.as_ref().and_then(|p| seek_bar(p, scrub, bar, ink, cx));
-    let button = |id: &'static str, icon: L, t: rf_win::sysstatus::media::Transport, big: bool, on: bool| {
+    let button = |id: &'static str, icon: L, t: rf_win::sysstatus::media::Transport, big: bool, on: bool, tip: &'static str| {
         let d = if big { 36.0 } else { 30.0 };
-        div()
-            .id(id)
+        rf_ui::a11y::menu_button(div().id(id), tip, on)
             .size(px(d))
             .rounded_full()
             .flex()
@@ -708,9 +715,9 @@ fn expanded(
             h_flex()
                 .gap(px(14.))
                 .items_center()
-                .child(button("hi-prev", L::SkipBack, Transport::Previous, false, can.can_previous))
-                .child(button("hi-toggle", if *playing { L::Pause } else { L::Play }, Transport::PlayPause, true, can.can_toggle))
-                .child(button("hi-next", L::SkipForward, Transport::Next, false, can.can_next)),
+                .child(button("hi-prev", L::SkipBack, Transport::Previous, false, can.can_previous, t!("Önceki")))
+                .child(button("hi-toggle", if *playing { L::Pause } else { L::Play }, Transport::PlayPause, true, can.can_toggle, if *playing { t!("Duraklat") } else { t!("Oynat") }))
+                .child(button("hi-next", L::SkipForward, Transport::Next, false, can.can_next, t!("Sonraki"))),
         );
     }
     if let Some(l) = level {

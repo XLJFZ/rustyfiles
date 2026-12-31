@@ -77,6 +77,11 @@ pub fn paste(kept: &Kept, target: isize, listener: &Listener) -> PasteResult {
     paste_steps(&SystemEnv { listener: Some(listener), owner: listener.owner() }, kept, target)
 }
 
+/// Only the first step: the entry goes on the clipboard, and nothing is sent to any window. False when it could not be written.
+pub fn copy(kept: &Kept, listener: &Listener) -> bool {
+    SystemEnv { listener: Some(listener), owner: listener.owner() }.write(kept)
+}
+
 /// The hidden panel can own an excluded text write without starting clipboard history.
 /// The emoji panel can remember the choice before waiting for modifiers. A failed
 /// SendInput and a failed clipboard write otherwise have the same result.

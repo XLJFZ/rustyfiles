@@ -198,14 +198,19 @@ fn a_run_is_undone_once_whoever_asks() {
 
 #[test]
 fn a_run_comes_off_the_ctrl_z_stack_by_its_token_only_once() {
-    use crate::undo::{UndoOp, forget_organized, push};
+    use crate::undo::{OrganizerReplay, UndoOp, push};
     let rec = |token| rf_win::organize::Record { token, moves: vec![(PathBuf::from("a"), PathBuf::from("b"))], ..Default::default() };
     push(UndoOp::Organized { rec: rec(0xfeed_0002) });
     push(UndoOp::Organized { rec: rec(0xfeed_0003) });
-    assert!(forget_organized(0xfeed_0002), "found in the middle of the stack");
-    assert!(!forget_organized(0xfeed_0002), "only once");
-    assert!(!forget_organized(0xfeed_0099), "a run that ran by itself was never on it");
-    assert!(forget_organized(0xfeed_0003));
+    let take = |token| {
+        let mut row = rf_win::organize::Record { token, ..Default::default() };
+        let _job = OrganizerReplay::row(&mut row).unwrap();
+        row.count() == 1
+    };
+    assert!(take(0xfeed_0002), "found in the middle of the stack");
+    assert!(!take(0xfeed_0002), "only once");
+    assert!(!take(0xfeed_0099), "a run that ran by itself was never on it");
+    assert!(take(0xfeed_0003));
 }
 
 #[test]

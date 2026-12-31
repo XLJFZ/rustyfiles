@@ -14,7 +14,7 @@
 //! | `network` | WinRT `NetworkInformation`: Ethernet / Wi-Fi (name, bars) / not connected | `NetworkStatusChanged` (no event for a Wi-Fi signal that only gets stronger or weaker: the panel asks again every 5 s while open) | a thread of its own (MTA), for the life of the process: the island shows it all the time |
 //! | `netspeed` | IP Helper `GetIfTable2`: the bytes received and sent by the network cards | none: read every second while the island shows the speed | nothing of its own |
 //! | `media` | WinRT `GlobalSystemMediaTransportControlsSessionManager` | sessions, current session, playback info, media properties | a thread of its own while the panel is open |
-//! | `bluetooth` | WinRT `Radio` (on / off), the paired and the connected devices | `Radio.StateChanged`, a `DeviceWatcher` | a thread of its own while the panel is open |
+//! | `bluetooth` | WinRT `Radio` (on / off), Win32 `BluetoothFindFirstDevice` + incremental `DeviceWatcher` cache | `Radio.StateChanged`, `DeviceWatcher` (with battery property), `IMMNotificationClient` | a thread of its own while the panel is open |
 //! | `wifi` | WinRT `Radio` (on / off) and the Native Wifi API: the networks in range, which is connected, which are saved | WLAN notifications (scan ended, connected, disconnected), `Radio.StateChanged` | a thread of its own while the panel is open |
 //! | `radio` | WinRT `Radio.SetStateAsync`: switches Wi-Fi or Bluetooth on and off | none (the followers above hear of it) | a thread per switch |
 //! | `toggles` | Windows' dark mode (two registry values and the broadcast), keep awake (`SetThreadExecutionState`), the power mode (the plan's overlay) | none: read when the panel opens | a thread per switch; one that holds the PC awake while asked |

@@ -478,22 +478,17 @@ fn bookmark_files() -> Vec<PathBuf> {
 
 fn find_bookmark_files() -> Vec<PathBuf> {
     let Some(local) = dirs::data_local_dir() else { return Vec::new() };
-    let mut out = Vec::new();
-    for browser in ["Google\\Chrome", "Microsoft\\Edge"] {
-        let root = local.join(browser).join("User Data");
-        // the profiles the browser knows (Local State → profile.info_cache), else Default
-        let profiles: Vec<String> = std::fs::read(root.join("Local State"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|v| v.pointer("/profile/info_cache").and_then(|c| c.as_object()).map(|o| o.keys().cloned().collect()))
-            .unwrap_or_else(|| vec!["Default".to_string()]);
-        for p in profiles {
-            let f = root.join(p).join("Bookmarks");
-            if f.is_file() {
-                out.push(f);
-            }
-        }
-    }
+    ["Google\\Chrome", "Microsoft\\Edge"].iter().flat_map(|browser| bookmark_files_in(&local.join(browser).join("User Data"))).collect()
+}
+
+/// The `Bookmarks` file of every profile folder in a browser's "User Data", found by the folders themselves. WHY NOT FROM `Local State`,
+/// which lists the profiles: the browser keeps the key of its saved passwords in that file too, so a guard program reported a search in
+/// Start as an attempt on the passwords. Nothing here opens it.
+fn bookmark_files_in(user_data: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(user_data) else { return Vec::new() };
+    let mut out: Vec<PathBuf> =
+        entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path().join("Bookmarks")).filter(|f| f.is_file()).collect();
+    out.sort();
     out
 }
 
@@ -1326,6 +1321,16 @@ pub(crate) fn search_local(query: &str, engine: WebSearch, with_bookmarks: bool)
     search_local_with(query, engine, with_bookmarks, &[])
 }
 
+/// What Start's search shows before the files come: the place a typed path names (`C:\Tools`, `%appdata%`), as HyperSearch has it, or
+/// [`search_local_with`]. WHY: the path was looked up by HyperSearch alone, and Start offered to search the web for `%appdata%`
+/// (Discord, 2026-12-30).
+pub(crate) fn search_start(query: &str, engine: WebSearch, with_bookmarks: bool, pinned: &[rf_win::apps::App]) -> Vec<Item> {
+    if let Some(item) = direct_file_path(query) {
+        return vec![item];
+    }
+    near_paths(query).into_iter().chain(search_local_with(query, engine, with_bookmarks, pinned)).collect()
+}
+
 /// [`search_local`] with the shortcuts pinned to Start among the apps.
 pub(crate) fn search_local_with(query: &str, engine: WebSearch, with_bookmarks: bool, pinned: &[rf_win::apps::App]) -> Vec<Item> {
     let q = fold(query.trim());
@@ -1803,6 +1808,8 @@ pub struct QuickSearch {
     /// The search `items` came from: Enter pressed before the newest results arrive waits
     /// for them (it would open the previous query's result).
     items_generation: u64,
+    /// The text of the last search.
+    searched: Option<SharedString>,
     pending: Option<How>,
     menu_requested: bool,
     /// The window's tallest size (from its top to the screen's bottom): the list scrolls past it.
@@ -1847,11 +1854,15 @@ impl QuickSearch {
     #[allow(clippy::too_many_arguments)]
     fn new(images: Entity<ImageCache>, ready: Option<Vec<Item>>, max_h: f32, glassy: bool, bar: bool, asked: Point<Pixels>, here: Option<commands::Here>, outside: Option<(TargetKind, isize)>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Uygulama, dosya ya da web'de ara")));
-        let mut subs = vec![cx.subscribe_in(&input, window, |this: &mut Self, _, ev: &InputEvent, _, cx| {
-            if let InputEvent::Change = ev {
+        let mut subs = vec![cx.subscribe_in(&input, window, |this: &mut Self, input, ev: &InputEvent, _, cx| {
+            if ev.changes_search() {
                 // typed into while it still opens: the card is there at once, so that the letters are seen
                 this.opening = None;
-                this.run_search(cx);
+                // (an arrow key ends a composed syllable that was searched for already: a second search would put the selection back
+                // on the first row, issue 7824)
+                if this.searched.as_ref() != Some(&input.read(cx).search_text()) {
+                    this.run_search(cx);
+                }
             }
         })];
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
@@ -1909,6 +1920,7 @@ impl QuickSearch {
             selected: 0,
             generation: 0,
             items_generation: 0,
+            searched: None,
             pending: None,
             menu_requested: false,
             max_h,
@@ -2010,7 +2022,8 @@ impl QuickSearch {
         self.menu_requested = false;
         self.drag_press = None;
         let generation = self.generation;
-        let query = self.input.read(cx).value().to_string();
+        let query = self.input.read(cx).search_text();
+        self.searched = Some(query.clone());
         let s = cx.global::<Settings>();
         let (engine, with_bookmarks, index_on, show_recent) = (s.web_search, s.quick_search_bookmarks, s.name_index, s.quick_search_recent);
         let (commands_on, here) = (s.quick_search_commands, self.here.clone());
@@ -2588,8 +2601,7 @@ impl Render for QuickSearch {
                             .text_color(p.text_tertiary)
                             .child(div().flex_1().child(section_title(item.section)))
                             .child(
-                                div()
-                                    .id("qs-forget-all")
+                                rf_ui::a11y::button(div().id("qs-forget-all"), t!("Temizle"))
                                     .px_1()
                                     .rounded(theme::RADIUS_SM)
                                     .cursor_pointer()
@@ -2627,8 +2639,7 @@ impl Render for QuickSearch {
             let icon = self.icon(item, &p, cx);
             let recent = item.section == Section::Recent;
             list = list.child(
-                h_flex()
-                    .id(("qs", ix))
+                rf_ui::a11y::option(h_flex().id(("qs", ix)), title.clone(), sel)
                     .group("qs-row")
                     .relative()
                     .h(px(ROW_H))
@@ -2666,8 +2677,7 @@ impl Render for QuickSearch {
                     // a recent item can be taken off the list: its × under the pointer, Shift+Delete on the selected row (issue 1230)
                     .when(recent, |d| {
                         d.child(
-                            div()
-                                .id(("qs-forget", ix))
+                            rf_ui::a11y::button(div().id(("qs-forget", ix)), t!("Listeden kaldır (Shift+Delete)"))
                                 .flex_shrink_0()
                                 .p_1()
                                 .rounded(theme::RADIUS_SM)
@@ -2683,8 +2693,7 @@ impl Render for QuickSearch {
                         )
                     })
                     .child(
-                        div()
-                            .id(("qs-actions", ix))
+                        rf_ui::a11y::menu_button(div().id(("qs-actions", ix)), t!("Eylemler"), true)
                             .flex_shrink_0()
                             .p_1()
                             .rounded(theme::RADIUS_SM)
@@ -2927,8 +2936,7 @@ impl Render for QuickSearch {
                                 .when(!bar, |d| d.children(hypersearch_logo()))
                                 .when(bar && !query.is_empty(), |d| {
                                     d.child(
-                                        div()
-                                            .id("qs-clear")
+                                        rf_ui::a11y::button(div().id("qs-clear"), t!("Temizle"))
                                             .flex_shrink_0()
                                             .cursor_pointer()
                                             .opacity(0.7)
@@ -3031,6 +3039,25 @@ impl Render for QuickSearch {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bookmarks_are_found_by_the_profile_folders() {
+        let root = std::env::temp_dir().join(format!("rf-bookmark-profiles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for profile in ["Profile 2", "Default", "Crashpad"] {
+            std::fs::create_dir_all(root.join(profile)).unwrap();
+        }
+        // (a `Local State` that names other profiles changes nothing: it is not read)
+        std::fs::write(root.join("Local State"), br#"{"profile":{"info_cache":{"Profile 9":{}}}}"#).unwrap();
+        for profile in ["Profile 2", "Default"] {
+            std::fs::write(root.join(profile).join("Bookmarks"), b"{}").unwrap();
+        }
+        let got = super::bookmark_files_in(&root);
+        let missing = super::bookmark_files_in(&root.join("no such folder"));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(got, [root.join("Default").join("Bookmarks"), root.join("Profile 2").join("Bookmarks")]);
+        assert!(missing.is_empty());
+    }
+
     #[cfg(windows)]
     #[test]
     fn ctrl_shift_enter_runs_only_programs_as_administrator() {
@@ -3316,6 +3343,21 @@ mod tests {
         for query in ["c", ":", "1:", "cc:", "C:x", "C::"] {
             assert_eq!(super::typed_drive(query), None, "{query:?}");
         }
+    }
+
+    /// Start had only the web search for a path (Discord, 2026-12-30).
+    #[test]
+    fn start_opens_a_typed_path_too() {
+        let start = |q: &str| super::search_start(q, crate::settings::WebSearch::Google, false, &[]);
+        let root = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap());
+        let found = start("%systemroot%");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].target, Target::Path { path: root.clone(), dir: true });
+        // still being typed: the folder it is on the way to, and the web search stays
+        let near = start(r"%systemroot%\System3");
+        assert_eq!(near[0].target, Target::Path { path: root.join("System32"), dir: true });
+        assert!(near.iter().any(|i| matches!(i.target, Target::Web { .. })));
+        assert!(start("50% off").iter().all(|i| !matches!(i.target, Target::Path { .. })));
     }
 
     #[test]

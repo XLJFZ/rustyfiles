@@ -432,10 +432,14 @@ pub fn dib_to_rgba(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if w.checked_mul(h)? > (1 << 28) {
         return None;
     }
-    // (a plain 40-byte header with bit fields carries its three masks after it; a V4/V5 header holds them inside)
-    let start = size + if compression == 3 && size == 40 { 12 } else { 0 } + colors_used.min(256) * 4;
     let stride = (w * bits).div_ceil(32) * 4;
-    let px = dib.get(start..start.checked_add(stride.checked_mul(h)?)?)?;
+    let len = stride.checked_mul(h)?;
+    // (a plain 40-byte header with bit fields carries its three masks after it; a V4/V5 header holds them inside. The CF_DIBV5
+    // Windows makes from a CF_BITMAP or a CF_DIB has them after its header too, and they came out as a red, a green and a blue
+    // pixel with the picture moved three to the side)
+    let masks_after = compression == 3 && (size == 40 || (dib.get(size..size + 12) == dib.get(40..52) && dib.len() >= size + 12 + len));
+    let start = size + if masks_after { 12 } else { 0 } + colors_used.min(256) * 4;
+    let px = dib.get(start..start.checked_add(len)?)?;
     let mut rgba = Vec::with_capacity(w * h * 4);
     for row in 0..h {
         let src = if top_down { row } else { h - 1 - row };
@@ -565,6 +569,24 @@ mod dib_tests {
         let mut d = header(2, -1, 32);
         d.extend_from_slice(&[1, 2, 3, 0, 4, 5, 6, 0]);
         assert_eq!(dib_to_rgba(&d).unwrap().2, vec![3, 2, 1, 255, 6, 5, 4, 255]);
+    }
+
+    #[test]
+    fn a_bitmap_as_windows_converts_it_is_not_shifted_by_its_masks() {
+        // What Windows 11 hands out as CF_DIBV5 for a copied CF_BITMAP: a 124-byte header with bit fields,
+        // the three masks once more, then the pixels. A program that writes CF_DIBV5 itself leaves the second masks out.
+        let masks = [0x00FF_0000u32, 0x0000_FF00, 0x0000_00FF].map(u32::to_le_bytes).concat();
+        let mut head = header(4, 1, 32);
+        head.resize(124, 0);
+        head[0..4].copy_from_slice(&124u32.to_le_bytes());
+        head[16..20].copy_from_slice(&3u32.to_le_bytes());
+        head[40..52].copy_from_slice(&masks);
+        let pixels = [10, 20, 30, 0, 11, 21, 31, 0, 12, 22, 32, 0, 13, 23, 33, 0];
+        let same = vec![30, 20, 10, 255, 31, 21, 11, 255, 32, 22, 12, 255, 33, 23, 13, 255];
+        let windows = [head.as_slice(), &masks, &pixels].concat();
+        assert_eq!(dib_to_rgba(&windows).unwrap().2, same);
+        let program = [head.as_slice(), &pixels].concat();
+        assert_eq!(dib_to_rgba(&program).unwrap().2, same);
     }
 
     #[test]

@@ -1,7 +1,7 @@
-//! The wallpaper worker measures the light behind each name. The glow gives the white letters contrast.
-//! Copies on every side made an outline, so only one faint copy remains, directly below the ink.
+//! The wallpaper worker measures the light behind each name, and how dark the shadow under the white letters has to be for it
+//! (`label_halo` draws that shadow). Until the shadow's picture is there, one faint copy directly below the ink stands in for it.
 
-use rf_core::desktop::geom::{Rect, Size};
+use rf_core::desktop::geom::{Rect, Rgb, Size};
 use rf_win::thumbs::Bgra;
 
 pub const TEXT_ALPHA: f32 = 1.0;
@@ -10,8 +10,7 @@ pub(super) const SELECTION_ALPHA: f32 = 0.34;
 // White at 4.5:1 allows (1 + 0.05) / 4.5 - 0.05 behind it.
 const LIGHT_LIMIT: f32 = 0.183;
 
-/// The soft glow under each line is a rounded shadow the width of the words. Keep the original
-/// strength when the picture is unavailable, for instance when a live wallpaper draws behind us.
+/// How far around the words the picture is measured, and the shadow's strength when the picture is unavailable, for instance when a live wallpaper draws behind us.
 pub const GLOW_ALPHA: f32 = 0.42;
 const GLOW_BLUR_EM: f32 = 0.6;
 const GLOW_SPREAD_EM: f32 = 0.08;
@@ -58,25 +57,84 @@ const BLOCK: u32 = 8;
 pub(super) struct LightGrid {
     size: Size,
     blocks: Vec<(f64, f64)>,
+    /// The mean colour of each block (blue, green, red as stored, 0..1): the picture as `soft` blurs it.
+    colors: Vec<[f32; 3]>,
+    /// Tells this picture from the one before it.
+    pub id: u64,
 }
 
+static NEXT_GRID_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 impl LightGrid {
+    /// One colour everywhere, without making a full-screen bitmap to measure it (issue 4488).
+    pub(super) fn solid(bg: Rgb) -> Self {
+        let l = bgra_light([bg.2, bg.1, bg.0, 255]);
+        let color = [bg.2 as f32 / 255.0, bg.1 as f32 / 255.0, bg.0 as f32 / 255.0];
+        Self { size: Size::new(1, 1), blocks: vec![(l, l * l)], colors: vec![color], id: NEXT_GRID_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+    }
+
     pub(super) fn new(bitmap: &Bgra) -> Self {
         let size = Size::new(bitmap.width, bitmap.height);
         let stride = size.w.div_ceil(BLOCK) as usize;
         let mut blocks = vec![(0.0, 0.0); stride * size.h.div_ceil(BLOCK) as usize];
+        let mut colors = vec![[0f32; 3]; blocks.len()];
         for (y, row) in bitmap.data.as_chunks::<4>().0.chunks(size.w.max(1) as usize).enumerate() {
             let start = y / BLOCK as usize * stride;
             for (x, pixels) in row.chunks(BLOCK as usize).enumerate() {
                 let (sum, squares) = &mut blocks[start + x];
+                let mut tint = [0u32; 3];
                 for &pixel in pixels {
+                    for (t, c) in tint.iter_mut().zip(pixel) {
+                        *t += c as u32;
+                    }
                     let l = bgra_light(pixel);
                     *sum += l;
                     *squares += l * l;
                 }
+                // (the last blocks can be cut off at the picture's edge)
+                let rows = BLOCK.min(size.h - y as u32 / BLOCK * BLOCK);
+                let of = (rows * pixels.len() as u32 * 255) as f32;
+                for (c, t) in colors[start + x].iter_mut().zip(tint) {
+                    *c += t as f32 / of;
+                }
             }
         }
-        Self { size, blocks }
+        Self { size, blocks, colors, id: NEXT_GRID_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+    }
+
+    /// The picture blurred by `sigma` pixels, `w` x `h` pixels from `at` on. Past the picture's edge its outermost colours go on.
+    pub(super) fn soft(&self, at: (i32, i32), (w, h): (usize, usize), sigma: f32) -> Vec<[f32; 3]> {
+        let stride = self.size.w.div_ceil(BLOCK) as usize;
+        if self.colors.is_empty() {
+            return vec![[0.0; 3]; w * h];
+        }
+        if let &[c] = self.colors.as_slice() {
+            return vec![c; w * h];
+        }
+        // For each pixel of one axis, the blocks around it and how much each of them counts.
+        let near = |from: i32, n: usize, blocks: usize| -> Vec<(usize, Vec<f32>)> {
+            let side = BLOCK as f32;
+            let reach = (sigma * 3.0 / side).ceil() as i32;
+            (0..n as i32).map(|i| {
+                let place = ((from + i) as f32 + 0.5).clamp(0.0, blocks as f32 * side) / side - 0.5;
+                let middle = place.round() as i32;
+                let first = (middle - reach).clamp(0, blocks as i32 - 1);
+                let last = (middle + reach).clamp(0, blocks as i32 - 1);
+                let mut share: Vec<f32> = (first..=last).map(|b| (-((b as f32 - place) * side / sigma).powi(2) / 2.0).exp()).collect();
+                let sum: f32 = share.iter().sum();
+                share.iter_mut().for_each(|s| *s /= sum);
+                (first as usize, share)
+            }).collect()
+        };
+        let mix = |colors: &mut dyn Iterator<Item = (f32, [f32; 3])>| colors.fold([0f32; 3], |m, (s, c)| [m[0] + s * c[0], m[1] + s * c[1], m[2] + s * c[2]]);
+        let rows = near(at.1, h, self.colors.len() / stride);
+        let columns = near(at.0, w, stride);
+        let mut out = Vec::with_capacity(w * h);
+        for (top, down) in &rows {
+            let row: Vec<[f32; 3]> = (0..stride).map(|x| mix(&mut down.iter().enumerate().map(|(n, &s)| (s, self.colors[(top + n) * stride + x])))).collect();
+            out.extend(columns.iter().map(|(left, across)| mix(&mut across.iter().enumerate().map(|(n, &s)| (s, row[left + n])))));
+        }
+        out
     }
 
     /// Mean and standard deviation in bitmap pixels. Weight partial blocks by how much of the name they cover.
@@ -101,6 +159,11 @@ impl LightGrid {
         let variance = squares / r.area() as f64 - mean * mean;
         Some((mean as f32, variance.max(0.0).sqrt() as f32))
     }
+}
+
+/// How much of a colour (blue, green, red, 0..1) may stay behind white letters for them to read at 4.5:1. 1 on a dark one.
+pub(super) fn kept([b, g, r]: [f32; 3]) -> f32 {
+    (LIGHT_LIMIT / luminance((r, g, b)).max(LIGHT_LIMIT)).powf(1.0 / 2.2)
 }
 
 /// The same canvas can be shown at different sizes in the preview. The bitmap fills the shown rectangle.
@@ -240,6 +303,37 @@ mod tests {
     }
 
     #[test]
+    fn the_soft_picture_keeps_flat_colours_and_loses_fine_lines() {
+        let (w, h) = (69u32, 43u32);
+        let grid = |at: &dyn Fn(u32, u32) -> [u8; 3]| {
+            let data = (0..w * h).flat_map(|i| { let [b, g, r] = at(i % w, i / w); [b, g, r, 255] }).collect();
+            LightGrid::new(&Bgra { width: w, height: h, data })
+        };
+        // (one colour everywhere, also in the cut-off blocks at the edge and past it)
+        for c in grid(&|_, _| [51, 102, 204]).soft((-10, 20), (90, 40), 6.0) {
+            assert!((c[0] - 0.2).abs() < 1e-3 && (c[1] - 0.4).abs() < 1e-3 && (c[2] - 0.8).abs() < 1e-3, "{c:?}");
+        }
+        for c in grid(&|x, _| if x % 4 < 2 { [255; 3] } else { [0; 3] }).soft((10, 10), (40, 20), 6.0) {
+            assert!((c[0] - 0.5).abs() < 0.03, "{c:?}");
+        }
+        // a dark half and a light half run into each other without a step
+        let edge = grid(&|x, _| if x < 32 { [0; 3] } else { [255; 3] }).soft((0, 20), (64, 1), 6.0);
+        assert!(edge[4][0] < 0.02 && edge[60][0] > 0.98);
+        assert!(edge.windows(2).all(|p| (-1e-4..0.08).contains(&(p[1][0] - p[0][0]))));
+    }
+
+    #[test]
+    fn only_as_much_of_the_picture_is_taken_away_as_the_letters_need() {
+        assert_eq!(kept([0.0; 3]), 1.0);
+        assert_eq!(kept([0.4; 3]), 1.0);
+        for c in [[1.0; 3], [0.8; 3], [0.6; 3], [0.2, 0.9, 1.0], [0.0, 1.0, 1.0], [1.0, 1.0, 0.0]] {
+            let k = kept(c);
+            let under = contrast(1.0, luminance((c[2] * k, c[1] * k, c[0] * k)));
+            assert!((4.4..5.2).contains(&under), "{c:?}: {under}");
+        }
+    }
+
+    #[test]
     fn fine_texture_needs_more_glow_than_a_flat_patch_of_the_same_brightness() {
         let data = (0..64).flat_map(|i| {
             let c = if i % 8 == 0 { 255 } else { 0 };
@@ -339,6 +433,28 @@ mod tests {
         assert!(pad > 0.0 && pad < 4.0);
         assert_eq!(glow(24.0).0, 2.0 * blur, "twice the text, twice the blur");
         assert!(GLOW_ALPHA > 0.3 && GLOW_ALPHA < 0.55, "darkens the picture under the words without hiding it");
+    }
+
+    #[test]
+    fn a_solid_light_grid_matches_a_full_bitmap_of_the_same_colour() {
+        let bg = Rgb(195, 0, 82);
+        let (w, h) = (64, 48);
+        let data = [bg.2, bg.1, bg.0, 255].repeat((w * h) as usize);
+        let full = LightGrid::new(&Bgra { width: w, height: h, data });
+        let solid = LightGrid::solid(bg);
+        assert_ne!(full.id, solid.id, "each light grid gets its own id");
+        let area = Area { canvas: Size::new(w, h), text: Rect::new(10, 12, 50, 30), font: 12 };
+        assert_eq!(Shadow::for_area(&solid, area), Shadow::for_area(&full, area), "label shadows match the bitmap");
+        let far = Area { canvas: Size::new(3094, 1264), text: Rect::new(2900, 1100, 3000, 1130), font: 12 };
+        assert_eq!(Shadow::for_area(&solid, far), Shadow::for_area(&full, area), "a far icon on a wide desktop reads the same colour");
+        let got = solid.soft((10, 12), (8, 4), 6.0);
+        let want = full.soft((10, 12), (8, 4), 6.0);
+        assert_eq!(got.len(), want.len());
+        for (a, b) in got.iter().zip(&want) {
+            for i in 0..3 {
+                assert!((a[i] - b[i]).abs() < 1e-5, "blurred colour channel {i} matches the bitmap");
+            }
+        }
     }
 
     #[test]

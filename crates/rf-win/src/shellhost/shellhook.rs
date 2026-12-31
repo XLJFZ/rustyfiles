@@ -37,6 +37,9 @@ use super::appcmd::{self, Executor, SystemOutputs};
 /// `HSHELL_APPCOMMAND` (winuser.h).
 pub const HSHELL_APPCOMMAND: usize = 12;
 
+/// `HSHELL_WINDOWCREATED` (winuser.h): a window that gets a taskbar button is there, its handle in `lParam`.
+pub const HSHELL_WINDOWCREATED: usize = 1;
+
 /// Private message posted to the shell-hook window to re-register the task manager window if Windows lost it while no shell ran.
 const WM_ENSURE_TASKMAN: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 
@@ -437,6 +440,9 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
             m if m == (*ptr).message => {
                 if wp.0 == HSHELL_APPCOMMAND {
                     let _ = (*ptr).tx.send(appcmd::command_of_lparam(lp.0));
+                }
+                if wp.0 == HSHELL_WINDOWCREATED {
+                    crate::dock::toolbar::tell_button_is_there(lp.0);
                 }
                 if wp.0 == HSHELL_GETMINRECT && answer_min_rect(lp.0) {
                     return LRESULT(1);

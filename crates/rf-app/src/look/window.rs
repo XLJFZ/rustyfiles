@@ -687,8 +687,7 @@ impl LookWindow {
     }
 
     fn button(&self, id: &'static str, icon: L, tip: SharedString, active: bool, p: &Palette) -> Stateful<Div> {
-        div()
-            .id(id)
+        rf_ui::a11y::toggle_button(div().id(id), tip.clone(), active)
             .size(px(32.))
             .flex()
             .items_center()
@@ -790,7 +789,7 @@ impl LookWindow {
     fn render_more(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let show_reload = cx.global::<LookSettings>().look_show_reload;
         let item = |id: &'static str, label: &'static str| {
-            div().id(id).px_3().py_1p5().rounded(theme::RADIUS_SM).text_sm().hover(|s| s.bg(p.hover)).child(label)
+            rf_ui::a11y::menu_item(div().id(id), label, true, None, None, false).px_3().py_1p5().rounded(theme::RADIUS_SM).text_sm().hover(|s| s.bg(p.hover)).child(label)
         };
         let bottom = self.more_bottom.clone();
         let measure = canvas(
@@ -832,8 +831,7 @@ impl LookWindow {
             // görüntüleyicinin kendi eylemleri
             .children(self.viewer.more_menu(cx).into_iter().enumerate().map(|(i, m)| {
                 let action = m.action.clone();
-                div()
-                    .id(("more-viewer", i))
+                rf_ui::a11y::menu_item(div().id(("more-viewer", i)), m.label.clone(), m.enabled, None, None, false)
                     .px_3()
                     .py_1p5()
                     .rounded(theme::RADIUS_SM)
