@@ -2009,6 +2009,7 @@ pub(crate) const LOOK_LABELS: &[(&str, &str)] = &[
     ("look_show_in_taskbar", "Görev çubuğunda göster"),
     ("look_tray_icon", "Bildirim alanında DirectLook simgesi"),
     ("look_focus_on_open", "Açılınca pencereyi odakla"),
+    ("look_focus_text_on_open", "Metin ve belge önizlemelerini açılınca odakla"),
     ("look_close_on_lost_focus", "Başka pencereye geçince kapat"),
     ("look_keys_from_list", "Önizlemenin tuşları listeden de çalışsın"),
     ("look_transition", "Geçiş animasyonu"),

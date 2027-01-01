@@ -9375,6 +9375,7 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             lsw("look-tray", p, l.look_tray_icon, |s, v| s.look_tray_icon = v),
         )),
         dl(card(p, L::MousePointerClick, t!("Açılınca pencereyi odakla"), Some(t!("Kapalıyken klavye Explorer'da kalır: oklarla dosyalar arasında gezinilir")), lsw("look-focus", p, l.look_focus_on_open, |s, v| s.look_focus_on_open = v))),
+        dl(card(p, L::Keyboard, t!("Metin ve belge önizlemelerini açılınca odakla"), Some(t!("Düz metin, kod, Markdown, DOCX, ODT, RTF, EPUB ve EML önizlemeleri. Önizlemedeki metni Ctrl+A ile seçip Ctrl+C ile kopyalayabilirsiniz.")), lsw("look-focus-text", p, l.look_focus_text_on_open, |s, v| s.look_focus_text_on_open = v))),
         dl(card(p, L::CircleX, t!("Başka pencereye geçince kapat"), Some(t!("Sabitlenmiş pencereler açık kalır")), lsw("look-lostfocus", p, l.look_close_on_lost_focus, |s, v| s.look_close_on_lost_focus = v))),
         dl(card(p, L::Keyboard, t!("Önizlemenin tuşları listeden de çalışsın"), Some(t!("Önizlemede video ya da ses varken klavye listedeyse: K ya da P duraklatır ve oynatır, J ve L 10 saniye geri ve ileri gider, Q önizlemeyi kapatır. Bu harfler o sırada listede ad aramaz; yazmaya başladığınız bir adın içinde arar. Kapalıyken bu tuşlar önizlemeye tıklayınca çalışır.")), lsw("look-list-keys", p, l.look_keys_from_list, |s, v| s.look_keys_from_list = v))),
         dl(card(p, L::Zap, t!("Geçiş animasyonu"), None, lsw("look-transition", p, l.look_transition, |s, v| s.look_transition = v))),

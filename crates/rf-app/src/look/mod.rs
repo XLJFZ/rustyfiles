@@ -114,16 +114,14 @@ impl LookManager {
     pub fn show(path: PathBuf, opts: ShowOpts, cx: &mut App) {
         trace::start();
         let path = native(path);
-        let focus_on_open = cx.global::<LookSettings>().look_focus_on_open;
         if opts.pin {
             Self::pin_current(cx);
         } else if Self::with_active(cx, |v, w, cx| {
             // Raising a covered or minimized preview of the same file keeps its playback and scroll position.
             if should_reload_on_show(&v.path, v.other.is_some(), &path) {
-                v.set_path(path.clone(), w, cx);
-            }
-            if focus_on_open {
-                w.activate_window();
+                v.set_path(path.clone(), true, w, cx);
+            } else {
+                v.focus_on_show(w, cx);
             }
             if opts.topmost {
                 v.set_topmost(true, cx);
@@ -157,6 +155,7 @@ impl LookManager {
             None if slow => (Box::new(window::Opening), window::Opening::prepared(&path)),
             None => window::prepare_viewer(&path, cx),
         };
+        let focus_on_open = s.focus_for_viewer(viewer.name(), &path);
         let size = geometry::fit(prepared.preferred, work, prepared.fit_ratio);
         let r = geometry::first_rect(size, work);
         let topmost = opts.topmost || s.look_topmost;
@@ -174,7 +173,7 @@ impl LookManager {
             window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(r.x), px(r.y)), size: gpui::size(px(r.w), px(r.h)) })),
             window_min_size: Some(gpui::size(px(geometry::MIN_SIZE.0), px(geometry::MIN_SIZE.1))),
             window_background: backdrop(&s),
-            focus: s.look_focus_on_open,
+            focus: focus_on_open,
             ..rf_ui::title_bar::window_options()
         };
         // (a name of its own on Linux: the compositor's rules can float the preview instead of tiling it beside the list, issue 2)
@@ -189,13 +188,13 @@ impl LookManager {
                 rf_win::look::win::set_topmost(hwnd, true);
             }
             cx.new(|cx| {
-                let mut w = LookWindow::new(path, topmost, viewer, prepared, window, cx);
+                let mut w = LookWindow::new(path, topmost, focus_on_open, viewer, prepared, window, cx);
                 w.other = other;
                 w
             })
         }) {
             Ok(h) => {
-                if s.look_focus_on_open {
+                if focus_on_open {
                     // ShowWindow(SW_SHOW) alone may not activate a window opened by a background
                     // process; activate_window() presents, shows, and calls SetForegroundWindow
                     // (issue 4445).
@@ -215,7 +214,7 @@ impl LookManager {
                 Self::global(cx).active = Some(h);
                 Self::report_windows(cx);
                 if slow {
-                    let _ = h.update(cx, |v, window, cx| v.load_in_background(true, window, cx));
+                    let _ = h.update(cx, |v, window, cx| v.load_in_background(true, s.look_focus_text_on_open && !focus_on_open, window, cx));
                 }
             }
             Err(e) => log::error!("look window: {e:#}"),
@@ -306,7 +305,7 @@ impl LookManager {
         if Self::current_path(cx).as_ref() == Some(&path) {
             return;
         }
-        Self::with_active(cx, |v, w, cx| v.set_path(path, w, cx));
+        Self::with_active(cx, |v, w, cx| v.set_path(path, false, w, cx));
     }
 
     /// The shown file was deleted from its list (Delete in this window): the next one is shown, and the window takes the keyboard
@@ -314,7 +313,7 @@ impl LookManager {
     pub fn show_after_delete(path: PathBuf, cx: &mut App) {
         let path = native(path);
         Self::with_active(cx, |v, w, cx| {
-            v.set_path(path, w, cx);
+            v.set_path(path, false, w, cx);
             w.activate_window();
         });
     }

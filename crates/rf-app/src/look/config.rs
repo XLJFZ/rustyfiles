@@ -37,6 +37,7 @@ pub struct LookSettings {
     /// Another file shown in the open window gives it that file's size (off; issue 4759). Off: the window keeps its size (PR 1773).
     pub look_fit_each_file: bool,
     pub look_focus_on_open: bool,
+    pub look_focus_text_on_open: bool,
     pub look_transition: bool,
     pub look_software_render: bool,
     /// true: yalnız `look_ext_allowlist`'teki uzantılar; false: `look_ext_blocklist` dışındakiler.
@@ -79,6 +80,7 @@ impl Default for LookSettings {
             look_auto_reload: false,
             look_fit_each_file: false,
             look_focus_on_open: false,
+            look_focus_text_on_open: false,
             look_transition: true,
             look_software_render: false,
             look_ext_allow_mode: false,
@@ -195,9 +197,22 @@ pub fn get(cx: &mut App) -> &LookSettings {
     cx.global::<LookSettings>()
 }
 
+impl LookSettings {
+    pub(super) fn focus_for_viewer(&self, viewer: &str, path: &Path) -> bool {
+        self.look_focus_on_open || (self.look_focus_text_on_open && match viewer {
+            "text" | "email" => true,
+            "markdown" => super::viewer::Probe::ext_of(path) != "ipynb",
+            // The document viewer also renders spreadsheets, slides and binary summaries.
+            "document" => matches!(super::viewer::Probe::ext_of(path).as_str(), "docx" | "odt" | "rtf" | "epub"),
+            _ => false,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::LookSettings;
+    use super::{LookSettings, Path};
+    use crate::look::viewer::{Probe, pick};
 
     #[test]
     fn defaults_follow_quicklook() {
@@ -206,6 +221,36 @@ mod tests {
         assert_eq!(s.look_ext_blocklist, ".insv");
         assert_eq!(s.look_volume, 1.0);
         assert!(!s.look_muted);
+        assert!(!s.look_focus_text_on_open);
+    }
+
+    #[test]
+    fn text_focus_is_scoped_to_supported_previews() {
+        let mut s = LookSettings::default();
+        let zip: &[u8] = b"PK\x03\x04";
+        let text: &[u8] = b"sample text";
+        for (name, head, text_focus) in [
+            ("a.txt", text, true), ("a.py", text, true), ("a.log", text, true),
+            ("a.json", text, true), ("a.yaml", text, true), ("a.ini", text, true),
+            ("a.md", text, true), ("a.DOCX", zip, true), ("a.odt", zip, true),
+            ("a.rtf", b"{\\rtf1 sample", true), ("a.epub", zip, true), ("a.eml", text, true),
+            ("a.xlsx", zip, false), ("a.pptx", zip, false), ("a.ods", zip, false),
+            ("a.csv", text, false), ("a.tsv", text, false), ("a.pdf", b"%PDF-", false),
+            ("a.png", b"\x89PNG\r\n\x1a\n", false), ("a.ipynb", text, false),
+        ] {
+            let path = Path::new(name);
+            let probe = Probe { path: path.into(), ext: Probe::ext_of(path), head: head.to_vec(), is_dir: false, exists: true };
+            let viewer = pick(&probe).name();
+            s.look_focus_on_open = false;
+            s.look_focus_text_on_open = false;
+            assert!(!s.focus_for_viewer(viewer, path), "{name}");
+            s.look_focus_text_on_open = true;
+            assert_eq!(s.focus_for_viewer(viewer, path), text_focus, "{name} ({viewer})");
+            s.look_focus_on_open = true;
+            assert!(s.focus_for_viewer(viewer, path), "{name}");
+        }
+        s.look_focus_on_open = false;
+        assert!(!s.focus_for_viewer("opening", Path::new("a.docx")));
     }
 
     #[test]
@@ -216,12 +261,14 @@ mod tests {
         let mut s = LookSettings::default();
         s.look_topmost = false;
         s.look_volume = 0.5;
+        s.look_focus_text_on_open = true;
         s.save_to(&p).unwrap();
         assert_eq!(LookSettings::load_from(&p), s);
         // eski/eksik/bilinmeyen alanlar: varsayılanla doldurulur, dosya bozuk sayılmaz
         std::fs::write(&p, "look_topmost = false\nbilinmeyen = 3\n").unwrap();
         let l = LookSettings::load_from(&p);
         assert!(!l.look_topmost && l.look_transition);
+        assert!(!l.look_focus_text_on_open);
         // dosya yok: varsayılan
         assert_eq!(LookSettings::load_from(&dir.join("yok.toml")), LookSettings::default());
         let _ = std::fs::remove_dir_all(&dir);

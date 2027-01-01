@@ -284,6 +284,7 @@ impl LookWindow {
     pub(crate) fn new(
         path: PathBuf,
         topmost: bool,
+        focus_on_open: bool,
         viewer: Box<dyn Viewer>,
         prepared: Prepared,
         window: &mut Window,
@@ -333,7 +334,7 @@ impl LookWindow {
             }
         }));
         let focus = cx.focus_handle();
-        if cx.global::<LookSettings>().look_focus_on_open {
+        if focus_on_open {
             window.focus(&focus, cx);
         }
         let hwnd = hwnd_of(window);
@@ -409,7 +410,7 @@ impl LookWindow {
     }
 
     /// Dosyayı yeniden okur ve gösterir. `resize`: yeni dosya, pencere içeriğe göre boyutlanır.
-    fn reload_viewer(&mut self, resize: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn reload_viewer(&mut self, resize: bool, focus_text: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.viewer.cleanup();
         self._loading = None;
         self._load_abort = None;
@@ -422,7 +423,7 @@ impl LookWindow {
             return;
         }
         if super::viewer::opens_slowly(&self.path) {
-            self.load_in_background(resize, window, cx);
+            self.load_in_background(resize, focus_text, window, cx);
             return;
         }
         let (viewer, prepared) = prepare_viewer(&self.path, cx);
@@ -433,7 +434,7 @@ impl LookWindow {
     /// A file on a network drive (or a USB disk, a cloud file not on this PC) is opened off the UI
     /// thread: reading a video's index or a PDF there can take seconds, and the window has to
     /// keep answering meanwhile. It says it is opening until the viewer is ready.
-    pub(crate) fn load_in_background(&mut self, resize: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn load_in_background(&mut self, resize: bool, focus_text: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.viewer.cleanup();
         self.viewer = Box::new(Opening);
         self.busy = true;
@@ -441,6 +442,8 @@ impl LookWindow {
         window.set_window_title(&self.title);
         cx.notify();
         let path = self.path.clone();
+        // A slow file can finish after the user has switched to another window.
+        let opener = focus_text.then(rf_win::window::foreground).filter(|&hwnd| hwnd != 0);
         // (the one before, if any, is let go: its reads stop)
         self._load_abort = Some(LoadAbort::new(path.clone()));
         self._loading = Some(cx.spawn_in(window, async move |this, cx| {
@@ -454,6 +457,11 @@ impl LookWindow {
                 name_after(&mut prepared, &path, &probe);
                 this.viewer = viewer;
                 this.apply(prepared, resize, window, cx);
+                if opener.is_some_and(|hwnd| hwnd == rf_win::window::foreground())
+                    && cx.global::<LookSettings>().focus_for_viewer(this.viewer.name(), &this.path)
+                {
+                    this.activate(window, cx);
+                }
             });
         }));
     }
@@ -558,7 +566,7 @@ impl LookWindow {
                 if reload {
                     let _ = this.update_in(cx, |v, window, cx| {
                         if v.path == path {
-                            v.reload_viewer(false, window, cx);
+                            v.reload_viewer(false, false, window, cx);
                         }
                     });
                 }
@@ -566,27 +574,42 @@ impl LookWindow {
         }));
     }
 
-    pub(crate) fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn set_path(&mut self, path: PathBuf, opening: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.path = path;
         self.other = None;
         // Another picture in the same window keeps the window as it is: stepping through a folder resized (and re-centred) it on every
         // file, so the full screen the user had shrank to the size of the next picture.
         // WHY A SETTING (issue 4759): a PDF then leaves its narrow window to the workbook after it. With it on the window takes each
         // file's size; a maximized window and a size the user dragged to are kept all the same (`apply`).
-        let fit = cx.global::<LookSettings>().look_fit_each_file;
-        self.reload_viewer(fit, window, cx);
+        let s = cx.global::<LookSettings>();
+        let (fit, focus_text) = (s.look_fit_each_file, opening && s.look_focus_text_on_open && !s.look_focus_on_open);
+        self.reload_viewer(fit, focus_text, window, cx);
+        if opening {
+            self.focus_on_show(window, cx);
+        }
+    }
+
+    pub(super) fn focus_on_show(&self, window: &mut Window, cx: &mut App) {
+        if cx.global::<LookSettings>().focus_for_viewer(self.viewer.name(), &self.path) {
+            self.activate(window, cx);
+        }
+    }
+
+    fn activate(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.focus, cx);
+        window.activate_window();
     }
 
     /// Shows two files side by side; the next `set_path` goes back to one.
     pub(crate) fn set_pair(&mut self, left: PathBuf, right: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.path = left;
         self.other = Some(right);
-        self.reload_viewer(true, window, cx);
+        self.reload_viewer(true, false, window, cx);
     }
 
     /// F5 / Yeniden yükle: aynı dosya, aynı boyut.
     pub(crate) fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.reload_viewer(false, window, cx);
+        self.reload_viewer(false, false, window, cx);
     }
 
     pub(crate) fn set_topmost(&mut self, on: bool, cx: &mut Context<Self>) {

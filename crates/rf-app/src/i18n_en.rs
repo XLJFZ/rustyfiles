@@ -2091,6 +2091,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Düz renk", "Solid color"),
     ("Görev çubuğunda göster", "Show in the taskbar"),
     ("Açılınca pencereyi odakla", "Focus the window when it opens"),
+    ("Metin ve belge önizlemelerini açılınca odakla", "Focus text and document previews when they open"),
+    ("Düz metin, kod, Markdown, DOCX, ODT, RTF, EPUB ve EML önizlemeleri. Önizlemedeki metni Ctrl+A ile seçip Ctrl+C ile kopyalayabilirsiniz.", "For plain text, code, Markdown, DOCX, ODT, RTF, EPUB and EML. Press Ctrl+A to select the preview text and Ctrl+C to copy it."),
     ("Kapalıyken klavye Explorer'da kalır: oklarla dosyalar arasında gezinilir", "When off, the keyboard stays in Explorer: arrow keys move between files"),
     ("Başka pencereye geçince kapat", "Close when another window is activated"),
     ("Sabitlenmiş pencereler açık kalır", "Pinned windows stay open"),
